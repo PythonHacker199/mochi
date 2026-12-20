@@ -1,0 +1,483 @@
+//! Draws MOCHI Design primitives with Direct2D. All coordinates are DIPs.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use mochi_design::Color;
+use mochi_design::icons::{self, Icon};
+use mochi_design::mascot::{self, Expression};
+use mochi_design::prefs::{DEFAULT_FONT, Design, IconStyle};
+use mochi_design::shape::{Path, Segment, Shape};
+use mochi_design::theme::{MascotPalette, Scene};
+use mochi_design::tokens::{Elevation, Text, Weight, size};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::core::{HSTRING, Interface, Result};
+use windows_numerics::{Matrix3x2, Vector2};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn inset(self, by: f32) -> Self {
+        Self::new(self.x + by, self.y + by, (self.w - by * 2.0).max(0.0), (self.h - by * 2.0).max(0.0))
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let (r, b) = (self.right().min(other.right()), self.bottom().min(other.bottom()));
+        Self::new(x, y, (r - x).max(0.0), (b - y).max(0.0))
+    }
+
+    fn d2d(self) -> D2D_RECT_F {
+        D2D_RECT_F { left: self.x, top: self.y, right: self.right(), bottom: self.bottom() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+fn color_f(color: Color) -> D2D1_COLOR_F {
+    let f = |v: u8| f32::from(v) / 255.0;
+    D2D1_COLOR_F { r: f(color.r), g: f(color.g), b: f(color.b), a: f(color.a) }
+}
+
+fn vec2(p: mochi_design::shape::Point) -> Vector2 {
+    Vector2 { x: p.0, y: p.1 }
+}
+
+/// Factories and text formats. They survive a lost graphics device.
+pub struct Resources {
+    pub d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    round: ID2D1StrokeStyle,
+    formats: RefCell<HashMap<(Text, String), IDWriteTextFormat>>,
+}
+
+impl Resources {
+    pub fn new() -> Result<Self> {
+        // SAFETY: plain factory creation; the arguments outlive the calls.
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let round = d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok(Self {
+                d2d,
+                dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                round,
+                formats: RefCell::default(),
+            })
+        }
+    }
+
+    fn format(&self, style: Text, font: &str) -> Result<IDWriteTextFormat> {
+        let spec = style.spec();
+        // Segoe UI Variable has separate optical sizes for headings and text.
+        let family = match (font, spec.size >= 20.0) {
+            (DEFAULT_FONT, true) => "Segoe UI Variable Display",
+            (DEFAULT_FONT, false) => "Segoe UI Variable Text",
+            (custom, _) => custom,
+        };
+        let key = (style, family.to_owned());
+        if let Some(format) = self.formats.borrow().get(&key) {
+            return Ok(format.clone());
+        }
+        let weight = match spec.weight {
+            Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+            Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        // SAFETY: the strings outlive the call.
+        let format = unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                spec.size,
+                windows::core::w!("en-us"),
+            )?;
+            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, spec.line, spec.line * 0.76)?;
+            format
+        };
+        self.formats.borrow_mut().insert(key, format.clone());
+        Ok(format)
+    }
+
+    fn layout(&self, text: &str, style: Text, font: &str, width: f32) -> Result<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let format = self.format(style, font)?;
+        // SAFETY: the slice and format are valid for the call.
+        unsafe { self.dwrite.CreateTextLayout(&wide, &format, width, 10_000.0) }
+    }
+}
+
+/// One frame on one render target.
+///
+/// Drawing calls in Direct2D report errors at `EndDraw`, so the methods here do
+/// not return results. Text and path creation can fail early (out of memory);
+/// the first such error is kept and returned by [`Canvas::finish`].
+pub struct Canvas<'a> {
+    target: &'a ID2D1RenderTarget,
+    res: &'a Resources,
+    brush: ID2D1SolidColorBrush,
+    font: String,
+    error: RefCell<Option<windows::core::Error>>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn begin(target: &'a ID2D1RenderTarget, res: &'a Resources, design: &Design) -> Result<Self> {
+        // SAFETY: `target` is a live render target; `finish` pairs with BeginDraw.
+        let brush = unsafe {
+            let brush = target.CreateSolidColorBrush(&color_f(Color::BLACK), None)?;
+            target.BeginDraw();
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            target.SetTransform(&Matrix3x2::identity());
+            brush
+        };
+        Ok(Self { target, res, brush, font: design.font.clone(), error: RefCell::new(None) })
+    }
+
+    pub fn finish(self) -> Result<()> {
+        // SAFETY: pairs with BeginDraw in `begin`.
+        unsafe { self.target.EndDraw(None, None)? };
+        self.error.into_inner().map_or(Ok(()), Err)
+    }
+
+    fn keep<T>(&self, result: Result<T>) -> Option<T> {
+        result.map_err(|e| self.error.borrow_mut().get_or_insert(e).code()).ok()
+    }
+
+    fn paint(&self, color: Color) -> &ID2D1SolidColorBrush {
+        // SAFETY: the brush belongs to this target.
+        unsafe { self.brush.SetColor(&color_f(color)) };
+        &self.brush
+    }
+
+    pub fn clear(&self, color: Color) {
+        // SAFETY: called between BeginDraw and EndDraw.
+        unsafe { self.target.Clear(Some(&color_f(color))) };
+    }
+
+    pub fn clipped(&self, rect: Rect, draw: impl FnOnce()) {
+        // SAFETY: push and pop are paired here.
+        unsafe { self.target.PushAxisAlignedClip(&rect.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        draw();
+        // SAFETY: as above.
+        unsafe { self.target.PopAxisAlignedClip() };
+    }
+
+    pub fn fill(&self, rect: Rect, radius: f32, color: Color) {
+        if color.a == 0 {
+            return;
+        }
+        // SAFETY: called between BeginDraw and EndDraw with a live brush.
+        unsafe { self.target.FillRoundedRectangle(&rounded(rect, radius), self.paint(color)) };
+    }
+
+    /// An outline that stays inside `rect`.
+    pub fn outline(&self, rect: Rect, radius: f32, width: f32, color: Color) {
+        if color.a == 0 || width <= 0.0 {
+            return;
+        }
+        let shape = rounded(rect.inset(width / 2.0), (radius - width / 2.0).max(0.0));
+        // SAFETY: as in `fill`.
+        unsafe { self.target.DrawRoundedRectangle(&shape, self.paint(color), width, None) };
+    }
+
+    pub fn circle(&self, x: f32, y: f32, r: f32, color: Color) {
+        self.fill(Rect::new(x - r, y - r, r * 2.0, r * 2.0), r, color);
+    }
+
+    /// A soft shadow made of stacked rounded rectangles.
+    ///
+    /// This avoids an offscreen blur: no extra surfaces, no effect graph.
+    pub fn shadow(&self, rect: Rect, radius: f32, elevation: Elevation, color: Color) {
+        let shadow = elevation.shadow();
+        if shadow.strength <= 0.0 {
+            return;
+        }
+        let layers = (shadow.blur / 2.0).clamp(4.0, 14.0) as u32;
+        // Stacked layers multiply, so each one gets the matching share.
+        let total = (color.opacity() * shadow.strength).min(0.95);
+        let each = 1.0 - (1.0 - total).powf(1.0 / layers as f32);
+        let tint = Color { a: 255, ..color }.fade(each.max(1.0 / 255.0));
+        for layer in 0..layers {
+            let spread = shadow.blur * (0.5 - (layer as f32 + 0.5) / layers as f32);
+            let grown = rect.inset(-spread);
+            let moved = Rect { y: grown.y + shadow.offset_y, ..grown };
+            self.fill(moved, (radius + spread).max(0.0), tint);
+        }
+    }
+
+    pub fn gradient(
+        &self,
+        rect: Rect,
+        radius: f32,
+        stops: &[(f32, Color)],
+        from: (f32, f32),
+        to: (f32, f32),
+    ) {
+        if let Some(brush) = self.keep(self.gradient_brush(stops, from, to)) {
+            // SAFETY: the brush was just created on this target.
+            unsafe { self.target.FillRoundedRectangle(&rounded(rect, radius), &brush) };
+        }
+    }
+
+    fn gradient_brush(
+        &self,
+        stops: &[(f32, Color)],
+        from: (f32, f32),
+        to: (f32, f32),
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let stops: Vec<_> = stops
+            .iter()
+            .map(|(position, color)| D2D1_GRADIENT_STOP { position: *position, color: color_f(*color) })
+            .collect();
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { x: from.0, y: from.1 },
+            endPoint: Vector2 { x: to.0, y: to.1 },
+        };
+        // SAFETY: all arguments live across the calls.
+        unsafe {
+            let stops =
+                self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            self.target.CreateLinearGradientBrush(&ends, None, &stops)
+        }
+    }
+
+    /// The default MOCHI wallpaper: a sky with a few distant clouds.
+    pub fn scene(&self, rect: Rect, radius: f32, scene: &Scene) {
+        let stops = [(0.0, scene.top), (0.55, scene.middle), (1.0, scene.bottom)];
+        self.gradient(rect, radius, &stops, (rect.x, rect.y), (rect.x + rect.w * 0.35, rect.bottom()));
+        let haze = Color::WHITE.fade(if scene.top.luminance() > 0.3 { 0.28 } else { 0.07 });
+        self.clipped(rect, || {
+            // Position of the left end, then width, as fractions of the scene.
+            for (x, y, w) in [(0.56, 0.20, 0.17), (0.80, 0.78, 0.15), (0.06, 0.82, 0.19)] {
+                let width = rect.w * w;
+                self.keep(self.distant_cloud(rect.x + rect.w * x, rect.y + rect.h * y, width, haze));
+            }
+        });
+    }
+
+    /// A see-through cloud. Its parts are one geometry, so overlaps do not show.
+    fn distant_cloud(&self, x: f32, y: f32, w: f32, color: Color) -> Result<()> {
+        let pill = Rect::new(x, y, w, w * 0.24);
+        let puff =
+            |cx: f32, r: f32| Rect::new(x + w * (cx - r), y + w * (0.24 - r * 2.0), w * r * 2.0, w * r * 2.0);
+        let parts = [(pill, pill.h / 2.0), (puff(0.36, 0.15), w), (puff(0.60, 0.20), w)];
+        // SAFETY: all geometry comes from the factory that made this target.
+        unsafe {
+            let mut geometry = Vec::with_capacity(parts.len());
+            for (part, radius) in parts {
+                let shape = self.res.d2d.CreateRoundedRectangleGeometry(&rounded(part, radius))?;
+                geometry.push(Some(shape.cast::<ID2D1Geometry>()?));
+            }
+            let cloud = self.res.d2d.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &geometry)?;
+            self.target.FillGeometry(&cloud, self.paint(color), None);
+        }
+        Ok(())
+    }
+
+    pub fn measure(&self, text: &str, style: Text) -> f32 {
+        self.metrics(text, style, 10_000.0).0
+    }
+
+    /// How tall [`Canvas::paragraph`] would be.
+    pub fn text_height(&self, text: &str, style: Text, width: f32) -> f32 {
+        self.metrics(text, style, width).1
+    }
+
+    fn metrics(&self, text: &str, style: Text, width: f32) -> (f32, f32) {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let Some(layout) = self.keep(self.res.layout(text, style, &self.font, width)) else {
+            return (0.0, 0.0);
+        };
+        // SAFETY: `metrics` is a valid out pointer.
+        self.keep(unsafe { layout.GetMetrics(&mut metrics) });
+        (metrics.widthIncludingTrailingWhitespace, metrics.height)
+    }
+
+    /// One line, vertically centred in `rect` and clipped to it.
+    pub fn text(&self, rect: Rect, text: &str, style: Text, color: Color, align: Align) {
+        let Some(layout) = self.keep(self.res.layout(text, style, &self.font, rect.w)) else { return };
+        let alignment = match align {
+            Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let origin = Vector2 { x: rect.x, y: rect.y + (rect.h - style.spec().line) / 2.0 };
+        // SAFETY: the layout is live; called between BeginDraw and EndDraw.
+        unsafe {
+            self.keep(layout.SetTextAlignment(alignment));
+            self.keep(layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP));
+            self.target.DrawTextLayout(origin, &layout, self.paint(color), D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+
+    /// Wrapped text. Returns its height.
+    pub fn paragraph(&self, x: f32, y: f32, width: f32, text: &str, style: Text, color: Color) -> f32 {
+        let Some(layout) = self.keep(self.res.layout(text, style, &self.font, width)) else { return 0.0 };
+        // SAFETY: the layout is live; called between BeginDraw and EndDraw.
+        unsafe {
+            self.target.DrawTextLayout(
+                Vector2 { x, y },
+                &layout,
+                self.paint(color),
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        self.metrics(text, style, width).1
+    }
+
+    /// Runs `draw` with the origin moved to `(x, y)` and everything scaled.
+    fn placed(&self, x: f32, y: f32, scale: f32, draw: impl FnOnce()) {
+        let mut before = Matrix3x2::identity();
+        // SAFETY: `before` is a valid out pointer; the transform is restored below.
+        unsafe {
+            self.target.GetTransform(&mut before);
+            let place = Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: scale, m31: x, m32: y };
+            self.target.SetTransform(&(place * before));
+        }
+        draw();
+        // SAFETY: as above.
+        unsafe { self.target.SetTransform(&before) };
+    }
+
+    fn path(&self, path: &Path) -> Result<ID2D1PathGeometry> {
+        // SAFETY: the sink is closed before the geometry is used.
+        unsafe {
+            let geometry = self.res.d2d.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            sink.BeginFigure(vec2(path.start), D2D1_FIGURE_BEGIN_FILLED);
+            for segment in &path.segments {
+                match *segment {
+                    Segment::Line(p) => sink.AddLine(vec2(p)),
+                    Segment::Curve(a, b, p) => {
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: vec2(a),
+                            point2: vec2(b),
+                            point3: vec2(p),
+                        });
+                    }
+                }
+            }
+            sink.EndFigure(if path.closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            sink.Close()?;
+            Ok(geometry)
+        }
+    }
+
+    /// Fills (`stroke` is `None`) or strokes a shape with any brush.
+    fn shape(&self, shape: &Shape, brush: &ID2D1Brush, stroke: Option<f32>) {
+        let style = &self.res.round;
+        // SAFETY: brushes and geometry belong to this target and factory.
+        unsafe {
+            match shape {
+                Shape::Ellipse { c, rx, ry } => {
+                    let ellipse = D2D1_ELLIPSE { point: vec2(*c), radiusX: *rx, radiusY: *ry };
+                    match stroke {
+                        None => self.target.FillEllipse(&ellipse, brush),
+                        Some(width) => self.target.DrawEllipse(&ellipse, brush, width, style),
+                    }
+                }
+                Shape::RoundRect { x, y, w, h, r } => {
+                    let shape = rounded(Rect::new(*x, *y, *w, *h), *r);
+                    match stroke {
+                        None => self.target.FillRoundedRectangle(&shape, brush),
+                        Some(width) => self.target.DrawRoundedRectangle(&shape, brush, width, style),
+                    }
+                }
+                Shape::Path(path) => {
+                    let Some(geometry) = self.keep(self.path(path)) else { return };
+                    match stroke {
+                        None => self.target.FillGeometry(&geometry, brush, None),
+                        Some(width) => self.target.DrawGeometry(&geometry, brush, width, style),
+                    }
+                }
+            }
+        }
+    }
+
+    /// An icon centred on `(x, y)`. `tint` is the soft fill of the duotone style.
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon(&self, icon: Icon, x: f32, y: f32, size_dip: f32, ink: Color, tint: Color, style: IconStyle) {
+        let scale = size_dip / icons::GRID;
+        self.placed(x - size_dip / 2.0, y - size_dip / 2.0, scale, || {
+            // Keeps the line the same thickness at every icon size.
+            let width = size::ICON_STROKE * (size::ICON / size_dip).max(0.6) * (icons::GRID / size::ICON);
+            for stroke in icon.strokes() {
+                if stroke.tint && style == IconStyle::Duotone {
+                    self.shape(&stroke.shape, self.paint(tint), None);
+                }
+                self.shape(&stroke.shape, self.paint(ink), Some(width));
+            }
+        });
+    }
+
+    /// Mochi, `width` DIPs wide with the top-left corner at `(x, y)`.
+    pub fn mascot(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        expression: Expression,
+        blink: f32,
+        palette: &MascotPalette,
+    ) {
+        self.placed(x, y, width / mascot::WIDTH, || {
+            let stops = [(0.0, palette.body_top), (1.0, palette.body_bottom)];
+            let Some(body) =
+                self.keep(self.gradient_brush(&stops, (0.0, mascot::BODY_TOP), (0.0, mascot::BODY_BOTTOM)))
+            else {
+                return;
+            };
+            for part in mascot::figure(expression, blink) {
+                match part.ink.color(palette) {
+                    None => self.shape(&part.shape, &body, part.stroke),
+                    Some(color) => self.shape(&part.shape, self.paint(color), part.stroke),
+                }
+            }
+        });
+    }
+}
+
+fn rounded(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    let r = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: r, radiusY: r }
+}

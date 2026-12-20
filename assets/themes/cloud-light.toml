@@ -1,0 +1,43 @@
+# Cloud Light: the default. Morning sky, white surfaces, Mochi Blue accent.
+name = "Cloud Light"
+appearance = "light"
+
+[color]
+background = "#F7F8FC"      # Cloud White
+surface = "#FFFFFF"
+surface_raised = "#FFFFFF"
+surface_sunken = "#ECEFF7"
+border = "#DEE3EF"
+border_strong = "#7A84A0"   # outlines that carry meaning, 3:1 or better
+text = "#202638"            # Midnight
+text_secondary = "#4C5570"
+text_tertiary = "#5F6885"
+accent = "#A8D8F0"          # Mochi Blue
+companion = "#C8C0F2"       # Sky Lavender
+focus = "#2C6F9E"
+shadow = "#3A456B38"
+
+[success]
+fill = "#BCE8D5"            # Soft Mint
+ink = "#1B5E45"
+[warning]
+fill = "#FBE3B4"
+ink = "#6F4A07"
+[danger]
+fill = "#F9CDD3"
+ink = "#9A2740"
+[info]
+fill = "#D3EAF7"
+ink = "#1F597F"
+
+[mascot]
+body_top = "#FFFFFF"
+body_bottom = "#D6E6F8"
+outline = "#A9C0DF"
+face = "#2B334B"
+cheek = "#F3B4CC"
+
+[scene]
+top = "#BFE0F5"
+middle = "#D9D3F6"
+bottom = "#F7DCE8"

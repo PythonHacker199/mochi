@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 100" role="img">
+<title>Mochi the cloud, sleepy</title>
+<defs><linearGradient id="body" gradientUnits="userSpaceOnUse" x1="0" y1="12" x2="0" y2="90"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#D6E6F8"/></linearGradient></defs>
+<ellipse cx="72" cy="20.5" rx="9.7" ry="9.7" fill="#A9C0DF" fill-opacity="1.00"/>
+<ellipse cx="31" cy="66" rx="23.7" ry="23.7" fill="#A9C0DF" fill-opacity="1.00"/>
+<ellipse cx="45" cy="44" rx="22.7" ry="22.7" fill="#A9C0DF" fill-opacity="1.00"/>
+<ellipse cx="73" cy="43" rx="24.2" ry="24.2" fill="#A9C0DF" fill-opacity="1.00"/>
+<ellipse cx="90" cy="67" rx="22.7" ry="22.7" fill="#A9C0DF" fill-opacity="1.00"/>
+<rect x="31" y="50" width="59" height="39.7" rx="0" fill="#A9C0DF" fill-opacity="1.00"/>
+<ellipse cx="72" cy="20.5" rx="8" ry="8" fill="url(#body)" fill-opacity="1.00"/>
+<ellipse cx="31" cy="66" rx="22" ry="22" fill="url(#body)" fill-opacity="1.00"/>
+<ellipse cx="45" cy="44" rx="21" ry="21" fill="url(#body)" fill-opacity="1.00"/>
+<ellipse cx="73" cy="43" rx="22.5" ry="22.5" fill="url(#body)" fill-opacity="1.00"/>
+<ellipse cx="90" cy="67" rx="21" ry="21" fill="url(#body)" fill-opacity="1.00"/>
+<rect x="31" y="50" width="59" height="38" rx="0" fill="url(#body)" fill-opacity="1.00"/>
+<ellipse cx="35.5" cy="70" rx="5.6" ry="3.6" fill="#F3B4CC" fill-opacity="0.75"/>
+<ellipse cx="84.5" cy="70" rx="5.6" ry="3.6" fill="#F3B4CC" fill-opacity="0.75"/>
+<path d="M50.64 60.93C50.07 62.51 48.17 63.60 46.00 63.60C43.83 63.60 41.93 62.51 41.36 60.93" fill="none" stroke="#2B334B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M78.64 60.93C78.07 62.51 76.17 63.60 74.00 63.60C71.83 63.60 69.93 62.51 69.36 60.93" fill="none" stroke="#2B334B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<ellipse cx="60" cy="68" rx="2.2" ry="1.7" fill="#2B334B" fill-opacity="1.00"/>
+</svg>

@@ -1,0 +1,43 @@
+# Cotton Candy: warm and sweet. Pink accent, plum ink instead of navy.
+name = "Cotton Candy"
+appearance = "light"
+
+[color]
+background = "#FDF5F9"
+surface = "#FFFFFF"
+surface_raised = "#FFFFFF"
+surface_sunken = "#F8E7EF"
+border = "#F0D8E4"
+border_strong = "#9A758A"
+text = "#35233C"
+text_secondary = "#5F4866"
+text_tertiary = "#755C7A"
+accent = "#F3C6D8"          # Cotton Pink
+companion = "#C8C0F2"       # Sky Lavender
+focus = "#A04573"
+shadow = "#6B3A5C33"
+
+[success]
+fill = "#BCE8D5"            # Soft Mint
+ink = "#1B5E45"
+[warning]
+fill = "#FBE3B4"
+ink = "#6F4A07"
+[danger]
+fill = "#FBC7C4"
+ink = "#96261F"
+[info]
+fill = "#DAD5F7"
+ink = "#4B3F92"
+
+[mascot]
+body_top = "#FFFFFF"
+body_bottom = "#F8D3E3"
+outline = "#DCA3BF"
+face = "#3F2A45"
+cheek = "#F29BBC"
+
+[scene]
+top = "#F8CFE0"
+middle = "#E0D0F5"
+bottom = "#BFE0F2"

@@ -1,0 +1,4 @@
+/target
+*.log
+# Holds a build path that is different on every machine.
+/.cargo/config.toml

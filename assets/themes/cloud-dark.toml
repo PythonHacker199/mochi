@@ -1,0 +1,43 @@
+# Cloud Dark: the same cloud at night. Midnight surfaces, accents glow softly.
+name = "Cloud Dark"
+appearance = "dark"
+
+[color]
+background = "#171B29"
+surface = "#202638"         # Midnight
+surface_raised = "#2A3148"
+surface_sunken = "#12151F"
+border = "#353D57"
+border_strong = "#8490B0"
+text = "#F1F3FA"
+text_secondary = "#BCC3D8"
+text_tertiary = "#9CA5C0"
+accent = "#A8D8F0"          # Mochi Blue
+companion = "#C8C0F2"       # Sky Lavender
+focus = "#C8C0F2"
+shadow = "#05070F80"
+
+[success]
+fill = "#274A41"
+ink = "#BCE8D5"             # Soft Mint
+[warning]
+fill = "#4D4028"
+ink = "#F7DCA3"
+[danger]
+fill = "#53303F"
+ink = "#F8BEC9"
+[info]
+fill = "#2A4459"
+ink = "#BFE2F5"
+
+[mascot]
+body_top = "#FFFFFF"
+body_bottom = "#B9C9EC"
+outline = "#6C7BA5"
+face = "#2B334B"
+cheek = "#F3B4CC"
+
+[scene]
+top = "#1A2140"
+middle = "#3B3A6B"
+bottom = "#7A5C8C"
