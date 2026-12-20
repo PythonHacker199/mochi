@@ -1,6 +1,6 @@
 //! Themes: colour roles loaded from `assets/themes/*.toml`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::color::Color;
 
@@ -9,23 +9,34 @@ pub const TEXT_RATIO: f32 = 4.5;
 /// Contrast needed for outlines, icons and focus rings that carry meaning.
 pub const GRAPHIC_RATIO: f32 = 3.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeId {
     #[default]
     CloudLight,
     CloudDark,
     CottonCandy,
+    Noir,
 }
 
 impl ThemeId {
-    pub const ALL: [Self; 3] = [Self::CloudLight, Self::CloudDark, Self::CottonCandy];
+    pub const ALL: [Self; 4] = [Self::CloudLight, Self::CloudDark, Self::CottonCandy, Self::Noir];
 
     pub const fn slug(self) -> &'static str {
         match self {
             Self::CloudLight => "cloud-light",
             Self::CloudDark => "cloud-dark",
             Self::CottonCandy => "cotton-candy",
+            Self::Noir => "noir",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CloudLight => "Cloud Light",
+            Self::CloudDark => "Cloud Dark",
+            Self::CottonCandy => "Cotton Candy",
+            Self::Noir => "Noir",
         }
     }
 
@@ -34,6 +45,7 @@ impl ThemeId {
             Self::CloudLight => include_str!("../../../assets/themes/cloud-light.toml"),
             Self::CloudDark => include_str!("../../../assets/themes/cloud-dark.toml"),
             Self::CottonCandy => include_str!("../../../assets/themes/cotton-candy.toml"),
+            Self::Noir => include_str!("../../../assets/themes/noir.toml"),
         }
     }
 

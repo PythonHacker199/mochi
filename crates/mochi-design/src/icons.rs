@@ -28,6 +28,13 @@ pub enum Icon {
     Bell,
     Check,
     Trash,
+    Pause,
+    Next,
+    Previous,
+    Grid,
+    Close,
+    Minus,
+    Plus,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,7 +60,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Shape {
 }
 
 impl Icon {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 26] = [
         Self::Cloud,
         Self::Palette,
         Self::Text,
@@ -73,6 +80,13 @@ impl Icon {
         Self::Bell,
         Self::Check,
         Self::Trash,
+        Self::Pause,
+        Self::Next,
+        Self::Previous,
+        Self::Grid,
+        Self::Close,
+        Self::Minus,
+        Self::Plus,
     ];
 
     pub fn strokes(self) -> Vec<Stroke> {
@@ -235,6 +249,30 @@ impl Icon {
                         .close(),
                 )),
             ],
+            Self::Pause => {
+                vec![tinted(rect(6.0, 5.0, 4.0, 14.0, 1.6)), tinted(rect(14.0, 5.0, 4.0, 14.0, 1.6))]
+            }
+            Self::Next => vec![
+                tinted(Shape::Path(Path::start(5.5, 6.4).to(14.5, 12.0).to(5.5, 17.6).close())),
+                line(Path::start(18.0, 6.0).to(18.0, 18.0)),
+            ],
+            Self::Previous => vec![
+                tinted(Shape::Path(Path::start(18.5, 6.4).to(9.5, 12.0).to(18.5, 17.6).close())),
+                line(Path::start(6.0, 6.0).to(6.0, 18.0)),
+            ],
+            Self::Grid => vec![
+                tinted(rect(4.0, 4.0, 6.4, 6.4, 2.0)),
+                tinted(rect(13.6, 4.0, 6.4, 6.4, 2.0)),
+                tinted(rect(4.0, 13.6, 6.4, 6.4, 2.0)),
+                tinted(rect(13.6, 13.6, 6.4, 6.4, 2.0)),
+            ],
+            Self::Close => {
+                vec![line(Path::start(6.5, 6.5).to(17.5, 17.5)), line(Path::start(17.5, 6.5).to(6.5, 17.5))]
+            }
+            Self::Minus => vec![line(Path::start(5.5, 12.0).to(18.5, 12.0))],
+            Self::Plus => {
+                vec![line(Path::start(5.5, 12.0).to(18.5, 12.0)), line(Path::start(12.0, 5.5).to(12.0, 18.5))]
+            }
         }
     }
 }

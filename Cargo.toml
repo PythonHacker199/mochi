@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mochi-design", "apps/mochi-gallery"]
+members = ["crates/*", "apps/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,8 +10,11 @@ publish = false
 
 [workspace.dependencies]
 mochi-design = { path = "crates/mochi-design" }
+mochi-music = { path = "crates/mochi-music" }
+mochi-paint = { path = "crates/mochi-paint" }
 serde = { version = "1", features = ["derive"] }
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+toml = { version = "1", default-features = false, features = ["display", "parse", "serde", "std"] }
 windows = "0.101"
 windows-numerics = "0.101"
 

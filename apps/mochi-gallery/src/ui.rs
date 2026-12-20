@@ -11,7 +11,7 @@ use mochi_design::icons::Icon;
 use mochi_design::prefs::Design;
 use mochi_design::tokens::{Elevation, Motion, Radius, Text, approach, size, space};
 
-use crate::painter::{Align, Canvas, Rect};
+use mochi_paint::{Align, Canvas, Rect};
 
 /// A control's name plus its position in a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

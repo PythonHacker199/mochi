@@ -10,8 +10,8 @@ use mochi_design::prefs::{Design, IconStyle, Material, Preferences, max_transpar
 use mochi_design::tokens::{Elevation, Motion, Radius, Text, size, space};
 use mochi_design::{Color, ThemeId};
 
-use crate::painter::{Align, Canvas, Rect};
 use crate::ui::{Id, Memory, Ui};
+use mochi_paint::{Align, Canvas, Rect};
 
 const SIDEBAR: f32 = 228.0;
 const MARGIN: f32 = 36.0;
@@ -190,7 +190,7 @@ impl App {
             y += 44.0;
         }
 
-        y = (height - 168.0).max(y + space::LG);
+        y = (height - 48.0 - 40.0 * ThemeId::ALL.len() as f32).max(y + space::LG);
         ui.canvas.text(
             Rect::new(space::XL, y, 160.0, 20.0),
             "Theme",
@@ -201,9 +201,8 @@ impl App {
         y += 26.0;
         for (index, theme) in ThemeId::ALL.into_iter().enumerate() {
             let row = Rect::new(space::MD, y, SIDEBAR - space::XL, 36.0);
-            let icon = [Icon::Cloud, Icon::Moon, Icon::Smile][index];
-            let label = ["Cloud Light", "Cloud Dark", "Cotton Candy"][index];
-            if ui.nav_item(Id("theme", index), row, label, icon, theme == self.prefs.theme) {
+            let icon = [Icon::Cloud, Icon::Moon, Icon::Smile, Icon::Controls][index];
+            if ui.nav_item(Id("theme", index), row, theme.label(), icon, theme == self.prefs.theme) {
                 self.prefs.theme = theme;
             }
             y += 40.0;

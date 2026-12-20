@@ -6,9 +6,12 @@ The visual language of MOCHI: cute, calm and premium. This page explains the rul
 
 | Where | What |
 |---|---|
-| `assets/themes/*.toml` | Colours of the three themes |
+| `assets/themes/*.toml` | Colours of the four themes |
 | `crates/mochi-design` | Tokens, themes, preferences, mascot, icons, component styles. No drawing, no Windows calls |
-| `apps/mochi-gallery` | Native app that draws everything with Direct2D |
+| `crates/mochi-paint` | Draws the design system with Direct2D, on windows and into PNG files |
+| `crates/mochi-music` | Reads timed lyrics and describes how each animation moves. No drawing, no Windows calls |
+| `apps/mochi-desktop` | The menu bar, dock and music player |
+| `apps/mochi-gallery` | Shows every colour and control |
 | `assets/mascot/*.svg` | Mochi, exported from the code. Do not edit by hand |
 
 ## Five rules
@@ -26,9 +29,11 @@ The visual language of MOCHI: cute, calm and premium. This page explains the rul
 | Cloud Light (default) | White surfaces, navy ink | Mochi Blue `#A8D8F0` |
 | Cloud Dark | Midnight surfaces. Selected items are tinted, not filled, so nothing glares | Mochi Blue `#A8D8F0` |
 | Cotton Candy | Warm white, plum ink | Cotton Pink `#F3C6D8` |
+| Noir | Near black, in greys. Only Mochi and status colours have a tint | Soft white `#E8E8EE` |
 
 ![Cloud Dark](images/cloud-dark-welcome.png)
 ![Cotton Candy](images/cotton-candy-welcome.png)
+![Noir](images/noir-welcome.png)
 
 ### Colour roles
 
@@ -126,6 +131,38 @@ let style = components::button(&design, ButtonKind::Primary, ButtonSize::Medium,
 // style.fill, style.ink, style.radius ... draw them with any renderer.
 ```
 
+## Desktop
+
+### Window buttons
+
+Close, minimise and zoom use the `danger`, `warning` and `success` tones. Their signs are always visible, not only on hover, because of rule 2. Each has a 24 px target around a 15 px dot. With no window to act on they turn into empty wells.
+
+### Dock
+
+| Shape | Look |
+|---|---|
+| Cloud | One floating panel |
+| Shelf | Stands on the bottom edge |
+| Islands | Apps and tools on separate panels |
+| Clear | Icons only. Dots get a raised background, so they stay visible on any wallpaper |
+
+Tiles grow to 1.45 times under the pointer, over 2.6 tiles to each side. The tile under the pointer never moves away from it. Dots show up to three open windows; the app in front has a bar instead.
+
+### Player
+
+With a cover, the backdrop is a soft mix of its colours, darkened until white text reaches about 7:1. Without one it uses the theme's own scene. Both the large and small player keep the title, the controls and the lyrics.
+
+| Lyrics style | Moves by | What happens |
+|---|---|---|
+| Flow | Line | The list scrolls, the current line is brightest |
+| Glow | Word | Words fill with light as they are sung |
+| Pop | Word | Each word jumps in |
+| Wave | Letter | A wave runs along the line |
+| Type | Letter | Letters appear behind a caret |
+| Float | Word | Words drift up into place |
+
+Scripts whose letters join, such as Arabic, Hindi and Bengali, move by word in every style. With Windows animation effects turned off, lines change without moving and the dock does not swell.
+
 ## Mochi
 
 A squashed, flat-bottomed cloud with a small puff on top that leans to one side. Those two features make the silhouette recognisable, so keep both.
@@ -142,7 +179,7 @@ Do not stretch, recolour outside a theme, remove the puff, or go below 28 px wid
 
 ## Known gaps
 
-- **Screen readers:** the controls are custom drawn and not yet exposed to Windows UI Automation. This must be solved before release, and it should weigh in the UI framework decision.
+- **Screen readers:** the controls are custom drawn and not yet exposed to Windows UI Automation. This includes the bar, dock and player; only their menus can be read. This must be solved before release, and it should weigh in the UI framework decision.
 - **Windows high contrast themes** are not supported yet.
-- **Mica and Acrylic** are settings only. The gallery has no blur.
+- **Mica and Acrylic** are settings only. Nothing is blurred yet.
 - **Not designed yet:** text field, menu, dialog, notification, history graph, and the individual widgets.

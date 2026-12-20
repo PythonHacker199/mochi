@@ -1,5 +1,11 @@
 //! Draws MOCHI Design primitives with Direct2D. All coordinates are DIPs.
 
+mod png;
+mod surface;
+
+pub use png::PngWriter;
+pub use surface::{Gpu, Surface, is_lost};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -13,6 +19,7 @@ use mochi_design::tokens::{Elevation, Text, Weight, size};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{HSTRING, Interface, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -70,6 +77,55 @@ fn color_f(color: Color) -> D2D1_COLOR_F {
 
 fn vec2(p: mochi_design::shape::Point) -> Vector2 {
     Vector2 { x: p.0, y: p.1 }
+}
+
+/// A picture on the graphics card.
+#[derive(Clone)]
+pub struct Picture(ID2D1Bitmap);
+
+impl Picture {
+    /// `pixels` are rows of premultiplied BGRA without padding.
+    pub fn new(target: &ID2D1RenderTarget, width: u32, height: u32, pixels: &[u8]) -> Result<Self> {
+        assert_eq!(pixels.len(), width as usize * height as usize * 4, "pixel data has the wrong length");
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width, height };
+        // SAFETY: the length of `pixels` was checked against the size above.
+        unsafe { target.CreateBitmap(size, Some(pixels.as_ptr().cast()), width * 4, &properties) }.map(Self)
+    }
+
+    fn size(&self) -> (f32, f32) {
+        // SAFETY: the bitmap is live.
+        let size = unsafe { self.0.GetSize() };
+        (size.width.max(1.0), size.height.max(1.0))
+    }
+}
+
+/// Laid-out text that can be drawn many times. Keep it while the text is the same.
+#[derive(Clone)]
+pub struct Block {
+    layout: IDWriteTextLayout,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Block {
+    /// Where part of the text sits, as a UTF-16 position and length.
+    /// The part must not wrap; a wrapped part gives its first piece.
+    pub fn part(&self, start: u32, length: u32) -> Result<Rect> {
+        let mut hits = [DWRITE_HIT_TEST_METRICS::default(); 4];
+        let mut count = 0;
+        // SAFETY: `hits` and `count` are valid out pointers.
+        unsafe { self.layout.HitTestTextRange(start, length, 0.0, 0.0, Some(&mut hits), &mut count)? };
+        let hit = hits[0];
+        Ok(Rect::new(hit.left, hit.top, hit.width, hit.height))
+    }
 }
 
 /// Factories and text formats. They survive a lost graphics device.
@@ -137,6 +193,30 @@ impl Resources {
         };
         self.formats.borrow_mut().insert(key, format.clone());
         Ok(format)
+    }
+
+    /// Lays out text of any size, for lyrics. Wraps at `width`.
+    pub fn block(&self, text: &str, size: f32, width: f32, font: &str, align: Align) -> Result<Block> {
+        let family = if font == DEFAULT_FONT { "Segoe UI Variable Display" } else { font };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: all arguments outlive the calls.
+        unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                windows::core::w!("en-us"),
+            )?;
+            let layout = self.dwrite.CreateTextLayout(&wide, &format, width, 10_000.0)?;
+            layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.28, size * 0.98)?;
+            layout.SetTextAlignment(alignment(align))?;
+            layout.GetMetrics(&mut metrics)?;
+            Ok(Block { layout, width: metrics.widthIncludingTrailingWhitespace, height: metrics.height })
+        }
     }
 
     fn layout(&self, text: &str, style: Text, font: &str, width: f32) -> Result<IDWriteTextLayout> {
@@ -336,16 +416,19 @@ impl<'a> Canvas<'a> {
     /// One line, vertically centred in `rect` and clipped to it.
     pub fn text(&self, rect: Rect, text: &str, style: Text, color: Color, align: Align) {
         let Some(layout) = self.keep(self.res.layout(text, style, &self.font, rect.w)) else { return };
-        let alignment = match align {
-            Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-            Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-            Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-        };
         let origin = Vector2 { x: rect.x, y: rect.y + (rect.h - style.spec().line) / 2.0 };
         // SAFETY: the layout is live; called between BeginDraw and EndDraw.
         unsafe {
-            self.keep(layout.SetTextAlignment(alignment));
+            self.keep(layout.SetTextAlignment(alignment(align)));
             self.keep(layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP));
+            // Long names end in "…" instead of being cut mid-letter.
+            if let Some(dots) = self.keep(self.res.dwrite.CreateEllipsisTrimmingSign(&layout)) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                };
+                self.keep(layout.SetTrimming(&trim, &dots));
+            }
             self.target.DrawTextLayout(origin, &layout, self.paint(color), D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
     }
@@ -363,6 +446,65 @@ impl<'a> Canvas<'a> {
             );
         }
         self.metrics(text, style, width).1
+    }
+
+    pub fn block(&self, block: &Block, x: f32, y: f32, color: Color) {
+        if color.a == 0 {
+            return;
+        }
+        // SAFETY: the layout is live; called between BeginDraw and EndDraw.
+        unsafe {
+            self.target.DrawTextLayout(
+                Vector2 { x, y },
+                &block.layout,
+                self.paint(color),
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+    }
+
+    /// Makes something that can fail, and keeps the error for [`Canvas::finish`].
+    pub fn try_make<T>(&self, make: impl FnOnce() -> Result<T>) -> Option<T> {
+        self.keep(make())
+    }
+
+    /// A picture that can be drawn on this canvas and others of the same device.
+    pub fn make_picture(&self, width: u32, height: u32, pixels: &[u8]) -> Option<Picture> {
+        self.keep(Picture::new(self.target, width, height, pixels))
+    }
+
+    /// Draws a picture over `rect`, cropped to fit, with round corners.
+    pub fn picture(&self, picture: &Picture, rect: Rect, radius: f32, opacity: f32) {
+        let (w, h) = picture.size();
+        let scale = (rect.w / w).max(rect.h / h);
+        let place = Matrix3x2 {
+            m11: scale,
+            m12: 0.0,
+            m21: 0.0,
+            m22: scale,
+            m31: rect.x + (rect.w - w * scale) / 2.0,
+            m32: rect.y + (rect.h - h * scale) / 2.0,
+        };
+        // SAFETY: the bitmap was made for this device.
+        unsafe {
+            let brush = self.target.CreateBitmapBrush(
+                &picture.0,
+                Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                }),
+                Some(&D2D1_BRUSH_PROPERTIES { opacity, transform: place }),
+            );
+            if let Some(brush) = self.keep(brush) {
+                self.target.FillRoundedRectangle(&rounded(rect, radius), &brush);
+            }
+        }
+    }
+
+    /// Draws with everything scaled around the point `(x, y)` and then moved.
+    pub fn posed(&self, x: f32, y: f32, scale: f32, shift: (f32, f32), draw: impl FnOnce()) {
+        self.placed(x * (1.0 - scale) + shift.0, y * (1.0 - scale) + shift.1, scale, draw);
     }
 
     /// Runs `draw` with the origin moved to `(x, y)` and everything scaled.
@@ -474,6 +616,14 @@ impl<'a> Canvas<'a> {
                 }
             }
         });
+    }
+}
+
+fn alignment(align: Align) -> DWRITE_TEXT_ALIGNMENT {
+    match align {
+        Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+        Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
     }
 }
 

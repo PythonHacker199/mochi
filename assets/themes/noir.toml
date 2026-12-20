@@ -1,0 +1,43 @@
+# Noir: monochrome and quiet. Colour appears only where it carries a message.
+name = "Noir"
+appearance = "dark"
+
+[color]
+background = "#0B0B0D"
+surface = "#141417"
+surface_raised = "#1D1D21"
+surface_sunken = "#070708"
+border = "#2E2E34"
+border_strong = "#8C8C97"
+text = "#F6F6F8"
+text_secondary = "#C0C0C9"
+text_tertiary = "#A0A0AB"
+accent = "#E8E8EE"
+companion = "#A8D8F0"       # Mochi Blue
+focus = "#A8D8F0"
+shadow = "#00000099"
+
+[success]
+fill = "#1E3A31"
+ink = "#BCE8D5"             # Soft Mint
+[warning]
+fill = "#413520"
+ink = "#F7DCA3"
+[danger]
+fill = "#47252F"
+ink = "#F8BEC9"
+[info]
+fill = "#20374A"
+ink = "#BFE2F5"
+
+[mascot]
+body_top = "#FFFFFF"
+body_bottom = "#CDCDD8"
+outline = "#7B7B88"
+face = "#1D1D21"
+cheek = "#E3B5C5"
+
+[scene]
+top = "#0E0E12"
+middle = "#26262E"
+bottom = "#4B4B58"

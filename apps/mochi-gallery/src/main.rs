@@ -9,7 +9,6 @@
 
 mod export;
 mod pages;
-mod painter;
 mod ui;
 
 use std::cell::RefCell;
@@ -29,8 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Interface, Result, w};
 
+use mochi_paint::{Canvas, Resources};
 use pages::App;
-use painter::{Canvas, Resources};
 use ui::Key;
 
 const START_SIZE: (i32, i32) = (1180, 800);
