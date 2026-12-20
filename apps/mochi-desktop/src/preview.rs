@@ -1,22 +1,27 @@
-//! Draws the bar, dock and player with sample content into PNG files.
+//! Draws the notch, the widgets and the taskbar panels with sample content into
+//! PNG files.
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
-use mochi_design::{Preferences, ThemeId};
+use mochi_design::icons::Icon;
+use mochi_design::mascot::Expression;
+use mochi_design::prefs::{Design, IconStyle};
+use mochi_design::tokens::Text;
+use mochi_design::{Color, Preferences, ThemeId};
 use mochi_music::{Lyrics, Style, Track};
-use mochi_paint::{Canvas, PngWriter, Rect, Resources};
-use windows::Win32::Foundation::HWND;
+use mochi_paint::{Align, Canvas, PngWriter, Rect, Resources};
+use windows::Win32::Foundation::RECT;
 use windows::core::Result;
 
-use crate::apps::{App, Identity, Pixels};
-use crate::bar;
-use crate::dock::{self, Dock, Tile};
+use crate::apps::Pixels;
+use crate::facts::{Battery, Focus, Load, Now};
 use crate::media::{Playing, Words};
-use crate::player::{self, Player};
-use crate::settings::DockShape;
+use crate::notch::{self, Mode, Notch};
+use crate::player::Player;
+use crate::taskbar;
 use crate::touch::Touch;
+use crate::widgets::{self, Widget};
 
 const SCREEN: (f32, f32) = (1536.0, 960.0);
 /// Written for this preview.
@@ -54,127 +59,195 @@ fn song(position: f64, art: bool) -> Playing {
     playing
 }
 
-fn sample_dock(shape: DockShape) -> Dock {
-    let app = |name: &str, open: usize| Tile::App {
-        app: App { name: name.into(), launch: name.into(), identity: Identity::default() },
-        windows: (1..=open).map(|n| HWND((n * 16 + name.len()) as *mut _)).collect(),
-        picture: None,
-        kept: true,
-        starting: None,
-    };
-    let tiles = vec![
-        Tile::Start,
-        app("Files", 1),
-        app("Browser", 2),
-        app("Mail", 0),
-        app("Notes", 0),
-        app("Photos", 1),
-        Tile::Music,
-        Tile::Bin,
-    ];
-    let mut dock = Dock::new(shape);
-    (dock.tiles, dock.player_open, dock.front) = (tiles, true, Some(HWND((16 + 5) as *mut _)));
-    dock
+/// How the notch should look in one picture.
+struct Scene<'a> {
+    mode: Mode,
+    tall: bool,
+    playing: Option<&'a Playing>,
+    words: &'a Words,
+    style: Style,
+}
+
+struct Sample {
+    now: Now,
+    focus: Focus,
+    playing: Playing,
+    words: Words,
+}
+
+impl Sample {
+    fn new() -> Self {
+        let now = Now {
+            year: 2026,
+            month: 12,
+            day: 20,
+            weekday: 6,
+            hour: 10,
+            minute: 24,
+            time: "10:24".into(),
+            date: "Sunday 20 December".into(),
+            month_name: "December".into(),
+            days: ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(str::to_owned),
+            ..Default::default()
+        };
+        let words = Words::Found(Arc::new(Lyrics::parse(SONG, 184.0)));
+        Self { now, focus: Focus::default(), playing: song(16.0, true), words }
+    }
+
+    fn notch(&self, canvas: &Canvas, res: &Resources, design: &Design, scene: &Scene) {
+        let mut notch = Notch::settled(scene.mode);
+        let view = notch::View {
+            now: &self.now,
+            battery: Some(Battery { percent: 82, charging: false }),
+            focus: &self.focus,
+            song: scene.playing.map(|_| "Stay a while, the day is new"),
+            playing: scene.playing,
+            words: scene.words,
+            style: scene.style,
+            tall: scene.tall,
+            loudness: 0.7,
+            elapsed: 16.0,
+        };
+        notch.draw(canvas, res, design, &view, &mut Touch::default());
+    }
+
+    fn widget(&self, canvas: &Canvas, res: &Resources, design: &Design, kind: Widget, playing: bool) {
+        let view = widgets::View {
+            now: &self.now,
+            battery: Some(Battery { percent: 82, charging: false }),
+            load: Load { cpu: 0.23, memory: 0.58, disk: 0.86 },
+            focus: &self.focus,
+            playing: playing.then_some(&self.playing),
+            words: &self.words,
+            style: Style::Glow,
+            elapsed: 16.0,
+        };
+        widgets::draw(kind, canvas, res, design, &view, &mut Player::default(), &mut Touch::default());
+    }
+}
+
+/// Stands in for the buttons that Windows draws.
+fn sample_buttons(canvas: &Canvas, design: &Design, top: f32) {
+    let white = Color::WHITE;
+    let icons = [Icon::Grid, Icon::Folder, Icon::Globe, Icon::Music, Icon::Image, Icon::Note, Icon::Chart];
+    for (index, icon) in icons.into_iter().enumerate() {
+        let x = 615.0 + 44.0 * index as f32;
+        canvas.icon(icon, x, top + 24.0, 24.0, white, design.theme.color.accent, IconStyle::Duotone);
+    }
+    for (icon, x) in [(Icon::Wifi, 1320.0), (Icon::Bell, 1352.0), (Icon::Battery, 1384.0)] {
+        canvas.icon(icon, x, top + 24.0, 17.0, white, white.fade(0.0), IconStyle::Duotone);
+    }
+    for (y, text) in [(5.0, "10:24"), (23.0, "20/12/2026")] {
+        canvas.text(Rect::new(1400.0, top + y, 112.0, 20.0), text, Text::Caption, white, Align::Right);
+    }
 }
 
 pub fn write(folder: &Path) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let res = Resources::new()?;
     let png = PngWriter::new()?;
-    let lyrics = Words::Found(Arc::new(Lyrics::parse(SONG, 184.0)));
+    let sample = Sample::new();
+    let at = |canvas: &Canvas, x: f32, y: f32, draw: &dyn Fn()| canvas.posed(0.0, 0.0, 1.0, (x, y), draw);
 
-    for (theme, shape) in ThemeId::ALL.into_iter().zip(DockShape::ALL) {
+    for theme in ThemeId::ALL {
         let design = Preferences { theme, ..Default::default() }.resolve(true);
         let file = folder.join(format!("desktop-{}.png", theme.slug()));
         png.write(&res, (SCREEN.0 as u32, SCREEN.1 as u32), 1.0, &file, |target| {
             let canvas = Canvas::begin(target, &res, &design)?;
             canvas.scene(Rect::new(0.0, 0.0, SCREEN.0, SCREEN.1), 0.0, &design.theme.scene);
-            let view = bar::View {
-                app: "Files",
-                title: "Holiday photos",
-                has_window: true,
-                song: Some("Stay a while, the day is new"),
-                battery: Some((82, false)),
-                clock: "Sun 20 Dec  10:24",
-            };
-            bar::draw(&canvas, &design, SCREEN.0, &view, &mut Touch::default());
-
-            let mut dock = sample_dock(shape);
-            let width = dock.window_width(SCREEN.0);
-            let over = width / 2.0 - 60.0;
-            let mut touch = Touch { pointer: Some((over, dock::HEIGHT - 40.0)), ..Default::default() };
-            dock.step(&design, &touch, 1000.0);
-            let left = (SCREEN.0 - width) / 2.0;
-            canvas.posed(0.0, 0.0, 1.0, (left, SCREEN.1 - dock::HEIGHT), || {
-                dock.draw(&canvas, &design, width, SCREEN.0, &mut touch);
-            });
-
-            let small = shape == DockShape::Islands;
-            let (w, _) = player::size(small);
-            let playing = song(16.0, theme != ThemeId::CottonCandy);
-            let view = player::View {
-                playing: Some(&playing),
-                words: &lyrics,
+            // The notch is open in this picture, so the cards leave room for all of it.
+            let mut taken = vec![Rect { h: 252.0, ..widgets::notch_area(SCREEN, 1.0) }];
+            for kind in Widget::ALL {
+                let size = kind.size();
+                let (x, y) = widgets::free_spot(size, &taken, SCREEN);
+                taken.push(Rect::new(x, y, size.0, size.1));
+                at(&canvas, x - widgets::MARGIN, y - widgets::MARGIN, &|| {
+                    sample.widget(&canvas, &res, &design, kind, true);
+                });
+            }
+            let scene = Scene {
+                mode: if theme == ThemeId::CloudLight { Mode::Closed } else { Mode::Open },
+                tall: theme == ThemeId::Noir,
+                playing: Some(&sample.playing),
+                words: &sample.words,
                 style: Style::Flow,
-                small,
-                elapsed: 16.0,
             };
-            canvas.posed(0.0, 0.0, 1.0, (SCREEN.0 - w - 12.0, bar::HEIGHT + 4.0), || {
-                Player::default().draw(&canvas, &res, &design, &view, &mut Touch::default());
+            at(&canvas, (SCREEN.0 - notch::SIZE.0) / 2.0, 0.0, &|| {
+                sample.notch(&canvas, &res, &design, &scene);
             });
+            let top = SCREEN.1 - 48.0;
+            let panel = |left: i32, right: i32| RECT { left, top: 3, right, bottom: 45 };
+            let panels = [panel(584, 911), panel(1292, 1532)];
+            at(&canvas, 0.0, top - taskbar::ABOVE, &|| taskbar::draw(&canvas, &design, &panels, 1.0, true));
+            sample_buttons(&canvas, &design, top);
             canvas.finish()
         })?;
     }
 
+    // Every state of the notch, and every lyrics animation in the middle of a move.
     let design = Preferences::default().resolve(true);
-    // Moments that show each animation in the middle of a move.
-    let moments = Style::ALL.map(|style| (style, if style == Style::Flow { 14.2 } else { 15.55 }));
-    sheet(
-        &res,
-        &png,
-        &folder.join("lyrics.png"),
-        &design,
-        false,
-        &moments.map(|(style, at)| (song(at, true), lyrics.clone(), style)),
-    )?;
-    let states =
-        [Words::Off, Words::Searching, Words::Missing, Words::Offline, lyrics.clone(), lyrics.clone()];
-    let mut states = states.map(|words| (song(16.0, false), words, Style::Glow));
-    // The last two: a break between lines, and an intro.
-    (states[4].0, states[5].0) = (song(34.0, true), song(3.0, true));
-    sheet(&res, &png, &folder.join("states.png"), &design, false, &states)?;
-    sheet(
-        &res,
-        &png,
-        &folder.join("small.png"),
-        &design,
-        true,
-        &moments.map(|(style, at)| (song(at, true), lyrics.clone(), style)),
-    )
-}
-
-fn sheet(
-    res: &Resources,
-    png: &PngWriter,
-    file: &Path,
-    design: &mochi_design::prefs::Design,
-    small: bool,
-    players: &[(Playing, Words, Style)],
-) -> Result<()> {
-    let (w, h) = player::size(small);
-    let size = (w as u32 * 3, h as u32 * 2);
-    png.write(res, size, 1.0, file, |target| {
-        let canvas = Canvas::begin(target, res, design)?;
+    let (w, h) = (notch::SIZE.0, 270.0);
+    let size = ((w * 3.0) as u32, (h * 5.0) as u32);
+    png.write(&res, size, 1.0, &folder.join("notch.png"), |target| {
+        let canvas = Canvas::begin(target, &res, &design)?;
         canvas.scene(Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32), 0.0, &design.theme.scene);
-        let started = Instant::now();
-        for (index, (playing, words, style)) in players.iter().enumerate() {
-            let view = player::View { playing: Some(playing), words, style: *style, small, elapsed: 16.0 };
-            let shift = ((index % 3) as f32 * w, (index / 3) as f32 * h);
-            canvas.posed(0.0, 0.0, 1.0, shift, || {
-                Player::default().draw(&canvas, res, design, &view, &mut Touch::default());
+        let place = |index: usize, mode, playing: Option<&Playing>, words: &Words, style| {
+            let scene = Scene { mode, tall: false, playing, words, style };
+            at(&canvas, (index % 3) as f32 * w, (index / 3) as f32 * h, &|| {
+                sample.notch(&canvas, &res, &design, &scene);
             });
+        };
+        place(0, Mode::Lip, None, &Words::Off, Style::Flow);
+        place(1, Mode::Closed, None, &Words::Off, Style::Flow);
+        place(2, Mode::Closed, Some(&sample.playing), &sample.words, Style::Flow);
+        place(3, Mode::Open, None, &Words::Off, Style::Flow);
+        let states = [Words::Off, Words::Searching, Words::Missing, Words::Offline, sample.words.clone()];
+        for (index, words) in states.iter().enumerate() {
+            let playing = song(if index == 4 { 34.0 } else { 16.0 }, index == 4);
+            place(4 + index, Mode::Open, Some(&playing), words, Style::Glow);
         }
-        eprintln!("{}: drawn in {:.1?}", file.display(), started.elapsed());
+        for (index, style) in Style::ALL.into_iter().enumerate() {
+            place(9 + index, Mode::Open, Some(&song(15.55, true)), &sample.words, style);
+        }
         canvas.finish()
-    })
+    })?;
+
+    // Widgets without music, in each theme.
+    let size = (372 * 4, 900);
+    png.write(&res, size, 1.0, &folder.join("widgets.png"), |target| {
+        let canvas = Canvas::begin(target, &res, &design)?;
+        for (index, theme) in ThemeId::ALL.into_iter().enumerate() {
+            let design = Preferences { theme, ..Default::default() }.resolve(true);
+            let left = index as f32 * 372.0;
+            canvas.scene(Rect::new(left, 0.0, 372.0, 900.0), 0.0, &design.theme.scene);
+            let mut taken = Vec::new();
+            for kind in Widget::ALL.into_iter().filter(|kind| *kind != Widget::System) {
+                let size = kind.size();
+                let (x, y) = widgets::free_spot(size, &taken, (376.0, 1000.0));
+                taken.push(Rect::new(x, y, size.0, size.1));
+                at(&canvas, left + x - widgets::MARGIN, y - widgets::MARGIN, &|| {
+                    sample.widget(&canvas, &res, &design, kind, false);
+                });
+            }
+        }
+        canvas.finish()
+    })?;
+
+    // The icons: on a tile for the program, plain for the small one near the clock.
+    for side in [16u32, 20, 24, 32, 40, 48, 64, 128, 256] {
+        let s = side as f32;
+        png.write(&res, (side, side), 1.0, &folder.join(format!("app-{side}.png")), |target| {
+            let canvas = Canvas::begin(target, &res, &design)?;
+            canvas.scene(Rect::new(0.0, 0.0, s, s), s * 0.23, &design.theme.scene);
+            let w = s * 0.82;
+            canvas.mascot((s - w) / 2.0, s * 0.14, w, Expression::Calm, 0.0, &design.theme.mascot);
+            canvas.finish()
+        })?;
+        png.write(&res, (side, side), 1.0, &folder.join(format!("tray-{side}.png")), |target| {
+            let canvas = Canvas::begin(target, &res, &design)?;
+            canvas.mascot(0.0, s * 0.08, s, Expression::Calm, 0.0, &design.theme.mascot);
+            canvas.finish()
+        })?;
+    }
+    Ok(())
 }

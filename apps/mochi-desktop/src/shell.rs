@@ -1,88 +1,149 @@
-//! The three windows, and everything that happens to them.
+//! The notch, the panels behind the taskbar and the widgets, and everything
+//! that happens to them.
 //!
 //! All state is on one thread. It sleeps until Windows reports a change, and
 //! only draws in a loop while something is moving.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use mochi_design::Preferences;
 use mochi_design::prefs::Design;
-use mochi_design::tokens::{Motion, approach};
-use mochi_paint::{Gpu, Picture, Rect, Resources, Surface, is_lost};
+use mochi_paint::{Canvas, Gpu, Rect, Resources, Surface, is_lost};
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::*;
-use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
-use crate::apps::{self, App, Identity, OpenWindow};
-use crate::bar;
-use crate::dock::{self, Dock, Tile};
+use crate::apps::{self, Cover};
+use crate::facts::{self, Battery, Focus, Load, LoadMeter, Loudness, Now};
 use crate::media::{Media, Playing, Words};
-use crate::player::{self, Next, Player};
-use crate::settings::{self, Settings};
+use crate::notch::{self, Mode, Notch};
+use crate::player::{Next, Player};
+use crate::settings::{self, Placed, Settings};
+use crate::taskbar::{self, Taskbar};
 use crate::touch::Touch;
+use crate::tray;
+use crate::widgets::{self, Widget};
 
 mod events;
-use events::{follow_front, listen, set_timer, tick_clock, window_proc};
+use events::{listen, set_timer, tick_clock, window_proc};
 
 const CLASS: PCWSTR = w!("MochiDesktop");
-const BAR_TITLE: PCWSTR = w!("MOCHI menu bar");
+const TITLE: PCWSTR = w!("MOCHI");
 
-const APPBAR: u32 = WM_APP + 1;
+const TRAY: u32 = WM_APP + 1;
 const MEDIA: u32 = WM_APP + 2;
 const FRONT: u32 = WM_APP + 3;
+const BAR_MOVED: u32 = WM_APP + 4;
+const BAR_MEASURED: u32 = WM_APP + 5;
 
-/// Timers. All belong to the bar's window.
-const WAKE_PLAYER: usize = 1;
-const REFRESH: usize = 2;
-const FRAME: usize = 3;
-const CLOCK: usize = 4;
-const HIDE_DOCK: usize = 5;
+/// Timers. All belong to the hidden main window.
+const WAKE_NOTCH: usize = 1;
+const WAKE_MUSIC: usize = 2;
+const WAKE_FOCUS: usize = 3;
+const FRAME: usize = 4;
+const CLOCK: usize = 5;
 const NEXT_LINE: usize = 6;
 const PLACE: usize = 7;
+const DWELL: usize = 8;
+const LEAVE: usize = 9;
+const LOAD: usize = 10;
+const REFRESH: usize = 11;
+const MEASURE: usize = 12;
+const FOCUS_DONE: usize = 13;
 
-/// Size of the app icons that are loaded, in pixels.
-const ICON: i32 = 96;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    Bar,
-    Dock,
-    Player,
+    Notch,
+    Widget(Widget),
 }
 
 struct Pane {
     hwnd: HWND,
     surface: Option<Surface>,
-    /// In DIPs.
-    size: (f32, f32),
+    size: (u32, u32),
+    dpi: f32,
     touch: Touch,
     dirty: bool,
     shown: bool,
     tracking: bool,
 }
 
-/// Which part of the dock's window takes clicks. The rest lets them through.
-#[derive(Clone, Copy, PartialEq)]
-enum Reach {
-    All,
-    Panel,
-    Edge,
+impl Pane {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            surface: None,
+            size: (0, 0),
+            dpi: 96.0,
+            touch: Touch::default(),
+            dirty: true,
+            shown: false,
+            tracking: false,
+        }
+    }
+
+    /// Moves and sizes the window, in pixels. `after` is the window in front of it.
+    fn put(&mut self, gpu: &Gpu, at: (i32, i32), size: (i32, i32), after: Option<HWND>) -> Result<()> {
+        let order = if after.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER };
+        let flags = order | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        // SAFETY: our own live window.
+        unsafe { SetWindowPos(self.hwnd, after, at.0, at.1, size.0, size.1, flags)? };
+        let size = (size.0.max(1) as u32, size.1.max(1) as u32);
+        match self.surface.as_mut() {
+            Some(surface) => surface.resize(size)?,
+            None => {
+                self.surface = Some(Surface::new(gpu, self.hwnd, size)?);
+                self.dirty = true;
+            }
+        }
+        if self.size != size {
+            (self.size, self.dirty) = (size, true);
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, visible: bool) {
+        if self.shown != visible {
+            (self.shown, self.dirty) = (visible, true);
+            // SAFETY: our own live window.
+            let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+        }
+    }
+
+    /// Draws if something changed.
+    fn draw(
+        &mut self,
+        gpu: &Gpu,
+        res: &Resources,
+        design: &Design,
+        paint: impl FnOnce(&Canvas, &mut Touch),
+    ) -> Result<()> {
+        if !self.shown || !self.dirty {
+            return Ok(());
+        }
+        let Some(surface) = &self.surface else { return Ok(()) };
+        self.dirty = false;
+        surface.draw(gpu, res, design, self.dpi, |canvas| paint(canvas, &mut self.touch))
+    }
+}
+
+struct Card {
+    kind: Widget,
+    pane: Pane,
+    /// Without the shadow, in pixels.
+    rect: RECT,
+    player: Player,
 }
 
 struct Shell {
@@ -91,31 +152,32 @@ struct Shell {
     settings: Settings,
     file: PathBuf,
     design: Rc<Design>,
+    /// Whether the taskbar itself is dark.
+    dark: bool,
     dpi: f32,
     /// The main screen in pixels.
     screen: (i32, i32),
-    bar: Pane,
-    dock_pane: Pane,
-    player_pane: Pane,
-    dock: Dock,
-    player: Player,
-    kept: Vec<App>,
-    icons: HashMap<String, Option<Picture>>,
+    notch_pane: Pane,
+    notch: Notch,
+    /// The part of the notch's window that takes clicks, in pixels.
+    reach: RECT,
+    /// The panels behind the taskbar.
+    plate: Pane,
+    taskbar: Taskbar,
+    cards: Vec<Card>,
+    /// The widget that is being moved, and where on it the pointer is.
+    drag: Option<(Widget, (i32, i32))>,
     media: Media,
     playing: Option<Playing>,
     words: Words,
     song: Option<String>,
-    front: Option<HWND>,
-    front_name: String,
-    front_title: String,
-    battery: Option<(u8, bool)>,
-    clock: String,
-    /// 0 is in place, 1 is below the screen.
-    sunk: f32,
-    covered: bool,
-    called: bool,
-    reach: Option<Reach>,
-    fullscreen: bool,
+    now: Now,
+    battery: Option<Battery>,
+    meter: LoadMeter,
+    load: Load,
+    loudness: Loudness,
+    focus: Focus,
+    cover: Cover,
     last_frame: Instant,
     moving: bool,
 }
@@ -123,10 +185,11 @@ struct Shell {
 thread_local! {
     /// The window procedure gets no user state, and everything is on one thread.
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
-    /// Where the event listeners below report to.
+    /// The hidden window that owns the timers and the small icon.
+    static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static BAR: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    static FRONT_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(HWINEVENTHOOK(std::ptr::null_mut())) };
-    /// Windows sends this message when Explorer has restarted and forgot the bar.
+    static BAR_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(HWINEVENTHOOK(std::ptr::null_mut())) };
+    /// Windows sends this message when Explorer has restarted.
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -138,22 +201,33 @@ fn with<T>(work: impl FnOnce(&mut Shell) -> T) -> Option<T> {
 
 pub fn running() -> Option<HWND> {
     // SAFETY: the strings are static.
-    unsafe { FindWindowW(CLASS, BAR_TITLE).ok() }
+    unsafe { FindWindowW(CLASS, TITLE).ok() }
+}
+
+fn window(title: &str, extra: WINDOW_EX_STYLE) -> Result<HWND> {
+    let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra;
+    // SAFETY: the class is registered before the first call; the title outlives the call.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let title = HSTRING::from(title);
+        CreateWindowExW(style, CLASS, &title, WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)
+    }
 }
 
 pub fn run() -> Result<()> {
     if running().is_some() {
         return Ok(());
     }
+    // A crash must not leave the taskbar in pieces.
+    taskbar::restore_after_a_crash();
     // SAFETY: standard set-up on the main thread; pointers are to locals or statics.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
-            hInstance: instance,
+            hInstance: GetModuleHandleW(None)?.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: CLASS,
             ..Default::default()
@@ -161,48 +235,46 @@ pub fn run() -> Result<()> {
         if RegisterClassExW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        let window = |title: PCWSTR, extra: WINDOW_EX_STYLE| {
-            let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | extra;
-            CreateWindowExW(style, CLASS, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)
-        };
-        let bar = window(BAR_TITLE, WS_EX_NOACTIVATE)?;
-        let dock = window(w!("MOCHI dock"), WS_EX_NOACTIVATE)?;
-        let player = window(w!("MOCHI music player"), WINDOW_EX_STYLE::default())?;
-        BAR.set(bar);
+        let main = window("MOCHI", WINDOW_EX_STYLE(0))?;
+        let notch = window("MOCHI notch", WS_EX_TOPMOST)?;
+        let plate = window("MOCHI taskbar", WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT)?;
+        MAIN.set(main);
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
 
-        let shell = Shell::new(bar, dock, player)?;
-        SHELL.set(Some(shell));
-        reserve_bar(bar, true);
+        SHELL.set(Some(Shell::new(main, notch, plate)?));
+        tray::add(main, TRAY);
+        tick_clock();
         with(|s| {
-            s.refresh_front();
-            s.refresh_tiles();
-            s.place()
+            s.make_cards()?;
+            s.place()?;
+            s.refresh_cover();
+            Ok::<(), windows::core::Error>(())
         })
         .transpose()?;
         listen();
-        tick_clock(bar);
+    }
 
-        let mut message = MSG::default();
-        loop {
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                if message.message == WM_QUIT {
-                    return if message.wParam.0 == 0 {
-                        Ok(())
-                    } else {
-                        Err(windows::core::Error::from(E_FAIL))
-                    };
-                }
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: the usual message loop; the out pointer is to a local.
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() } {
+            if message.message == WM_QUIT {
+                return if message.wParam.0 == 0 { Ok(()) } else { Err(E_FAIL.into()) };
+            }
+            // SAFETY: `message` was filled in above.
+            unsafe {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            if frame() {
-                // Wait for the screen, and draw at most about 60 times a second.
-                let started = Instant::now();
-                while DwmFlush().is_ok() && started.elapsed().as_millis() < 12 {}
-            } else {
-                let _ = WaitMessage();
-            }
+        }
+        if frame() {
+            // Wait for the screen, and draw at most about 60 times a second.
+            let started = Instant::now();
+            // SAFETY: no arguments.
+            while unsafe { DwmFlush() }.is_ok() && started.elapsed().as_millis() < 12 {}
+        } else {
+            // SAFETY: no arguments.
+            let _ = unsafe { WaitMessage() };
         }
     }
 }
@@ -216,7 +288,7 @@ fn frame() -> bool {
     match drawn {
         Some(Err(error)) => {
             eprintln!("mochi-desktop: drawing failed: {error}");
-            // SAFETY: ends our own message loop.
+            // SAFETY: ends our own message loop. `main` then restores the taskbar.
             unsafe { PostQuitMessage(1) };
             false
         }
@@ -236,90 +308,59 @@ fn system_animations() -> bool {
     read.is_err() || on.as_bool()
 }
 
-/// Keeps the top of the screen free for the bar, or gives it back.
-fn reserve_bar(hwnd: HWND, keep: bool) {
-    // SAFETY: `data` is valid for each call; the window is ours.
+/// The window that shows the desktop icons.
+fn desktop() -> Option<HWND> {
+    // SAFETY: plain searches with static names.
     unsafe {
-        let mut data = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
-            hWnd: hwnd,
-            uCallbackMessage: APPBAR,
-            uEdge: ABE_TOP,
-            ..Default::default()
-        };
-        SHAppBarMessage(ABM_REMOVE, &mut data);
-        if keep {
-            let height = (bar::HEIGHT * GetDpiForWindow(hwnd) as f32 / 96.0).round() as i32;
-            SHAppBarMessage(ABM_NEW, &mut data);
-            data.rc = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: height };
-            SHAppBarMessage(ABM_QUERYPOS, &mut data);
-            data.rc.bottom = data.rc.top + height;
-            SHAppBarMessage(ABM_SETPOS, &mut data);
+        let has_icons = |hwnd: HWND| FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None).is_ok();
+        let main = FindWindowW(w!("Progman"), None).ok()?;
+        if has_icons(main) {
+            return Some(main);
         }
+        let mut last = None;
+        while let Ok(next) = FindWindowExW(None, last, w!("WorkerW"), None) {
+            if has_icons(next) {
+                return Some(next);
+            }
+            last = Some(next);
+        }
+        Some(main)
     }
 }
 
-/// Whether a window fills the whole screen, and whether it reaches under the dock,
-/// which is centred, `half` pixels wide to each side, and `tall` pixels high.
-fn coverage(front: Option<RECT>, (width, height): (i32, i32), half: f32, tall: f32) -> (bool, bool) {
-    let Some(r) = front else { return (false, false) };
-    let full = r.left <= 0 && r.top <= 0 && r.right >= width && r.bottom >= height;
-    let (middle, top) = (width as f32 / 2.0, height as f32 - tall);
-    let under =
-        (r.left as f32) < middle + half && (r.right as f32) > middle - half && (r.bottom as f32) > top;
-    (full, under)
-}
-
-/// Removes the windows of one app from the list and returns them.
-fn take(windows: &mut Vec<OpenWindow>, identity: &Identity) -> Vec<HWND> {
-    let (mine, rest): (Vec<_>, Vec<_>) = windows.drain(..).partition(|w| w.identity.same_app(identity));
-    *windows = rest;
-    mine.into_iter().map(|w| w.hwnd).collect()
-}
-
 impl Shell {
-    fn new(bar: HWND, dock: HWND, player: HWND) -> Result<Self> {
+    fn new(main: HWND, notch: HWND, plate: HWND) -> Result<Self> {
         let file = settings::file();
         let settings = Settings::load(&file);
         let res = Resources::new()?;
-        let pane = |hwnd| Pane {
-            hwnd,
-            surface: None,
-            size: (1.0, 1.0),
-            touch: Touch::default(),
-            dirty: true,
-            shown: false,
-            tracking: false,
-        };
         let design = Preferences { theme: settings.theme, ..Default::default() }.resolve(system_animations());
-        let pins = settings.dock_apps.clone().unwrap_or_else(apps::taskbar_pins);
+        let mut taskbar = Taskbar::new(main, BAR_MEASURED);
+        BAR.set(taskbar.look_again().unwrap_or_default());
         Ok(Self {
             gpu: Gpu::new(&res)?,
             res,
             design: Rc::new(design),
+            dark: taskbar::windows_is_dark(),
             dpi: 96.0,
             screen: (1, 1),
-            bar: pane(bar),
-            dock_pane: pane(dock),
-            player_pane: pane(player),
-            dock: Dock::new(settings.dock_shape),
-            player: Player::default(),
-            kept: pins.iter().filter_map(|pin| apps::app_from(pin)).collect(),
-            icons: HashMap::new(),
-            media: Media::start(bar, MEDIA, settings.lyrics_online, file.with_file_name("lyrics")),
+            notch_pane: Pane::new(notch),
+            notch: Notch::default(),
+            reach: RECT::default(),
+            plate: Pane::new(plate),
+            taskbar,
+            cards: Vec::new(),
+            drag: None,
+            media: Media::start(main, MEDIA, settings.lyrics_online, file.with_file_name("lyrics")),
             playing: None,
             words: Words::default(),
             song: None,
-            front: None,
-            front_name: String::new(),
-            front_title: String::new(),
+            now: Now::default(),
             battery: None,
-            clock: String::new(),
-            sunk: 0.0,
-            covered: false,
-            called: false,
-            reach: None,
-            fullscreen: false,
+            meter: LoadMeter::default(),
+            load: Load::default(),
+            loudness: Loudness::default(),
+            focus: Focus::default(),
+            cover: Cover::default(),
             last_frame: Instant::now(),
             moving: false,
             settings,
@@ -327,22 +368,27 @@ impl Shell {
         })
     }
 
-    fn pane(&mut self, kind: Kind) -> &mut Pane {
+    fn pane(&mut self, kind: Kind) -> Option<&mut Pane> {
         match kind {
-            Kind::Bar => &mut self.bar,
-            Kind::Dock => &mut self.dock_pane,
-            Kind::Player => &mut self.player_pane,
+            Kind::Notch => Some(&mut self.notch_pane),
+            Kind::Widget(kind) => self.cards.iter_mut().find(|c| c.kind == kind).map(|c| &mut c.pane),
         }
     }
 
     fn kind(&self, hwnd: HWND) -> Option<Kind> {
-        [(self.bar.hwnd, Kind::Bar), (self.dock_pane.hwnd, Kind::Dock), (self.player_pane.hwnd, Kind::Player)]
-            .into_iter()
-            .find_map(|(own, kind)| (own == hwnd).then_some(kind))
+        if hwnd == self.notch_pane.hwnd {
+            return Some(Kind::Notch);
+        }
+        self.cards.iter().find(|card| card.pane.hwnd == hwnd).map(|card| Kind::Widget(card.kind))
     }
 
     fn redraw_all(&mut self) {
-        (self.bar.dirty, self.dock_pane.dirty, self.player_pane.dirty) = (true, true, true);
+        (self.notch_pane.dirty, self.plate.dirty) = (true, true);
+        self.redraw_cards(&Widget::ALL);
+    }
+
+    fn redraw_cards(&mut self, kinds: &[Widget]) {
+        self.cards.iter_mut().filter(|c| kinds.contains(&c.kind)).for_each(|card| card.pane.dirty = true);
     }
 
     fn save(&self) {
@@ -351,83 +397,140 @@ impl Shell {
         }
     }
 
+    /// Creates and removes widget windows until they match the settings.
+    fn make_cards(&mut self) -> Result<()> {
+        let wanted: Vec<Widget> = self.settings.widgets.iter().map(|w| w.kind).collect();
+        let (keep, gone): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.cards).into_iter().partition(|card| wanted.contains(&card.kind));
+        self.cards = keep;
+        for card in gone {
+            let hwnd = card.pane.hwnd;
+            drop(card);
+            // SAFETY: our own window, and nothing draws in it any more.
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        for kind in wanted {
+            if !self.cards.iter().any(|card| card.kind == kind) {
+                let hwnd = window(&format!("MOCHI widget {}", kind.label()), WINDOW_EX_STYLE(0))?;
+                let (pane, player) = (Pane::new(hwnd), Player::default());
+                self.cards.push(Card { kind, pane, rect: RECT::default(), player });
+            }
+        }
+        if self.cards.iter().any(|card| card.kind == Widget::System) {
+            self.load = self.meter.read();
+            set_timer(LOAD, 600);
+        }
+        Ok(())
+    }
+
     /// Puts the windows where they belong and shows them.
     fn place(&mut self) -> Result<()> {
-        // SAFETY: plain queries.
+        // SAFETY: plain queries; out pointers are to locals.
         unsafe {
-            self.dpi = GetDpiForWindow(self.bar.hwnd).max(96) as f32;
+            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let (mut x, mut y) = (96, 96);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+            self.dpi = x.max(96) as f32;
             self.screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         }
         let scale = self.dpi / 96.0;
-        let (w, h) = (self.screen.0 as f32 / scale, self.screen.1 as f32 / scale);
-        self.put(Kind::Bar, (w, bar::HEIGHT), (0, 0))?;
-
-        let width = self.dock.window_width(w);
-        let left = ((w - width) / 2.0 * scale).round() as i32;
-        self.put(Kind::Dock, (width, dock::HEIGHT), (left, ((h - dock::HEIGHT) * scale).round() as i32))?;
-
-        let size = player::size(self.settings.player_small);
-        let right = ((w - size.0 - 4.0) * scale) as i32;
-        let at = self.settings.player_at.unwrap_or((right, (bar::HEIGHT * scale) as i32 - 4));
-        // A saved place may be on a screen that is gone.
-        let at = (at.0.clamp(-40, (self.screen.0 - 120).max(0)), at.1.clamp(0, (self.screen.1 - 120).max(0)));
-        self.put(Kind::Player, size, at)?;
-        self.reach = None;
-        self.refresh_cover();
-        self.show();
+        let size = ((notch::SIZE.0 * scale) as i32, (notch::SIZE.1 * scale) as i32);
+        self.notch_pane.dpi = self.dpi;
+        self.notch_pane.put(&self.gpu, ((self.screen.0 - size.0) / 2, 0), size, None)?;
+        self.place_cards()?;
+        self.refresh_taskbar()?;
         self.redraw_all();
         Ok(())
     }
 
-    fn put(&mut self, kind: Kind, size: (f32, f32), at: (i32, i32)) -> Result<()> {
-        let scale = self.dpi / 96.0;
-        let pixels = ((size.0 * scale).round() as i32, (size.1 * scale).round() as i32);
-        let hwnd = self.pane(kind).hwnd;
-        // SAFETY: our own live window.
-        unsafe { SetWindowPos(hwnd, None, at.0, at.1, pixels.0, pixels.1, SWP_NOZORDER | SWP_NOACTIVATE)? };
-        let pixels = (pixels.0 as u32, pixels.1 as u32);
-        match self.pane(kind).surface.as_mut() {
-            Some(surface) => surface.resize(pixels)?,
-            None => {
-                let surface = Surface::new(&self.gpu, hwnd, pixels)?;
-                self.pane(kind).surface = Some(surface);
+    fn place_cards(&mut self) -> Result<()> {
+        let dpi = self.dpi * self.settings.widget_size.scale();
+        let scale = dpi / 96.0;
+        let px = |v: f32| (v * scale).round() as i32;
+        let screen = (self.screen.0 as f32 / scale, self.screen.1 as f32 / scale);
+        // Those with a place first, so new ones go around them.
+        let mut taken = vec![widgets::notch_area(screen, self.settings.widget_size.scale())];
+        let mut order: Vec<usize> = (0..self.settings.widgets.len()).collect();
+        order.sort_by_key(|index| self.settings.widgets[*index].at.is_none());
+        for index in order {
+            let Placed { kind, at } = self.settings.widgets[index];
+            let (w, h) = kind.size();
+            let (width, height) = (px(w), px(h));
+            let (x, y) = at.unwrap_or_else(|| {
+                let spot = widgets::free_spot((w, h), &taken, screen);
+                (px(spot.0), px(spot.1))
+            });
+            // A saved place may be outside a screen that became smaller.
+            let x = x.clamp(0, (self.screen.0 - width).max(0));
+            let y = y.clamp(0, (self.screen.1 - height).max(0));
+            self.settings.widgets[index].at = Some((x, y));
+            taken.push(Rect::new(x as f32 / scale, y as f32 / scale, w, h));
+            let margin = px(widgets::MARGIN);
+            if let Some(card) = self.cards.iter_mut().find(|card| card.kind == kind) {
+                card.rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+                card.pane.dpi = dpi;
+                let size = (width + margin * 2, height + margin * 2);
+                card.pane.put(&self.gpu, (x - margin, y - margin), size, None)?;
             }
         }
-        let pane = self.pane(kind);
-        (pane.size, pane.dirty) = (size, true);
+        self.sink();
         Ok(())
+    }
+
+    /// Keeps the widgets directly in front of the desktop: behind all other
+    /// windows, and still visible after Windows+D.
+    fn sink(&self) {
+        let Some(desktop) = desktop() else { return };
+        for card in &self.cards {
+            // SAFETY: plain queries and a move of our own window.
+            unsafe {
+                let mut above = GetWindow(desktop, GW_HWNDPREV).ok();
+                let mut placed = false;
+                while let Some(hwnd) = above.filter(|hwnd| self.cards.iter().any(|c| c.pane.hwnd == *hwnd)) {
+                    placed |= hwnd == card.pane.hwnd;
+                    above = GetWindow(hwnd, GW_HWNDPREV).ok();
+                }
+                if !placed {
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                    let _ = SetWindowPos(card.pane.hwnd, Some(above.unwrap_or(HWND_TOP)), 0, 0, 0, 0, flags);
+                }
+            }
+        }
     }
 
     /// Shows or hides each window. A full-screen app gets the whole screen.
     fn show(&mut self) {
-        let free = !self.fullscreen;
-        let player = free && self.settings.player_open;
-        self.dock.player_open = self.settings.player_open;
-        for (kind, visible) in [(Kind::Bar, free), (Kind::Dock, free), (Kind::Player, player)] {
-            let pane = self.pane(kind);
-            if pane.shown != visible {
-                (pane.shown, pane.dirty) = (visible, true);
-                // SAFETY: our own live window.
-                let _ = unsafe { ShowWindow(pane.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
-            }
+        self.notch_pane.show(self.settings.notch && !self.cover.full);
+        self.plate.show(!self.taskbar.panels.is_empty() && !self.cover.full);
+        self.cards.iter_mut().for_each(|card| card.pane.show(true));
+    }
+
+    /// Shapes the taskbar and puts the panels behind it.
+    fn refresh_taskbar(&mut self) -> Result<()> {
+        let scale = self.dpi / 96.0;
+        let before = self.taskbar.panels.clone();
+        self.taskbar.shape(self.settings.taskbar, self.screen, scale);
+        self.plate.dirty |= before != self.taskbar.panels;
+        if let Some(hwnd) = self.taskbar.hwnd().filter(|_| !self.taskbar.panels.is_empty()) {
+            let above = (taskbar::ABOVE * scale).round() as i32;
+            let rect = self.taskbar.rect;
+            let size = (rect.right - rect.left, rect.bottom - rect.top + above);
+            self.plate.dpi = self.dpi;
+            self.plate.put(&self.gpu, (rect.left, rect.top - above), size, Some(hwnd))?;
         }
-        self.dock_pane.dirty = true;
+        self.show();
+        Ok(())
     }
 
     /// The graphics device was lost: make everything on it again.
     fn rebuild(&mut self) -> Result<()> {
-        self.icons.clear();
-        self.player.forget();
-        for tile in &mut self.dock.tiles {
-            if let Tile::App { picture, .. } = tile {
-                *picture = None;
-            }
-        }
-        for kind in [Kind::Bar, Kind::Dock, Kind::Player] {
-            self.pane(kind).surface = None;
+        self.notch.player.forget();
+        (self.notch_pane.surface, self.plate.surface) = (None, None);
+        for card in &mut self.cards {
+            card.player.forget();
+            card.pane.surface = None;
         }
         self.gpu = Gpu::new(&self.res)?;
-        self.refresh_tiles();
         self.place()
     }
 
@@ -437,206 +540,113 @@ impl Shell {
         let elapsed = if self.moving { (now - self.last_frame).as_secs_f32() * 1000.0 } else { 8.0 };
         self.last_frame = now;
         let design = self.design.clone();
+        let (gpu, res) = (&self.gpu, &self.res);
         let mut more = false;
 
-        if self.dock_pane.shown {
-            if self.dock.step(&design, &self.dock_pane.touch, elapsed) {
-                (self.dock_pane.dirty, more) = (true, true);
-            }
-            let away = self.covered && !self.called;
-            let before = self.sunk;
-            self.sunk = approach(before, f32::from(u8::from(away)), elapsed, design.duration(Motion::Settle));
-            if self.sunk != before {
-                more = true;
-                if let Some(surface) = &self.dock_pane.surface {
-                    let depth = (dock::HEIGHT * self.dpi / 96.0) * self.sunk;
-                    surface.shift(&self.gpu, depth)?;
-                }
-            }
-            self.set_reach(if away {
-                Reach::Edge
-            } else if self.dock_pane.touch.pointer.is_some() || more {
-                Reach::All
-            } else {
-                Reach::Panel
-            });
-        }
+        let (panels, scale, dark) = (&self.taskbar.panels, self.dpi / 96.0, self.dark);
+        self.plate.draw(gpu, res, &design, |canvas, _| {
+            taskbar::draw(canvas, &design, panels, scale, dark);
+        })?;
 
-        let screen = self.screen.0 as f32 * 96.0 / self.dpi;
-        if self.bar.shown && std::mem::take(&mut self.bar.dirty) {
-            let view = bar::View {
-                app: &self.front_name,
-                title: &self.front_title,
-                has_window: self.front.is_some(),
-                song: self.song.as_deref(),
+        if self.notch_pane.shown && self.notch_pane.dirty {
+            let playing = self.playing.as_ref().is_some_and(|p| p.playing);
+            let view = notch::View {
+                now: &self.now,
                 battery: self.battery,
-                clock: &self.clock,
-            };
-            let pane = &mut self.bar;
-            let width = pane.size.0;
-            if let Some(surface) = &pane.surface {
-                surface.draw(&self.gpu, &self.res, &design, self.dpi, |canvas| {
-                    bar::draw(canvas, &design, width, &view, &mut pane.touch);
-                })?;
-            }
-        }
-        if self.dock_pane.shown && std::mem::take(&mut self.dock_pane.dirty) {
-            let pane = &mut self.dock_pane;
-            let width = pane.size.0;
-            if let Some(surface) = &pane.surface {
-                surface.draw(&self.gpu, &self.res, &design, self.dpi, |canvas| {
-                    self.dock.draw(canvas, &design, width, screen, &mut pane.touch);
-                })?;
-            }
-        }
-        if self.player_pane.shown && std::mem::take(&mut self.player_pane.dirty) {
-            let view = player::View {
+                focus: &self.focus,
+                song: self.song.as_deref(),
                 playing: self.playing.as_ref(),
                 words: &self.words,
                 style: self.settings.style(),
-                small: self.settings.player_small,
+                tall: self.settings.notch_tall,
+                loudness: if playing { self.loudness.read() } else { 0.0 },
                 elapsed,
             };
             let mut next = Next::Never;
-            let pane = &mut self.player_pane;
-            if let Some(surface) = &pane.surface {
-                surface.draw(&self.gpu, &self.res, &design, self.dpi, |canvas| {
-                    next = self.player.draw(canvas, &self.res, &design, &view, &mut pane.touch);
-                })?;
-            }
+            let notch = &mut self.notch;
+            self.notch_pane.draw(gpu, res, &design, |canvas, touch| {
+                next = notch.draw(canvas, res, &design, &view, touch);
+            })?;
             match next {
-                Next::Frame => (self.player_pane.dirty, more) = (true, true),
-                Next::After(seconds) => set_timer(WAKE_PLAYER, (seconds * 1000.0).ceil() as u32),
+                Next::Frame => (self.notch_pane.dirty, more) = (true, true),
+                Next::After(seconds) => set_timer(WAKE_NOTCH, (seconds * 1000.0).ceil() as u32),
                 Next::Never => {}
             }
         }
+
+        // Behind a maximised window nobody sees the widgets.
+        if !self.cover.desktop && !self.cover.full {
+            let view = widgets::View {
+                now: &self.now,
+                battery: self.battery,
+                load: self.load,
+                focus: &self.focus,
+                playing: self.playing.as_ref(),
+                words: &self.words,
+                style: self.settings.style(),
+                elapsed,
+            };
+            for card in &mut self.cards {
+                let (kind, player) = (card.kind, &mut card.player);
+                let mut next = Next::Never;
+                card.pane.draw(gpu, res, &design, |canvas, touch| {
+                    next = widgets::draw(kind, canvas, res, &design, &view, player, touch);
+                })?;
+                let timer = if kind == Widget::Focus { WAKE_FOCUS } else { WAKE_MUSIC };
+                match next {
+                    Next::Frame => (card.pane.dirty, more) = (true, true),
+                    Next::After(seconds) => set_timer(timer, (seconds * 1000.0).ceil() as u32),
+                    Next::Never => {}
+                }
+            }
+        }
+        self.set_reach();
         self.moving = more;
         Ok(more)
     }
 
-    fn set_reach(&mut self, reach: Reach) {
-        if self.reach == Some(reach) {
-            return;
-        }
-        self.reach = Some(reach);
+    /// Only the notch itself takes clicks, not the empty window around it.
+    fn set_reach(&mut self) {
         let scale = self.dpi / 96.0;
-        let (width, height) = self.dock_pane.size;
-        let screen = self.screen.0 as f32 / scale;
-        let rest = self.dock.rest_area(screen, width);
-        let area = match reach {
-            Reach::All => Rect::new(0.0, 0.0, width, height),
-            Reach::Panel => rest,
-            Reach::Edge => Rect::new(rest.x, height - 2.0, rest.w, 2.0),
-        };
+        let r = self.notch.rect();
         let px = |v: f32| (v * scale).round() as i32;
-        // SAFETY: the system owns the region once it is set.
-        unsafe {
-            let region = CreateRectRgn(px(area.x), px(area.y), px(area.right()), px(area.bottom()));
-            SetWindowRgn(self.dock_pane.hwnd, Some(region), false);
+        let (left, right) = (px(r.x - 14.0), px(r.right() + 14.0));
+        let reach = RECT { left, top: 0, right, bottom: px(r.bottom()) + 1 };
+        if self.reach != reach {
+            self.reach = reach;
+            // SAFETY: the system owns the region once it is set.
+            unsafe {
+                let region = CreateRectRgn(reach.left, reach.top, reach.right, reach.bottom);
+                SetWindowRgn(self.notch_pane.hwnd, Some(region), false);
+            }
         }
     }
 
-    /// Which app is in front, and whether it covers the dock.
-    fn refresh_front(&mut self) {
-        // SAFETY: plain query.
-        let now = unsafe { GetForegroundWindow() };
-        if !now.is_invalid() && apps::is_ours(now) {
-            return;
-        }
-        let front = apps::front_window();
-        if front != self.front || front.is_none() {
-            self.front = front;
-            self.front_name =
-                front.map_or_else(|| "Desktop".to_owned(), |h| apps::name_of(&apps::identify(h)));
-            follow_front(front);
-        }
-        let title = front.map(apps::title).unwrap_or_default();
-        // "Page - Browser" next to "Browser" would say it twice.
-        let ending = [format!(" - {}", self.front_name), format!(" — {}", self.front_name)];
-        let title = ending.iter().find_map(|e| title.strip_suffix(e.as_str())).unwrap_or(&title);
-        self.front_title = if title == self.front_name { String::new() } else { title.to_owned() };
-        self.dock.front = front;
-        (self.bar.dirty, self.dock_pane.dirty) = (true, true);
-        self.refresh_cover();
-        self.show();
-    }
-
+    /// What the window in front covers.
     fn refresh_cover(&mut self) {
-        // SAFETY: plain query of a window handle that may be gone.
-        let front = self.front.filter(|h| unsafe { !IsIconic(*h).as_bool() }).and_then(apps::bounds);
-        let scale = self.dpi / 96.0;
-        let half = self.dock.rest_width(self.screen.0 as f32 / scale) * scale / 2.0;
-        (self.fullscreen, self.covered) = coverage(front, self.screen, half, (dock::HEIGHT - 70.0) * scale);
-    }
-
-    /// Matches open windows with the apps in the dock.
-    fn refresh_tiles(&mut self) {
-        let mut windows = apps::open_windows();
-        let mut entries: Vec<(App, Vec<HWND>, bool)> = Vec::new();
-        for app in &self.kept {
-            entries.push((app.clone(), take(&mut windows, &app.identity), true));
-        }
-        let mut starting = HashMap::new();
-        for tile in std::mem::take(&mut self.dock.tiles) {
-            if let Tile::App { app, kept, starting: since, .. } = tile {
-                starting.insert(app.launch.clone(), since);
-                let known = self.kept.iter().any(|k| k.launch == app.launch);
-                let open = if kept && known { Vec::new() } else { take(&mut windows, &app.identity) };
-                if !open.is_empty() {
-                    entries.push((app, open, false));
-                }
+        let strip = (34.0 * self.dpi / 96.0) as i32;
+        let Some(cover) = apps::cover(self.screen, strip) else { return };
+        if cover != self.cover {
+            self.cover = cover;
+            self.show();
+            if self.notch.mode != Mode::Open {
+                self.rest_notch();
             }
         }
-        while let Some(first) = windows.first().map(|w| w.identity.clone()) {
-            let app = apps::app_of(&first);
-            let mut own = take(&mut windows, &first);
-            if own.is_empty() {
-                // A window that does not even match itself still gets a tile.
-                own.push(windows.remove(0).hwnd);
-            }
-            entries.push((app, own, false));
-        }
-        let mut tiles = vec![Tile::Start];
-        for (app, windows, kept) in entries {
-            let picture = self.icons.entry(app.launch.clone()).or_insert_with(|| {
-                let pixels = apps::icon(&app.launch, ICON)?;
-                Picture::new(&self.gpu.target().ok()?, pixels.width, pixels.height, &pixels.data).ok()
-            });
-            let starting = starting.get(&app.launch).copied().flatten();
-            tiles.push(Tile::App { picture: picture.clone(), app, windows, kept, starting });
-        }
-        tiles.extend([Tile::Music, Tile::Bin]);
-        self.dock.tiles = tiles;
-        self.dock_pane.dirty = true;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_dock_makes_room_only_when_it_has_to() {
-        let look = |left, top, right, bottom| {
-            coverage(Some(RECT { left, top, right, bottom }), (1920, 1200), 260.0, 100.0)
-        };
-        assert_eq!(coverage(None, (1920, 1200), 260.0, 100.0), (false, false));
-        assert_eq!(look(0, 0, 1920, 1200), (true, true), "a game or video");
-        assert_eq!(look(0, 43, 1920, 1200), (false, true), "maximised below the bar");
-        assert_eq!(look(0, 43, 600, 1200), (false, false), "beside the dock");
-        assert_eq!(look(400, 200, 1400, 900), (false, false), "above the dock");
-        assert_eq!(look(400, 200, 1400, 1150), (false, true), "reaching under the dock");
     }
 
-    #[test]
-    fn one_app_gets_all_its_windows_and_no_others() {
-        let window = |number: usize, exe: &str| OpenWindow {
-            hwnd: HWND(number as *mut _),
-            identity: Identity { exe: exe.into(), id: None },
-        };
-        let mut windows = vec![window(1, "a"), window(2, "b"), window(3, "a")];
-        let own = take(&mut windows, &Identity { exe: "a".into(), id: None });
-        assert_eq!(own.iter().map(|hwnd| hwnd.0 as usize).collect::<Vec<_>>(), [1, 3]);
-        assert_eq!(windows.len(), 1);
+    /// The notch when nobody uses it.
+    fn rest_notch(&mut self) {
+        let hide = self.cover.top && !self.settings.notch_always;
+        let mode = if hide { Mode::Lip } else { Mode::Closed };
+        if self.notch.mode != mode {
+            (self.notch.mode, self.notch_pane.dirty) = (mode, true);
+        }
+    }
+
+    fn open_notch(&mut self) {
+        if self.notch.mode != Mode::Open {
+            (self.notch.mode, self.notch_pane.dirty) = (Mode::Open, true);
+        }
     }
 }

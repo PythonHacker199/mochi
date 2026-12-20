@@ -1,12 +1,11 @@
-//! The music player: cover, controls and moving lyrics.
+//! Cover, controls and moving lyrics. The notch and the widgets are built from these.
 
 use std::sync::Arc;
 
 use mochi_design::Color;
 use mochi_design::icons::Icon;
-use mochi_design::mascot::Expression;
 use mochi_design::prefs::{Design, IconStyle};
-use mochi_design::tokens::{Elevation, Motion, Radius, Text, approach};
+use mochi_design::tokens::{Motion, Radius, Text, approach};
 use mochi_music::motion::{Unit, letters_stand_alone};
 use mochi_music::{Line, Lyrics, Pose, Style};
 use mochi_paint::{Align, Block, Canvas, Picture, Rect, Resources};
@@ -14,17 +13,7 @@ use mochi_paint::{Align, Block, Canvas, Picture, Rect, Resources};
 use crate::apps::Pixels;
 use crate::art::backdrop;
 use crate::media::{LIBRARY, Playing, Words};
-use crate::touch::{Action, Touch, lights};
-
-/// Space around the card for its shadow.
-pub const MARGIN: f32 = 22.0;
-const WIDTH: f32 = 364.0;
-/// The top strip, which also moves the window.
-pub const GRIP: f32 = 44.0;
-
-pub const fn size(small: bool) -> (f32, f32) {
-    (WIDTH + MARGIN * 2.0, if small { 178.0 } else { 600.0 } + MARGIN * 2.0)
-}
+use crate::touch::{Action, Touch};
 
 /// When the next frame is needed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,7 +24,7 @@ pub enum Next {
 }
 
 impl Next {
-    fn sooner(self, other: Self) -> Self {
+    pub fn sooner(self, other: Self) -> Self {
         match (self, other) {
             (Self::Frame, _) | (_, Self::Frame) => Self::Frame,
             (Self::After(a), Self::After(b)) => Self::After(a.min(b)),
@@ -78,20 +67,35 @@ pub struct Player {
 }
 
 pub struct View<'a> {
-    pub playing: Option<&'a Playing>,
+    pub playing: &'a Playing,
     pub words: &'a Words,
     pub style: Style,
-    pub small: bool,
+    /// Whether there is room for the whole list of lyrics.
+    pub list: bool,
     /// Milliseconds since the last frame.
     pub elapsed: f32,
 }
 
-/// Colours for what lies directly on the backdrop.
-struct Look {
-    ink: Color,
+/// Colours for what lies directly on the background.
+pub struct Look {
+    pub ink: Color,
     /// Fill of the play button, and the sign on it.
-    main: Color,
-    on_main: Color,
+    pub main: Color,
+    pub on_main: Color,
+}
+
+impl Look {
+    /// For black, and for a cover's backdrop.
+    pub const ON_DARK: Self = Self { ink: Color::WHITE, main: Color::WHITE, on_main: Color::rgb(20, 20, 28) };
+
+    pub fn fade(&self, by: f32) -> Self {
+        Self { ink: self.ink.fade(by), main: self.main.fade(by), on_main: self.on_main.fade(by) }
+    }
+
+    /// For a panel in the theme's colours.
+    pub fn on_panel(design: &Design) -> Self {
+        Self { ink: design.theme.color.text, main: design.theme.color.accent, on_main: design.on_accent }
+    }
 }
 
 impl Player {
@@ -100,164 +104,16 @@ impl Player {
         self.cover = None;
     }
 
-    pub fn draw(
-        &mut self,
-        canvas: &Canvas,
-        res: &Resources,
-        design: &Design,
-        view: &View,
-        touch: &mut Touch,
-    ) -> Next {
-        touch.targets.clear();
-        let (w, h) = size(view.small);
-        let card = Rect::new(0.0, 0.0, w, h).inset(MARGIN);
-        let radius = design.radius(Radius::Panel);
-        let theme = &design.theme;
-        canvas.shadow(card, radius, Elevation::Raised, theme.color.shadow);
-
-        self.take_cover(canvas, view.playing);
-        let look = match &self.cover {
-            Some((_, _, soft)) => {
-                canvas.picture(soft, card, radius, 1.0);
-                Look { ink: Color::WHITE, main: Color::WHITE, on_main: Color::rgb(20, 20, 28) }
-            }
-            None => {
-                let s = &theme.scene;
-                let stops = [(0.0, s.top), (0.55, s.middle), (1.0, s.bottom)];
-                canvas.gradient(card, radius, &stops, (card.x, card.y), (card.x + w * 0.4, card.bottom()));
-                Look { ink: theme.color.text, main: theme.color.accent, on_main: design.on_accent }
-            }
-        };
-        canvas.outline(card, radius, 1.0, look.ink.fade(0.14));
-
-        let zoom = if view.small { Icon::Plus } else { Icon::Minus };
-        let buttons = [(Action::HidePlayer, Icon::Close), (Action::ResizePlayer, zoom)];
-        lights(canvas, design, touch, card.x + 12.0, card.y + 22.0, &buttons, true);
-
-        let inner = Rect::new(card.x + 20.0, card.y, card.w - 40.0, card.h);
-        if view.small {
-            self.small(canvas, res, design, view, touch, &look, inner)
-        } else {
-            self.full(canvas, res, design, view, touch, &look, inner)
-        }
+    /// The cover's colours as a soft picture. Returns false without a cover.
+    pub fn backdrop(&self, canvas: &Canvas, rect: Rect, radius: f32, opacity: f32) -> bool {
+        self.cover.as_ref().is_some_and(|(_, _, soft)| {
+            canvas.picture(soft, rect, radius, opacity);
+            true
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn full(
-        &mut self,
-        canvas: &Canvas,
-        res: &Resources,
-        design: &Design,
-        view: &View,
-        touch: &mut Touch,
-        look: &Look,
-        area: Rect,
-    ) -> Next {
-        self.style_button(canvas, design, view, touch, look, area.right(), area.y + 22.0);
-        let Some(playing) = view.playing else {
-            let middle = area.y + area.h / 2.0;
-            canvas.mascot(
-                area.x + area.w / 2.0 - 60.0,
-                middle - 110.0,
-                120.0,
-                Expression::Sleepy,
-                0.0,
-                &design.theme.mascot,
-            );
-            let row = |y: f32| Rect::new(area.x, middle + y, area.w, 30.0);
-            canvas.text(row(6.0), "Nothing is playing", Text::Title, look.ink, Align::Center);
-            canvas.text(
-                row(40.0),
-                "Play a song in Spotify, YouTube Music",
-                Text::Body,
-                look.ink,
-                Align::Center,
-            );
-            canvas.text(row(60.0), "or any other player.", Text::Body, look.ink, Align::Center);
-            return Next::Never;
-        };
-        let cover = Rect::new(area.x, area.y + GRIP + 4.0, 72.0, 72.0);
-        self.draw_cover(canvas, design, look, cover);
-        let names = cover.right() + 14.0;
-        let wide = area.right() - names;
-        let track = &playing.track;
-        canvas.text(
-            Rect::new(names, cover.y + 10.0, wide, 26.0),
-            &track.title,
-            Text::Heading,
-            look.ink,
-            Align::Left,
-        );
-        canvas.text(
-            Rect::new(names, cover.y + 36.0, wide, 22.0),
-            &track.artist,
-            Text::Body,
-            look.ink,
-            Align::Left,
-        );
-
-        let controls = area.bottom() - 54.0;
-        let bar = controls - 62.0;
-        let lyrics = Rect::new(area.x, cover.bottom() + 16.0, area.w, bar - cover.bottom() - 32.0);
-        let next =
-            self.lyrics(canvas, res, design, view, touch, look, lyrics, &[34.0, 30.0, 26.0, 22.0, 19.0]);
-
-        self.progress(canvas, touch, look, playing, Rect::new(area.x, bar, area.w, 24.0), true);
-        self.controls(canvas, touch, look, playing, area.x + area.w / 2.0, controls, 28.0);
-        next.sooner(progress_wake(playing))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn small(
-        &mut self,
-        canvas: &Canvas,
-        res: &Resources,
-        design: &Design,
-        view: &View,
-        touch: &mut Touch,
-        look: &Look,
-        area: Rect,
-    ) -> Next {
-        let Some(playing) = view.playing else {
-            canvas.mascot(area.x + 4.0, area.y + 68.0, 72.0, Expression::Sleepy, 0.0, &design.theme.mascot);
-            let text = Rect::new(area.x + 92.0, area.y + 84.0, area.w - 92.0, 30.0);
-            canvas.text(text, "Nothing is playing", Text::Heading, look.ink, Align::Left);
-            return Next::Never;
-        };
-        let cover = Rect::new(area.x, area.y + GRIP, 48.0, 48.0);
-        self.draw_cover(canvas, design, look, cover);
-        self.controls(canvas, touch, look, playing, area.right() - 66.0, cover.y + 24.0, 21.0);
-        let names = cover.right() + 12.0;
-        let wide = area.right() - 136.0 - names;
-        let track = &playing.track;
-        canvas.text(
-            Rect::new(names, cover.y + 2.0, wide, 22.0),
-            &track.title,
-            Text::Label,
-            look.ink,
-            Align::Left,
-        );
-        canvas.text(
-            Rect::new(names, cover.y + 24.0, wide, 20.0),
-            &track.artist,
-            Text::Caption,
-            look.ink,
-            Align::Left,
-        );
-        let lyrics = Rect::new(area.x, cover.bottom() + 10.0, area.w, 54.0);
-        let next = self.lyrics(canvas, res, design, view, touch, look, lyrics, &[22.0, 19.0, 17.0]);
-        self.progress(
-            canvas,
-            touch,
-            look,
-            playing,
-            Rect::new(area.x, area.bottom() - 20.0, area.w, 16.0),
-            false,
-        );
-        next.sooner(progress_wake(playing))
-    }
-
-    fn take_cover(&mut self, canvas: &Canvas, playing: Option<&Playing>) {
+    /// Prepares the cover of the song. Call it before the other methods.
+    pub fn take_cover(&mut self, canvas: &Canvas, playing: Option<&Playing>) {
         let art = playing.and_then(|p| p.art.as_ref());
         match (art, &self.cover) {
             (None, _) => self.cover = None,
@@ -270,10 +126,11 @@ impl Player {
         }
     }
 
-    fn draw_cover(&self, canvas: &Canvas, design: &Design, look: &Look, rect: Rect) {
-        let radius = design.radius(Radius::Medium);
+    /// Everything fades together with `look.ink`.
+    pub fn draw_cover(&self, canvas: &Canvas, design: &Design, look: &Look, rect: Rect) {
+        let radius = design.radius(Radius::Medium).min(rect.w * 0.28);
         if let Some((_, cover, _)) = &self.cover {
-            canvas.picture(cover, rect, radius, 1.0);
+            canvas.picture(cover, rect, radius, look.ink.opacity());
         } else {
             canvas.fill(rect, radius, look.main);
             let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
@@ -283,7 +140,7 @@ impl Player {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn style_button(
+    pub fn style_button(
         &self,
         canvas: &Canvas,
         design: &Design,
@@ -293,7 +150,7 @@ impl Player {
         right: f32,
         middle: f32,
     ) {
-        if !matches!(view.words, Words::Found(_)) || view.playing.is_none() {
+        if !matches!(view.words, Words::Found(_)) {
             return;
         }
         let label = view.style.name();
@@ -311,7 +168,7 @@ impl Player {
         );
     }
 
-    fn progress(
+    pub fn progress(
         &self,
         canvas: &Canvas,
         touch: &mut Touch,
@@ -342,7 +199,7 @@ impl Player {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn controls(
+    pub fn controls(
         &self,
         canvas: &Canvas,
         touch: &mut Touch,
@@ -369,7 +226,7 @@ impl Player {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lyrics(
+    pub fn lyrics(
         &mut self,
         canvas: &Canvas,
         res: &Resources,
@@ -387,10 +244,10 @@ impl Player {
                 return Next::Never;
             }
         };
-        let Some(playing) = view.playing else { return Next::Never };
+        let playing = view.playing;
         let now = playing.position();
         let still = design.animation == 0.0;
-        if view.style == Style::Flow && !view.small {
+        if view.style == Style::Flow && view.list {
             let moving = self.flow(canvas, res, design, view, touch, look, area, &lyrics, now);
             let soon = lyrics.lines.iter().map(|l| l.start).find(|start| *start > now);
             return match (playing.playing, moving) {
@@ -416,7 +273,7 @@ impl Player {
         }
         let Some(index) = lyrics.line_at(now) else { return Next::Never };
         let line = &lyrics.lines[index];
-        // The scrolling list needs room, so the small player lights words instead.
+        // The scrolling list needs room. Without it, words light up instead.
         let style = if view.style == Style::Flow { Style::Glow } else { view.style };
         self.set_stage(canvas, res, design, &lyrics, index, style, area, sizes);
         if let Some(stage) = &self.stage {
@@ -504,7 +361,7 @@ impl Player {
         let since = current.map_or(9.0, |index| (now - lyrics.lines[index].start) as f32);
         let t = if design.animation == 0.0 { 1.0 } else { (since / 0.35).clamp(0.0, 1.0) };
         let rise = t * t * (3.0 - 2.0 * t);
-        let can_seek = view.playing.is_some_and(|p| p.can_seek);
+        let can_seek = view.playing.can_seek;
         canvas.clipped(area, || {
             for (index, (block, top)) in list.blocks.iter().zip(&list.tops).enumerate() {
                 let y = area.y + top - scroll;
@@ -546,7 +403,16 @@ impl Stage {
         let longest =
             line.words.iter().map(|w| w.text.trim()).max_by_key(|w| w.chars().count()).unwrap_or("");
         let mut size = sizes[sizes.len() - 1];
+        // One line at a smaller size reads better than a last word on its own.
+        let mut one_line = false;
         for candidate in sizes {
+            one_line = res.block(&text, *candidate, 10_000.0, font, Align::Left)?.width <= area.w;
+            if one_line {
+                size = *candidate;
+                break;
+            }
+        }
+        for candidate in sizes.iter().filter(|_| !one_line) {
             let fits_down = res.block(&text, *candidate, area.w, font, Align::Center)?.height <= area.h;
             let fits_across = res.block(longest, *candidate, 10_000.0, font, Align::Left)?.width <= area.w;
             if fits_down && fits_across {
@@ -647,18 +513,16 @@ fn notice(canvas: &Canvas, design: &Design, touch: &mut Touch, look: &Look, area
     let middle = area.y + area.h / 2.0;
     let roomy = area.h > 150.0;
     match words {
+        // Wherever it is asked, it says what is sent and to whom.
+        Words::Off if roomy => {
+            text(middle - 76.0, "Sing along?", Text::Heading);
+            text(middle - 46.0, "To find lyrics, MOCHI sends the song's", Text::Body);
+            text(middle - 26.0, &format!("title and artist to {LIBRARY}."), Text::Body);
+            button(touch, middle + 14.0, "Show lyrics", Action::AllowLyrics);
+        }
         Words::Off => {
-            if roomy {
-                text(middle - 76.0, "Sing along?", Text::Heading);
-                text(middle - 46.0, "To find lyrics, MOCHI sends the song's", Text::Body);
-                text(middle - 26.0, &format!("title and artist to {LIBRARY}."), Text::Body);
-            }
-            button(
-                touch,
-                if roomy { middle + 14.0 } else { middle - 18.0 },
-                "Show lyrics",
-                Action::AllowLyrics,
-            );
+            button(touch, middle - 28.0, "Show lyrics", Action::AllowLyrics);
+            text(middle + 10.0, &format!("Sends the title and artist to {LIBRARY}"), Text::Caption);
         }
         Words::Searching => text(middle - 12.0, "Looking for lyrics", Text::Body),
         Words::Missing => text(middle - 12.0, "No timed lyrics for this song", Text::Body),
@@ -674,7 +538,7 @@ fn notice(canvas: &Canvas, design: &Design, touch: &mut Touch, look: &Look, area
 }
 
 /// The progress bar and clock change about once a second.
-fn progress_wake(playing: &Playing) -> Next {
+pub fn progress_wake(playing: &Playing) -> Next {
     if playing.playing && playing.track.duration > 0.0 {
         Next::After(1.02 - playing.position().fract() as f32)
     } else {

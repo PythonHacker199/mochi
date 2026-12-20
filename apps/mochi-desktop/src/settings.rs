@@ -6,62 +6,108 @@ use mochi_design::ThemeId;
 use mochi_music::Style;
 use serde::{Deserialize, Serialize};
 
+use crate::widgets::Widget;
+
+/// How the Windows taskbar is shaped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum DockShape {
-    /// A floating pill.
+pub enum TaskbarLook {
+    /// Apps and tray on separate floating panels, with the weather button beside them.
     #[default]
-    Cloud,
-    /// Stands on the bottom edge of the screen.
-    Shelf,
-    /// Apps and tools on separate panels.
     Islands,
-    /// Icons only.
-    Clear,
+    /// Only the apps and the tray.
+    Dock,
+    /// One floating bar.
+    Bar,
+    /// Left as Windows draws it.
+    Windows,
 }
 
-impl DockShape {
-    pub const ALL: [Self; 4] = [Self::Cloud, Self::Shelf, Self::Islands, Self::Clear];
+impl TaskbarLook {
+    pub const ALL: [Self; 4] = [Self::Islands, Self::Dock, Self::Bar, Self::Windows];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Cloud => "Cloud",
-            Self::Shelf => "Shelf",
             Self::Islands => "Islands",
-            Self::Clear => "Clear",
+            Self::Dock => "Dock",
+            Self::Bar => "Floating bar",
+            Self::Windows => "Windows default",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl WidgetSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.8,
+            Self::Medium => 1.0,
+            Self::Large => 1.3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Placed {
+    pub kind: Widget,
+    /// Top-left corner in pixels. `None` lets MOCHI find a free spot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<(i32, i32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeId,
-    pub dock_shape: DockShape,
-    /// Apps kept in the dock. `None` follows the Windows taskbar.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dock_apps: Option<Vec<String>>,
+    pub taskbar: TaskbarLook,
+    pub notch: bool,
+    /// Stay visible over maximised windows.
+    pub notch_always: bool,
+    /// Open the notch with the whole list of lyrics.
+    pub notch_tall: bool,
     pub lyrics_style: String,
     /// Off until the person agrees: it sends song names to a lyrics library.
     pub lyrics_online: bool,
-    pub player_open: bool,
-    pub player_small: bool,
-    /// Top-left corner in pixels.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub player_at: Option<(i32, i32)>,
+    pub widget_size: WidgetSize,
+    pub widgets_locked: bool,
+    // Last, because TOML wants tables after plain values.
+    pub widgets: Vec<Placed>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let placed = |kind| Placed { kind, at: None };
         Self {
             theme: ThemeId::default(),
-            dock_shape: DockShape::default(),
-            dock_apps: None,
+            taskbar: TaskbarLook::default(),
+            notch: true,
+            notch_always: false,
+            notch_tall: false,
             lyrics_style: Style::default().name().to_lowercase(),
             lyrics_online: false,
-            player_open: true,
-            player_small: false,
-            player_at: None,
+            widget_size: WidgetSize::default(),
+            widgets_locked: false,
+            widgets: [Widget::Today, Widget::Clock, Widget::Calendar, Widget::System, Widget::Mochi]
+                .map(placed)
+                .into(),
         }
     }
 }
@@ -75,11 +121,20 @@ impl Settings {
     /// next to the new one, so nothing a person wrote by hand is lost.
     pub fn load(file: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(file) else { return Self::default() };
-        toml::from_str(&text).unwrap_or_else(|error| {
+        let mut settings: Self = toml::from_str(&text).unwrap_or_else(|error| {
             eprintln!("mochi-desktop: {} is not valid, using the defaults: {error}", file.display());
             let _ = std::fs::copy(file, file.with_extension("toml.broken"));
             Self::default()
-        })
+        });
+        // Each widget exists once.
+        let mut seen = Vec::new();
+        settings.widgets.retain(|w| {
+            !seen.contains(&w.kind) && {
+                seen.push(w.kind);
+                true
+            }
+        });
+        settings
     }
 
     /// Writes to a second file first, so a crash cannot leave half a file.
@@ -112,15 +167,19 @@ mod tests {
         let file = folder.join("desktop.toml");
         let settings = Settings {
             theme: ThemeId::Noir,
-            dock_shape: DockShape::Islands,
-            dock_apps: Some(vec![r"C:\Apps\A b.lnk".into()]),
-            player_at: Some((-20, 40)),
+            taskbar: TaskbarLook::Dock,
+            widgets: vec![Placed { kind: Widget::Music, at: Some((-20, 40)) }],
             ..Default::default()
         };
         settings.save(&file).expect("saves");
         assert_eq!(Settings::load(&file), settings);
-        std::fs::write(&file, "theme = \"cloud-light\"\nfuture_option = 1").expect("writes");
-        assert_eq!(Settings::load(&file), Settings::default(), "unknown options are ignored");
+        // Version 0.1 had other options; they are ignored.
+        std::fs::write(&file, "theme = \"noir\"\ndock_shape = \"shelf\"\nplayer_at = [1, 2]")
+            .expect("writes");
+        assert_eq!(Settings::load(&file), Settings { theme: ThemeId::Noir, ..Default::default() });
+        let twice = "widgets = [{ kind = \"clock\" }, { kind = \"clock\", at = [1, 2] }]";
+        std::fs::write(&file, twice).expect("writes");
+        assert_eq!(Settings::load(&file).widgets.len(), 1);
         std::fs::write(&file, "theme = 5").expect("writes");
         assert_eq!(Settings::load(&file), Settings::default());
         assert!(folder.join("desktop.toml.broken").exists());

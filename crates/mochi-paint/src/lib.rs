@@ -13,7 +13,7 @@ use mochi_design::Color;
 use mochi_design::icons::{self, Icon};
 use mochi_design::mascot::{self, Expression};
 use mochi_design::prefs::{DEFAULT_FONT, Design, IconStyle};
-use mochi_design::shape::{Path, Segment, Shape};
+use mochi_design::shape::{Path, Point, Segment, Shape};
 use mochi_design::theme::{MascotPalette, Scene};
 use mochi_design::tokens::{Elevation, Text, Weight, size};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -574,6 +574,26 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+    }
+
+    pub fn fill_shape(&self, shape: &Shape, color: Color) {
+        self.shape(shape, self.paint(color), None);
+    }
+
+    /// A line with round ends.
+    pub fn line(&self, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+        let path = Path::start(from.0, from.1).to(to.0, to.1);
+        self.shape(&Shape::Path(path), self.paint(color), Some(width));
+    }
+
+    /// Part of a ring, clockwise from the top. `part` runs from 0 to 1.
+    pub fn ring(&self, x: f32, y: f32, radius: f32, width: f32, part: f32, color: Color) {
+        let part = part.clamp(0.0, 1.0);
+        if part <= 0.0 {
+            return;
+        }
+        let path = Path::arc(Point(x, y), radius, radius, -90.0, part * 360.0);
+        self.shape(&Shape::Path(path), self.paint(color), Some(width));
     }
 
     /// An icon centred on `(x, y)`. `tint` is the soft fill of the duotone style.

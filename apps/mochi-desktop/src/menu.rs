@@ -1,5 +1,5 @@
-//! Right-click and Mochi menus. These are normal Windows menus, so the keyboard
-//! and screen readers work in them.
+//! The menu of the small icon. It is a normal Windows menu, so the keyboard and
+//! screen readers work in it.
 
 use mochi_design::ThemeId;
 use mochi_music::Style;
@@ -7,20 +7,24 @@ use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result};
 
-use crate::settings::{DockShape, Settings};
+use crate::settings::{Settings, TaskbarLook, WidgetSize};
+use crate::widgets::Widget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    Theme(ThemeId),
-    Shape(DockShape),
+    Look(TaskbarLook),
+    Widget(Widget),
+    Size(WidgetSize),
+    Lock,
+    Tidy,
+    Notch,
+    NotchAlways,
+    NotchTall,
     Style(Style),
-    Player,
-    SmallPlayer,
     Online,
+    Theme(ThemeId),
+    Startup,
     Quit,
-    Open,
-    Keep,
-    Close,
 }
 
 struct Menu {
@@ -51,64 +55,79 @@ impl Menu {
     }
 
     /// Shows the menu and waits for a choice. `at` is in screen pixels.
-    fn show(self, owner: HWND, at: POINT, upwards: bool, choices: &[Choice]) -> Option<Choice> {
+    fn show(self, owner: HWND, at: POINT, choices: &[Choice]) -> Option<Choice> {
         // SAFETY: `owner` is our window. The menu is destroyed once, after use.
         unsafe {
-            let before = GetForegroundWindow();
             // Without this, clicking elsewhere would not close the menu.
             let _ = SetForegroundWindow(owner);
-            let side = if upwards { TPM_BOTTOMALIGN } else { TPM_TOPALIGN };
-            let chosen = TrackPopupMenu(self.handle, TPM_RETURNCMD | side, at.x, at.y, None, owner, None);
+            let flags = TPM_RETURNCMD | TPM_BOTTOMALIGN;
+            let chosen = TrackPopupMenu(self.handle, flags, at.x, at.y, None, owner, None);
             let _ = DestroyMenu(self.handle);
-            let _ = SetForegroundWindow(before);
             usize::try_from(chosen.0).ok()?.checked_sub(1).and_then(|index| choices.get(index)).copied()
         }
     }
 }
 
-/// The menu behind the Mochi button.
-pub fn main(owner: HWND, at: POINT, settings: &Settings) -> Option<Choice> {
-    let mut choices = Vec::new();
-    let build = |choices: &mut Vec<Choice>| -> Result<Menu> {
+pub fn main(owner: HWND, at: POINT, settings: &Settings, startup: bool) -> Option<Choice> {
+    let mut list = Vec::new();
+    let build = |list: &mut Vec<Choice>| -> Result<Menu> {
         let menu = Menu::new()?;
-        let themes = Menu::new()?;
-        for theme in ThemeId::ALL {
-            themes.item(choices, theme.label(), theme == settings.theme, Choice::Theme(theme))?;
+        let looks = Menu::new()?;
+        for look in TaskbarLook::ALL {
+            looks.item(list, look.label(), look == settings.taskbar, Choice::Look(look))?;
         }
-        menu.group("Theme", themes)?;
-        let shapes = Menu::new()?;
-        for shape in DockShape::ALL {
-            shapes.item(choices, shape.label(), shape == settings.dock_shape, Choice::Shape(shape))?;
+        menu.group("Taskbar", looks)?;
+        let widgets = Menu::new()?;
+        for kind in Widget::ALL {
+            let on = settings.widgets.iter().any(|w| w.kind == kind);
+            widgets.item(list, kind.label(), on, Choice::Widget(kind))?;
         }
-        menu.group("Dock shape", shapes)?;
+        widgets.line()?;
+        for size in WidgetSize::ALL {
+            widgets.item(list, size.label(), size == settings.widget_size, Choice::Size(size))?;
+        }
+        widgets.line()?;
+        widgets.item(list, "Lock in place", settings.widgets_locked, Choice::Lock)?;
+        widgets.item(list, "Tidy up", false, Choice::Tidy)?;
+        menu.group("Widgets", widgets)?;
+        let notch = Menu::new()?;
+        notch.item(list, "Show the notch", settings.notch, Choice::Notch)?;
+        notch.item(
+            list,
+            "Keep it open over maximised windows",
+            settings.notch_always,
+            Choice::NotchAlways,
+        )?;
+        notch.item(list, "Show all lyrics", settings.notch_tall, Choice::NotchTall)?;
+        menu.group("Notch", notch)?;
         let styles = Menu::new()?;
         for style in Style::ALL {
-            styles.item(choices, style.name(), style == settings.style(), Choice::Style(style))?;
+            styles.item(list, style.name(), style == settings.style(), Choice::Style(style))?;
         }
         menu.group("Lyrics animation", styles)?;
+        let themes = Menu::new()?;
+        for theme in ThemeId::ALL {
+            themes.item(list, theme.label(), theme == settings.theme, Choice::Theme(theme))?;
+        }
+        menu.group("Theme", themes)?;
         menu.line()?;
-        menu.item(choices, "Music player", settings.player_open, Choice::Player)?;
-        menu.item(choices, "Small player", settings.player_small, Choice::SmallPlayer)?;
-        menu.item(choices, "Find lyrics online", settings.lyrics_online, Choice::Online)?;
+        menu.item(list, "Find lyrics online", settings.lyrics_online, Choice::Online)?;
+        menu.item(list, "Start with Windows", startup, Choice::Startup)?;
         menu.line()?;
-        menu.item(choices, "Quit MOCHI", false, Choice::Quit)?;
+        menu.item(list, "Quit MOCHI", false, Choice::Quit)?;
         Ok(menu)
     };
-    build(&mut choices).ok()?.show(owner, at, false, &choices)
+    build(&mut list).ok()?.show(owner, at, &list)
 }
 
-/// The menu of one app in the dock.
-pub fn app(owner: HWND, at: POINT, open: bool, kept: bool) -> Option<Choice> {
-    let mut choices = Vec::new();
-    let build = |choices: &mut Vec<Choice>| -> Result<Menu> {
+/// The menu of one widget.
+pub fn widget(owner: HWND, at: POINT, kind: Widget, locked: bool) -> Option<Choice> {
+    let mut list = Vec::new();
+    let build = |list: &mut Vec<Choice>| -> Result<Menu> {
         let menu = Menu::new()?;
-        menu.item(choices, if open { "New window" } else { "Open" }, false, Choice::Open)?;
-        menu.item(choices, "Keep in dock", kept, Choice::Keep)?;
-        if open {
-            menu.line()?;
-            menu.item(choices, "Close", false, Choice::Close)?;
-        }
+        menu.item(list, &format!("Remove {}", kind.label()), false, Choice::Widget(kind))?;
+        menu.item(list, "Lock in place", locked, Choice::Lock)?;
         Ok(menu)
     };
-    build(&mut choices).ok()?.show(owner, at, true, &choices)
+    build(&mut list).ok()?.show(owner, at, &list)
 }

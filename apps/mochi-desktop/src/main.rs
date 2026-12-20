@@ -1,26 +1,32 @@
-//! MOCHI Desktop: a menu bar, a dock and a music player for Windows 11.
+//! MOCHI Desktop: a notch with moving lyrics, desktop widgets, and other
+//! shapes for the Windows 11 taskbar.
 //!
 //! ```text
 //! mochi-desktop                start
 //! mochi-desktop --quit         close the running one
+//! mochi-desktop --reset        give the taskbar its normal shape back
 //! mochi-desktop --preview DIR  draw sample pictures without touching the desktop
 //! ```
 //!
-//! It sits beside Explorer and replaces nothing. When it closes, the only thing
-//! it changed, the space kept free for the menu bar, is given back.
+//! It works beside Explorer and loads nothing into it. The only thing it changes
+//! outside its own windows is the visible shape of the taskbar, and that is
+//! undone when it closes.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
 mod art;
-mod bar;
-mod dock;
+mod facts;
 mod media;
 mod menu;
+mod notch;
 mod player;
 mod preview;
 mod settings;
 mod shell;
+mod taskbar;
 mod touch;
+mod tray;
+mod widgets;
 
 use std::path::Path;
 
@@ -39,15 +45,20 @@ fn main() {
             }
             Ok(())
         }
+        ["--reset"] => {
+            taskbar::restore();
+            Ok(())
+        }
         ["--preview", folder] => preview::write(Path::new(folder)),
         _ => {
-            eprintln!("usage: mochi-desktop [--quit | --preview DIR]");
+            eprintln!("usage: mochi-desktop [--quit | --reset | --preview DIR]");
             std::process::exit(2);
         }
     };
     if let Err(error) = result {
         eprintln!("mochi-desktop: {error}");
         if args.is_empty() {
+            taskbar::restore();
             let text = HSTRING::from(format!("MOCHI had to stop.\n\n{error}"));
             // SAFETY: the strings outlive the call.
             unsafe { MessageBoxW(None, &text, w!("MOCHI"), MB_OK | MB_ICONERROR) };
