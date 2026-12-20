@@ -12,15 +12,21 @@ use mochi_design::tokens::{Elevation, Text};
 use mochi_design::{Color, Preferences, ThemeId};
 use mochi_paint::{Align, Canvas, Picture, Rect, Resources};
 
+use crate::backdrop::{Behind, Ground};
+use crate::colors::{Gradient, stops};
+use crate::effects::Effect;
+use crate::facts::Focus;
 use crate::menu::Choice;
+use crate::notch::{self, Form, Mode, Notch, Paint, Tab};
 use crate::player::Next;
+use crate::pocket::Pocket;
 use crate::scenes::{Painter, Scene};
 use crate::settings::{Settings, TaskbarLook, WidgetSize};
 use crate::setups::Setup;
 use crate::skins::Skin;
 use crate::touch::{Action, Touch};
 use crate::wallpaper::Source;
-use crate::widgets::{self, Keep, View, Widget};
+use crate::widgets::{self, Group, Keep, Panel, View, Widget};
 
 /// The inside of the window, in DIPs.
 pub const SIZE: (f32, f32) = (1000.0, 690.0);
@@ -37,20 +43,22 @@ pub enum Page {
     Wallpapers,
     Widgets,
     Look,
+    Notch,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, Icon); 4] = [
+    const ALL: [(Self, &'static str, Icon); 5] = [
         (Self::Setups, "Setups", Icon::Grid),
         (Self::Wallpapers, "Wallpapers", Icon::Image),
         (Self::Widgets, "Widgets", Icon::Controls),
         (Self::Look, "Look", Icon::Palette),
+        (Self::Notch, "Notch", Icon::Cloud),
     ];
 }
 
 /// What a key press leads to.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Key {
+pub enum Step {
     Tab {
         back: bool,
     },
@@ -59,12 +67,12 @@ pub enum Key {
 }
 
 /// The target a key leads to. Arrows go to the nearest one in their direction.
-pub fn step(targets: &[(Rect, Action)], from: Option<usize>, key: Key) -> Option<usize> {
+pub fn step(targets: &[(Rect, Action)], from: Option<usize>, key: Step) -> Option<usize> {
     let count = targets.len();
     let Some(from) = from.filter(|from| *from < count) else { return (count > 0).then_some(0) };
     match key {
-        Key::Tab { back } => Some((from + if back { count - 1 } else { 1 }) % count),
-        Key::Arrow(dx, dy) => {
+        Step::Tab { back } => Some((from + if back { count - 1 } else { 1 }) % count),
+        Step::Arrow(dx, dy) => {
             let middle = |rect: Rect| (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
             let (x, y) = middle(targets[from].0);
             let distance = |index: usize| {
@@ -80,6 +88,8 @@ pub fn step(targets: &[(Rect, Action)], from: Option<usize>, key: Key) -> Option
 
 pub struct Studio {
     pub page: Page,
+    /// The widgets that are shown.
+    pub group: Group,
     /// The target that has the keyboard.
     pub focus: Option<usize>,
     keeps: Vec<Keep>,
@@ -89,6 +99,10 @@ pub struct Studio {
     /// Scenes that stand still now, and the widgets of each setup.
     stills: [Option<Picture>; Scene::ALL.len()],
     desktops: [Option<Picture>; Setup::ALL.len()],
+    /// What samples lie on.
+    field: Option<Picture>,
+    /// Closed and open.
+    notches: [Notch; 2],
     started: Instant,
 }
 
@@ -101,12 +115,15 @@ impl Default for Studio {
         };
         Self {
             page: Page::default(),
+            group: Group::default(),
             focus: None,
             keeps: Widget::ALL.map(|_| Keep::default()).into(),
             designs: Setup::ALL.iter().map(design).collect(),
             painter: Painter::default(),
             stills: Default::default(),
             desktops: Default::default(),
+            field: None,
+            notches: [Mode::Closed, Mode::Open].map(|mode| Notch::settled(mode, Tab::Home)),
             started: Instant::now(),
         }
     }
@@ -127,6 +144,8 @@ impl Studio {
     pub fn forget(&mut self) {
         self.keeps.iter_mut().for_each(Keep::forget);
         self.painter = Painter::default();
+        self.field = None;
+        self.notches.iter_mut().for_each(|notch| notch.player.forget());
         self.refresh();
     }
 
@@ -162,6 +181,10 @@ impl Studio {
                 stage.title("Look", "One look for all widgets. Right-click a widget to give it its own.");
                 self.look(stage, area, touch);
             }
+            Page::Notch => {
+                stage.title("Notch", "Point at it to open. Scroll on it for the volume, drop files on it.");
+                self.notch(stage, area, touch);
+            }
         }
         if let Some((rect, _)) = self.focus.and_then(|focus| touch.targets.get(focus)) {
             canvas.outline(rect.inset(-4.0), 16.0, 2.5, color.focus);
@@ -176,10 +199,10 @@ impl Studio {
 
     fn setups(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) -> bool {
         let mut moving = false;
-        let (w, h) = ((area.w - 36.0) / 3.0, 180.0);
+        let (w, h) = ((area.w - 36.0) / 3.0, 178.0);
         for (index, setup) in Setup::ALL.into_iter().enumerate() {
             let x = area.x + (w + 18.0) * (index % 3) as f32;
-            let tile = Rect::new(x, area.y + (h + 22.0) * (index / 3) as f32, w, h);
+            let tile = Rect::new(x, area.y + (h + 14.0) * (index / 3) as f32, w, h);
             touch.target(tile, Action::Choose(Choice::Setup(setup)));
             let lit = self.is_lit(touch, tile);
             let picture = Rect { h: w * 0.5625, ..tile };
@@ -191,9 +214,11 @@ impl Studio {
                 scenery(&self.painter, stage, scene, design, picture, lit.then_some(time), still);
             }
             let widgets = &mut self.desktops[index];
-            if widgets.is_none() {
+            if widgets.is_none()
+                && let Some(still) = &self.stills[index]
+            {
                 *widgets = stage.canvas.snapshot((picture.w, picture.h), |canvas| {
-                    desktop(&Stage { canvas, ..*stage }, setup, design, picture.w);
+                    desktop(&Stage { canvas, ..*stage }, setup, design, still, picture.w);
                 });
             }
             if let Some(widgets) = widgets {
@@ -203,8 +228,9 @@ impl Studio {
             stage.caption(tile, picture, setup.label(), setup.about());
         }
         if stage.settings.before.is_some() {
-            let y = area.y + (h + 22.0) * 2.0 + 6.0;
-            stage.chip(touch, (area.x, y), "Back to my own setup", false, Choice::Undo);
+            let label = "Back to my own setup";
+            let x = area.right() - stage.canvas.measure(label, Text::Label) - 30.0;
+            stage.chip(touch, (x, 30.0), label, false, Choice::Undo);
         }
         moving
     }
@@ -250,75 +276,195 @@ impl Studio {
     }
 
     fn widgets(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
-        let (w, h) = ((area.w - 48.0) / 5.0, 108.0);
-        for (index, kind) in Widget::ALL.into_iter().enumerate() {
-            let x = area.x + (w + 12.0) * (index % 5) as f32;
-            let tile = Rect::new(x, area.y + (h + 7.0) * (index / 5) as f32, w, h);
+        let mut x = area.x;
+        for group in Group::ALL {
+            x += stage.button(touch, (x, area.y), group.label(), group == self.group, Action::Group(group))
+                + 10.0;
+        }
+        let top = area.y + 48.0;
+        let (w, h) = ((area.w - 36.0) / 4.0, 124.0);
+        for (index, kind) in self.group.widgets().enumerate() {
+            let x = area.x + (w + 12.0) * (index % 4) as f32;
+            let tile = Rect::new(x, top + (h + 9.0) * (index / 4) as f32, w, h);
             let placed = stage.settings.widgets.iter().find(|placed| placed.kind == kind);
             touch.target(tile, Action::Choose(Choice::Widget(kind)));
             let lit = self.is_lit(touch, tile);
-            let picture = Rect { h: 84.0, ..tile };
+            let picture = Rect { h: 99.0, ..tile };
             let skin = placed.and_then(|placed| placed.skin).unwrap_or(stage.settings.skin);
-            self.sample(stage, picture, kind, skin);
+            let effect = placed.and_then(|placed| placed.effect).unwrap_or(stage.settings.effect);
+            self.sample(stage, picture, kind, skin, effect);
             stage.frame(picture, lit, placed.is_some());
             stage.caption(tile, picture, kind.label(), "");
         }
     }
 
     /// A widget in the middle of a small coloured field.
-    fn sample(&mut self, stage: &Stage, picture: Rect, kind: Widget, skin: Skin) {
-        // Both light and dark panels stand out from this.
-        let stops = [(0.0, Color::rgb(112, 136, 196)), (1.0, Color::rgb(150, 122, 186))];
-        stage.canvas.gradient(
-            picture,
-            12.0,
-            &stops,
-            (picture.x, picture.y),
-            (picture.right(), picture.bottom()),
-        );
+    fn sample(&mut self, stage: &Stage, picture: Rect, kind: Widget, skin: Skin, effect: Effect) {
+        // Both light and dark panels stand out from this, and the shapes show what
+        // a panel does to the things behind it.
+        let (dark, light) = (Color::rgb(86, 104, 168), Color::rgb(240, 190, 210));
+        if self.field.is_none() {
+            self.field = stage.canvas.snapshot((240.0, 134.0), |canvas| {
+                let all = Rect::new(0.0, 0.0, 240.0, 134.0);
+                let stops = [(0.0, Color::rgb(98, 122, 190)), (1.0, Color::rgb(160, 118, 186))];
+                canvas.gradient(all, 0.0, &stops, (0.0, 0.0), (240.0, 134.0));
+                for (x, y, r, color) in [(44.0, 34.0, 36.0, light), (196.0, 104.0, 44.0, dark)] {
+                    canvas.circle(x, y, r, color);
+                }
+                canvas.circle(150.0, 22.0, 17.0, Color::rgb(150, 214, 222));
+            });
+        }
+        let Some(field) = &self.field else { return };
+        stage.canvas.picture(field, picture, 12.0, 1.0);
         let (w, h) = kind.size();
         let scale = ((picture.w - 16.0) / w).min((picture.h - 14.0) / h);
         let at = (picture.x + (picture.w - w * scale) / 2.0, picture.y + (picture.h - h * scale) / 2.0);
         let look = Skin::ALL.iter().position(|other| *other == skin).unwrap_or(0);
         let keep = Widget::ALL.iter().position(|other| *other == kind).unwrap_or(0);
-        small(stage, kind, skin, &stage.looks[look], at, scale, &mut self.keeps[keep]);
+        let behind = around(field, Ground::Between(dark, light), picture, at, scale);
+        let panel = Panel { skin, effect, behind: Some(&behind) };
+        small(stage, kind, &panel, &stage.looks[look], at, scale, &mut self.keeps[keep]);
     }
 
     fn look(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
         let settings = stage.settings;
         let mut y = area.y;
         stage.heading(area.x, &mut y, "Widgets");
-        let (w, h) = ((area.w - 32.0) / 3.0, 118.0);
+        let (w, h) = ((area.w - 32.0) / 3.0, 96.0);
         for (index, skin) in Skin::ALL.into_iter().enumerate() {
             let x = area.x + (w + 16.0) * (index % 3) as f32;
-            let tile = Rect::new(x, y + (h + 8.0) * (index / 3) as f32, w, h);
+            let tile = Rect::new(x, y + (h + 6.0) * (index / 3) as f32, w, h);
             touch.target(tile, Action::Choose(Choice::Skin(skin)));
             let lit = self.is_lit(touch, tile);
-            let picture = Rect { h: 92.0, ..tile };
-            self.sample(stage, picture, Widget::Today, skin);
+            let picture = Rect { h: 72.0, ..tile };
+            self.sample(stage, picture, Widget::Today, skin, settings.effect);
             stage.frame(picture, lit, skin == settings.skin);
             stage.caption(tile, picture, skin.label(), "");
         }
-        y += (h + 8.0) * 2.0 + 6.0;
+        y += (h + 6.0) * 2.0 + 4.0;
         let row = |touch: &mut Touch, y: &mut f32, title: &str, chips: Vec<(&str, bool, Choice)>| {
             stage.heading(area.x, y, title);
-            let mut x = area.x;
-            for (label, on, choice) in chips {
-                x += stage.chip(touch, (x, *y), label, on, choice) + 10.0;
-            }
-            *y += 48.0;
+            let x = stage.chips(touch, (area.x, *y), chips);
+            *y += 43.0;
+            x
         };
-        let themes = ThemeId::ALL.map(|theme| (theme.label(), theme == settings.theme, Choice::Theme(theme)));
-        row(touch, &mut y, "Theme", themes.into());
+        let effects =
+            Effect::ALL.map(|effect| (effect.label(), effect == settings.effect, Choice::Effect(effect)));
+        row(touch, &mut y, "Widgets are made of", effects.into());
         let bars = TaskbarLook::ALL.map(|look| (look.label(), look == settings.taskbar, Choice::Look(look)));
         row(touch, &mut y, "Taskbar", bars.into());
+        let effects = Effect::ALL.map(|effect| {
+            let label = if effect == Effect::Auto { "Standard" } else { effect.label() };
+            (label, effect == settings.bar_effect, Choice::BarEffect(effect))
+        });
+        row(touch, &mut y, "The taskbar is made of", effects.into());
+        let themes = ThemeId::ALL.map(|theme| (theme.label(), theme == settings.theme, Choice::Theme(theme)));
+        row(touch, &mut y, "Theme", themes.into());
         let sizes =
             WidgetSize::ALL.map(|size| (size.label(), size == settings.widget_size, Choice::Size(size)));
-        row(touch, &mut y, "Widget size", sizes.into());
-        let wide = stage.switch(touch, (area.x, y), "Show the notch", settings.notch, Choice::Notch);
-        let place = (area.x + wide + 30.0, y);
+        let x = row(touch, &mut y, "Widget size", sizes.into());
+        let place = (x + 20.0, y - 41.0);
         stage.switch(touch, place, "Lock widgets in place", settings.widgets_locked, Choice::Lock);
     }
+
+    /// The notch itself, closed and open, and everything that changes it.
+    fn notch(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
+        let (canvas, settings, view) = (stage.canvas, stage.settings, stage.view);
+        let field = Rect { h: 250.0, ..area };
+        let scene = Source::read(&settings.wallpaper);
+        let scene = if let Some(Source::Scene(scene)) = scene { scene } else { Scene::Waves };
+        scenery(&self.painter, stage, scene, stage.design, field, None, &mut self.stills[0]);
+        let song = view.playing.map(|playing| playing.track.title.as_str());
+        let seen = notch::View {
+            settings: &Settings { notch_tall: false, ..settings.clone() },
+            now: view.now,
+            battery: view.battery,
+            focus: &Focus::default(),
+            song,
+            playing: view.playing,
+            words: view.words,
+            loudness: 0.4,
+            elapsed: 0.0,
+            notice: None,
+            volume: None,
+            apps: &[],
+            pocket: &Pocket::default(),
+            load: view.load,
+            pc: view.pc,
+            weather: &view.weather,
+        };
+        let scale = 0.8;
+        canvas.masked(field, 12.0, || {
+            for (notch, middle) in self.notches.iter_mut().zip([0.25, 0.71]) {
+                let x = field.x + field.w * middle - notch::SIZE.0 * scale / 2.0;
+                canvas.placed(x, field.y, scale, || {
+                    notch.draw(canvas, stage.res, stage.design, &seen, &mut Touch::default());
+                });
+            }
+        });
+        stage.frame(field, false, false);
+
+        let mut y = field.bottom() + 14.0;
+        let (right, mut beside) = (area.x + 330.0, y);
+        stage.heading(area.x, &mut y, "Shape");
+        stage.heading(right, &mut beside, "Filled with");
+        let forms =
+            Form::ALL.map(|form| (form.label(), form == settings.notch_form, Choice::NotchForm(form)));
+        stage.chips(touch, (area.x, y), forms.into());
+        let paints =
+            Paint::ALL.map(|paint| (paint.label(), paint == settings.notch_paint, Choice::NotchPaint(paint)));
+        stage.chips(touch, (right, y), paints.into());
+        y += 48.0;
+        stage.heading(area.x, &mut y, "Colours");
+        let cover = self.notches[0].player.colors();
+        let w = (area.w - 70.0) / 8.0;
+        for (index, gradient) in Gradient::ALL.into_iter().enumerate() {
+            let tile = Rect::new(area.x + (w + 10.0) * index as f32, y, w, 50.0);
+            touch.target(tile, Action::Choose(Choice::NotchColors(gradient)));
+            let lit = self.is_lit(touch, tile);
+            let pill = Rect { h: 28.0, ..tile };
+            let colors = stops(gradient.trio(stage.design, cover), 0.0, 1.0);
+            canvas.gradient(pill, 12.0, &colors, (pill.x, 0.0), (pill.right(), 0.0));
+            stage.frame(pill, lit, gradient == settings.notch_colors);
+            let label = match gradient {
+                Gradient::Cover => "Cover",
+                Gradient::Theme => "Theme",
+                other => other.label(),
+            };
+            stage.caption(tile, pill, label, "");
+        }
+        y += 64.0;
+        let switches = [
+            ("Show the notch", settings.notch, Choice::Notch),
+            ("Glowing edge", settings.notch_glow, Choice::NotchGlow),
+            ("Stay over big windows", settings.notch_always, Choice::NotchAlways),
+            ("Tell about changes", settings.notch_notices, Choice::Notices),
+            ("Show all lyrics", settings.notch_tall, Choice::NotchTall),
+            ("Keep copied texts", settings.notch_texts, Choice::Texts),
+        ];
+        for (index, (label, on, choice)) in switches.into_iter().enumerate() {
+            let x = area.x + area.w / 3.0 * (index % 3) as f32;
+            stage.switch(touch, (x, y + 38.0 * (index / 3) as f32), label, on, choice);
+        }
+    }
+}
+
+/// The picture `whole` as it lies behind a widget that is drawn at `at`.
+fn around<'a>(
+    picture: &'a Picture,
+    ground: Ground<'a>,
+    whole: Rect,
+    at: (f32, f32),
+    scale: f32,
+) -> Behind<'a> {
+    let margin = widgets::MARGIN;
+    let whole = Rect::new(
+        (whole.x - at.0) / scale + margin,
+        (whole.y - at.1) / scale + margin,
+        whole.w / scale,
+        whole.h / scale,
+    );
+    Behind { light: picture, deep: picture, ground, whole }
 }
 
 fn ink_on(color: Color) -> Color {
@@ -346,30 +492,38 @@ fn scenery(
             painter.draw(scene, canvas, stage.res, design, (picture.w / scale, 540.0), time, &bands);
         });
     };
-    if let Some(time) = time {
-        stage.canvas.masked(picture, 12.0, || draw(stage.canvas, picture.x, picture.y, time));
-        return;
-    }
+    // Also while it moves, because see-through panels need it.
     if still.is_none() {
         *still = stage.canvas.snapshot((picture.w, picture.h), |canvas| draw(canvas, 0.0, 0.0, STILL));
     }
-    if let Some(still) = still {
+    if let Some(time) = time {
+        stage.canvas.masked(picture, 12.0, || draw(stage.canvas, picture.x, picture.y, time));
+    } else if let Some(still) = still {
         stage.canvas.picture(still, picture, 12.0, 1.0);
     }
 }
 
 /// The notch and the widgets of a setup on a small screen.
-fn desktop(stage: &Stage, setup: Setup, design: &Design, width: f32) {
+fn desktop(stage: &Stage, setup: Setup, design: &Design, scene: &Picture, width: f32) {
     let arrangement = setup.arrangement();
     let screen = (1440.0, 810.0);
     let scale = width / screen.0;
+    // At this size it is enough to know whether a scene is rather dark or light.
+    let sky = match arrangement.theme {
+        ThemeId::CloudLight | ThemeId::CottonCandy => (Color::rgb(150, 170, 214), Color::rgb(244, 232, 244)),
+        _ => (Color::rgb(14, 18, 36), Color::rgb(74, 84, 124)),
+    };
     let mut taken = vec![widgets::notch_area(screen, 1.0)];
     for placed in arrangement.widgets {
         let size = placed.kind.size();
         let (x, y) = widgets::free_spot(size, &taken, screen);
         taken.push(Rect::new(x, y, size.0, size.1));
         let at = (x * scale, y * scale);
-        small(stage, placed.kind, arrangement.skin, design, at, scale, &mut Keep::default());
+        let whole = Rect::new(0.0, 0.0, width, width * 0.5625);
+        let behind = around(scene, Ground::Between(sky.0, sky.1), whole, at, scale);
+        let (skin, effect) = (arrangement.skin, arrangement.effect);
+        let panel = Panel { skin, effect, behind: Some(&behind) };
+        small(stage, placed.kind, &panel, design, at, scale, &mut Keep::default());
     }
     stage.canvas.fill(Rect::new(width / 2.0 - 16.0, -3.0, 32.0, 8.0), 3.0, Color::BLACK);
 }
@@ -378,7 +532,7 @@ fn desktop(stage: &Stage, setup: Setup, design: &Design, width: f32) {
 fn small(
     stage: &Stage,
     kind: Widget,
-    skin: Skin,
+    panel: &Panel,
     design: &Design,
     at: (f32, f32),
     scale: f32,
@@ -387,7 +541,7 @@ fn small(
     let margin = widgets::MARGIN * scale;
     stage.canvas.placed(at.0 - margin, at.1 - margin, scale, || {
         let touch = &mut Touch::default();
-        widgets::draw(kind, skin, stage.canvas, stage.res, design, stage.view, keep, touch);
+        widgets::draw(kind, panel, stage.canvas, stage.res, design, stage.view, keep, touch);
     });
 }
 
@@ -451,10 +605,22 @@ impl Stage<'_> {
     }
 
     /// A rounded button with words. Returns its width.
-    fn chip(&self, touch: &mut Touch, (x, y): (f32, f32), label: &str, on: bool, choice: Choice) -> f32 {
+    fn chip(&self, touch: &mut Touch, at: (f32, f32), label: &str, on: bool, choice: Choice) -> f32 {
+        self.button(touch, at, label, on, Action::Choose(choice))
+    }
+
+    /// Several of them in a row. Returns where the next one would be.
+    fn chips(&self, touch: &mut Touch, (mut x, y): (f32, f32), chips: Vec<(&str, bool, Choice)>) -> f32 {
+        for (label, on, choice) in chips {
+            x += self.chip(touch, (x, y), label, on, choice) + 10.0;
+        }
+        x
+    }
+
+    fn button(&self, touch: &mut Touch, (x, y): (f32, f32), label: &str, on: bool, action: Action) -> f32 {
         let color = &self.design.theme.color;
         let rect = Rect::new(x, y, self.canvas.measure(label, Text::Label) + 30.0, 34.0);
-        let state = touch.target(rect, Action::Choose(choice));
+        let state = touch.target(rect, action);
         if on {
             self.canvas.fill(rect, 17.0, color.accent);
             self.canvas.text(rect, label, Text::Label, self.design.on_accent, Align::Center);
@@ -497,13 +663,13 @@ mod tests {
     fn keys_reach_every_target_and_arrows_go_where_they_point() {
         let at = |x: f32, y: f32| (Rect::new(x, y, 80.0, 40.0), Action::OpenNotch);
         let grid = [at(0.0, 0.0), at(100.0, 0.0), at(0.0, 60.0), at(100.0, 60.0)];
-        assert_eq!(step(&grid, None, Key::Tab { back: false }), Some(0));
-        assert_eq!(step(&grid, Some(3), Key::Tab { back: false }), Some(0));
-        assert_eq!(step(&grid, Some(0), Key::Tab { back: true }), Some(3));
-        assert_eq!(step(&grid, Some(0), Key::Arrow(1.0, 0.0)), Some(1));
-        assert_eq!(step(&grid, Some(1), Key::Arrow(0.0, 1.0)), Some(3));
-        assert_eq!(step(&grid, Some(3), Key::Arrow(-1.0, 0.0)), Some(2));
-        assert_eq!(step(&grid, Some(2), Key::Arrow(0.0, 1.0)), Some(2), "nothing is further down");
-        assert_eq!(step(&[], None, Key::Arrow(0.0, 1.0)), None);
+        assert_eq!(step(&grid, None, Step::Tab { back: false }), Some(0));
+        assert_eq!(step(&grid, Some(3), Step::Tab { back: false }), Some(0));
+        assert_eq!(step(&grid, Some(0), Step::Tab { back: true }), Some(3));
+        assert_eq!(step(&grid, Some(0), Step::Arrow(1.0, 0.0)), Some(1));
+        assert_eq!(step(&grid, Some(1), Step::Arrow(0.0, 1.0)), Some(3));
+        assert_eq!(step(&grid, Some(3), Step::Arrow(-1.0, 0.0)), Some(2));
+        assert_eq!(step(&grid, Some(2), Step::Arrow(0.0, 1.0)), Some(2), "nothing is further down");
+        assert_eq!(step(&[], None, Step::Arrow(0.0, 1.0)), None);
     }
 }

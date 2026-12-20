@@ -3,6 +3,7 @@
 use mochi_design::ThemeId;
 use serde::{Deserialize, Serialize};
 
+use crate::effects::Effect;
 use crate::scenes::Scene;
 use crate::settings::{Placed, Settings, TaskbarLook};
 use crate::skins::Skin;
@@ -16,6 +17,9 @@ pub enum Setup {
     Study,
     Control,
     Night,
+    Glass,
+    Poster,
+    Dream,
 }
 
 /// Everything a setup changes. Notes, lists and other content are not part of it.
@@ -25,6 +29,11 @@ pub struct Arrangement {
     pub taskbar: TaskbarLook,
     pub wallpaper: String,
     pub skin: Skin,
+    /// Not known before version 0.4.
+    #[serde(default)]
+    pub effect: Effect,
+    #[serde(default)]
+    pub bar_effect: Effect,
     pub widgets: Vec<Placed>,
 }
 
@@ -35,6 +44,8 @@ impl Arrangement {
             taskbar: settings.taskbar,
             wallpaper: settings.wallpaper.clone(),
             skin: settings.skin,
+            effect: settings.effect,
+            bar_effect: settings.bar_effect,
             widgets: settings.widgets.clone(),
         }
     }
@@ -44,19 +55,30 @@ impl Arrangement {
         settings.taskbar = self.taskbar;
         settings.wallpaper = self.wallpaper;
         settings.skin = self.skin;
+        (settings.effect, settings.bar_effect) = (self.effect, self.bar_effect);
         settings.widgets = self.widgets;
     }
 
     /// The same, apart from where the widgets are.
     fn resembles(&self, other: &Self) -> bool {
-        let widgets = |a: &Self| a.widgets.iter().map(|w| (w.kind, w.skin)).collect::<Vec<_>>();
-        (self.theme, self.taskbar, &self.wallpaper, self.skin, widgets(self))
-            == (other.theme, other.taskbar, &other.wallpaper, other.skin, widgets(other))
+        let widgets = |a: &Self| a.widgets.iter().map(|w| (w.kind, w.skin, w.effect)).collect::<Vec<_>>();
+        let look = |a: &Self| (a.theme, a.taskbar, a.skin, a.effect, a.bar_effect);
+        look(self) == look(other) && self.wallpaper == other.wallpaper && widgets(self) == widgets(other)
     }
 }
 
 impl Setup {
-    pub const ALL: [Self; 6] = [Self::Mochi, Self::Neon, Self::Night, Self::Study, Self::Control, Self::Calm];
+    pub const ALL: [Self; 9] = [
+        Self::Mochi,
+        Self::Neon,
+        Self::Night,
+        Self::Glass,
+        Self::Poster,
+        Self::Dream,
+        Self::Study,
+        Self::Control,
+        Self::Calm,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -66,6 +88,9 @@ impl Setup {
             Self::Study => "Study desk",
             Self::Control => "Control room",
             Self::Night => "Northern night",
+            Self::Glass => "Clear glass",
+            Self::Poster => "Big letters",
+            Self::Dream => "Candy evening",
         }
     }
 
@@ -77,6 +102,9 @@ impl Setup {
             Self::Study => "Tasks, timer and a note on paper",
             Self::Control => "Every reading of this PC",
             Self::Night => "Glass panels under an aurora",
+            Self::Glass => "Everything shines through",
+            Self::Poster => "Large type and nothing else",
+            Self::Dream => "Music, colour and a sky of lights",
         }
     }
 
@@ -119,8 +147,33 @@ impl Setup {
                 Skin::Glass,
                 &[Today, Moon, Countdown, Weather, Music, Progress],
             ),
+            Self::Glass => (
+                ThemeId::CloudLight,
+                TaskbarLook::Islands,
+                Scene::Waves,
+                Skin::Card,
+                &[Flip, Rings, Orbit, Week, Hive, Arch],
+            ),
+            Self::Poster => {
+                (ThemeId::Noir, TaskbarLook::Dock, Scene::Snow, Skin::Bare, &[Slim, Stack, BigDay, Links])
+            }
+            Self::Dream => (
+                ThemeId::CottonCandy,
+                TaskbarLook::Islands,
+                Scene::Fireflies,
+                Skin::Glass,
+                &[Colour, Album, YearDots, Sidebar, Ticks],
+            ),
+        };
+        // What each look is made of suits most setups.
+        let (effect, bar_effect) = match self {
+            Self::Glass => (Effect::Glass, Effect::Glass),
+            Self::Poster => (Effect::Auto, Effect::Clear),
+            _ => (Effect::Auto, Effect::Auto),
         };
         Arrangement {
+            effect,
+            bar_effect,
             theme,
             taskbar,
             wallpaper: scene.slug().to_owned(),

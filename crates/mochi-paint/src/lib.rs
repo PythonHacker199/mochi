@@ -130,6 +130,19 @@ impl Block {
     }
 }
 
+/// How large text is written, for clocks and other signs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lettering<'a> {
+    pub font: &'a str,
+    pub size: f32,
+    /// From 100, thin, to 900, black.
+    pub weight: i32,
+    /// Asks for the narrow cut of the font, if it has one.
+    pub narrow: bool,
+    /// Extra room between letters, in DIPs.
+    pub spacing: f32,
+}
+
 /// Factories and text formats. They survive a lost graphics device.
 pub struct Resources {
     pub d2d: ID2D1Factory,
@@ -218,6 +231,36 @@ impl Resources {
             layout.SetTextAlignment(alignment(align))?;
             layout.GetMetrics(&mut metrics)?;
             Ok(Block { layout, width: metrics.widthIncludingTrailingWhitespace, height: metrics.height })
+        }
+    }
+
+    /// Lays out one line in any weight and width.
+    pub fn letters(&self, text: &str, how: &Lettering) -> Result<Block> {
+        let family = if how.font == DEFAULT_FONT { "Segoe UI Variable Display" } else { how.font };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let stretch = if how.narrow { DWRITE_FONT_STRETCH_CONDENSED } else { DWRITE_FONT_STRETCH_NORMAL };
+        // SAFETY: all arguments outlive the calls.
+        unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT(how.weight),
+                DWRITE_FONT_STYLE_NORMAL,
+                stretch,
+                how.size,
+                windows::core::w!("en-us"),
+            )?;
+            let layout = self.dwrite.CreateTextLayout(&wide, &format, 10_000.0, 10_000.0)?;
+            layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, how.size * 1.28, how.size * 0.98)?;
+            if how.spacing != 0.0 {
+                let range = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
+                layout.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(0.0, how.spacing, 0.0, range)?;
+            }
+            layout.GetMetrics(&mut metrics)?;
+            // The room after the last letter would push centred text to the left.
+            let width = metrics.widthIncludingTrailingWhitespace - how.spacing;
+            Ok(Block { layout, width, height: metrics.height })
         }
     }
 
@@ -502,6 +545,23 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Text filled with a gradient from one point to another.
+    pub fn gradient_block(
+        &self,
+        block: &Block,
+        x: f32,
+        y: f32,
+        stops: &[(f32, Color)],
+        from: (f32, f32),
+        to: (f32, f32),
+    ) {
+        if let Some(brush) = self.keep(self.gradient_brush(stops, from, to)) {
+            let at = Vector2 { x, y };
+            // SAFETY: the layout and the brush are live; called between BeginDraw and EndDraw.
+            unsafe { self.target.DrawTextLayout(at, &block.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        }
+    }
+
     /// Makes something that can fail, and keeps the error for [`Canvas::finish`].
     pub fn try_make<T>(&self, make: impl FnOnce() -> Result<T>) -> Option<T> {
         self.keep(make())
@@ -536,15 +596,21 @@ impl<'a> Canvas<'a> {
 
     /// Draws a picture over `rect`, cropped to fit, with round corners.
     pub fn picture(&self, picture: &Picture, rect: Rect, radius: f32, opacity: f32) {
+        self.part(picture, rect, rect, radius, opacity);
+    }
+
+    /// Draws only the part of a picture that lies in `rect`, while all of it would
+    /// cover `whole`. This is how a panel shows what is behind it.
+    pub fn part(&self, picture: &Picture, whole: Rect, rect: Rect, radius: f32, opacity: f32) {
         let (w, h) = picture.size();
-        let scale = (rect.w / w).max(rect.h / h);
+        let scale = (whole.w / w).max(whole.h / h);
         let place = Matrix3x2 {
             m11: scale,
             m12: 0.0,
             m21: 0.0,
             m22: scale,
-            m31: rect.x + (rect.w - w * scale) / 2.0,
-            m32: rect.y + (rect.h - h * scale) / 2.0,
+            m31: whole.x + (whole.w - w * scale) / 2.0,
+            m32: whole.y + (whole.h - h * scale) / 2.0,
         };
         // SAFETY: the bitmap was made for this device.
         unsafe {
@@ -662,6 +728,20 @@ impl<'a> Canvas<'a> {
     pub fn gradient_shape(&self, shape: &Shape, stops: &[(f32, Color)], from: (f32, f32), to: (f32, f32)) {
         if let Some(brush) = self.keep(self.gradient_brush(stops, from, to)) {
             self.shape(shape, &brush, None);
+        }
+    }
+
+    /// Like [`Self::stroke_shape`], with a gradient from one point to another.
+    pub fn gradient_stroke(
+        &self,
+        shape: &Shape,
+        width: f32,
+        stops: &[(f32, Color)],
+        from: (f32, f32),
+        to: (f32, f32),
+    ) {
+        if let Some(brush) = self.keep(self.gradient_brush(stops, from, to)) {
+            self.shape(shape, &brush, Some(width));
         }
     }
 

@@ -7,13 +7,16 @@ use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result};
 
+use crate::colors::Gradient;
+use crate::effects::Effect;
+use crate::notch::{Form, Paint};
 use crate::pc::CITIES;
 use crate::scenes::Scene;
 use crate::settings::{Settings, TaskbarLook, WidgetSize};
 use crate::setups::Setup;
 use crate::skins::Skin;
 use crate::wallpaper::Source;
-use crate::widgets::Widget;
+use crate::widgets::{Group, Widget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -27,12 +30,18 @@ pub enum Choice {
     Skin(Skin),
     /// The look of one widget; `None` follows the others.
     WidgetSkin(Widget, Option<Skin>),
+    /// What all widgets are made of, and what one of them is.
+    Effect(Effect),
+    WidgetEffect(Widget, Option<Effect>),
+    BarEffect(Effect),
     /// Change what a widget shows.
     Edit(Widget),
     /// A city of the world clock.
     City(usize),
     /// One of the shortcuts.
     Open(usize),
+    /// A file on the shelf of the notch.
+    File(usize),
     Wallpaper(Option<Scene>),
     WallpaperFile,
     OnBattery,
@@ -42,6 +51,13 @@ pub enum Choice {
     Notch,
     NotchAlways,
     NotchTall,
+    NotchForm(Form),
+    NotchPaint(Paint),
+    NotchColors(Gradient),
+    NotchGlow,
+    Notices,
+    /// Remember copied texts.
+    Texts,
     Style(Style),
     Online,
     Theme(ThemeId),
@@ -98,6 +114,11 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, startup: bool) -> Optio
         for look in TaskbarLook::ALL {
             looks.item(list, look.label(), look == settings.taskbar, Choice::Look(look))?;
         }
+        looks.line()?;
+        for effect in Effect::ALL {
+            let label = if effect == Effect::Auto { "Standard material" } else { effect.label() };
+            looks.item(list, label, effect == settings.bar_effect, Choice::BarEffect(effect))?;
+        }
         menu.item(list, "Open the gallery…", false, Choice::Gallery)?;
         menu.line()?;
         let setups = Menu::new()?;
@@ -125,9 +146,13 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, startup: bool) -> Optio
         menu.group("Live wallpaper", wallpapers)?;
         menu.group("Taskbar", looks)?;
         let widgets = Menu::new()?;
-        for kind in Widget::ALL {
-            let on = settings.widgets.iter().any(|w| w.kind == kind);
-            widgets.item(list, kind.label(), on, Choice::Widget(kind))?;
+        for group in Group::ALL {
+            let some = Menu::new()?;
+            for kind in group.widgets() {
+                let on = settings.widgets.iter().any(|w| w.kind == kind);
+                some.item(list, kind.label(), on, Choice::Widget(kind))?;
+            }
+            widgets.group(group.label(), some)?;
         }
         widgets.line()?;
         let skins = Menu::new()?;
@@ -135,6 +160,11 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, startup: bool) -> Optio
             skins.item(list, skin.label(), skin == settings.skin, Choice::Skin(skin))?;
         }
         widgets.group("Look", skins)?;
+        let effects = Menu::new()?;
+        for effect in Effect::ALL {
+            effects.item(list, effect.label(), effect == settings.effect, Choice::Effect(effect))?;
+        }
+        widgets.group("Material", effects)?;
         for size in WidgetSize::ALL {
             widgets.item(list, size.label(), size == settings.widget_size, Choice::Size(size))?;
         }
@@ -151,6 +181,28 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, startup: bool) -> Optio
             Choice::NotchAlways,
         )?;
         notch.item(list, "Show all lyrics", settings.notch_tall, Choice::NotchTall)?;
+        notch.item(
+            list,
+            "Tell about volume, charger and copying",
+            settings.notch_notices,
+            Choice::Notices,
+        )?;
+        notch.item(list, "Keep copied texts", settings.notch_texts, Choice::Texts)?;
+        notch.line()?;
+        for form in Form::ALL {
+            notch.item(list, form.label(), form == settings.notch_form, Choice::NotchForm(form))?;
+        }
+        notch.line()?;
+        for paint in Paint::ALL {
+            notch.item(list, paint.label(), paint == settings.notch_paint, Choice::NotchPaint(paint))?;
+        }
+        notch.item(list, "Glowing edge", settings.notch_glow, Choice::NotchGlow)?;
+        let colors = Menu::new()?;
+        for gradient in Gradient::ALL {
+            let on = gradient == settings.notch_colors;
+            colors.item(list, gradient.label(), on, Choice::NotchColors(gradient))?;
+        }
+        notch.group("Colours", colors)?;
         menu.group("Notch", notch)?;
         let styles = Menu::new()?;
         for style in Style::ALL {
@@ -196,6 +248,15 @@ pub fn widget(owner: HWND, at: POINT, kind: Widget, settings: &Settings) -> Opti
             looks.item(list, skin.label(), own == Some(skin), Choice::WidgetSkin(kind, Some(skin)))?;
         }
         menu.group("Look", looks)?;
+        let own = settings.widgets.iter().find(|w| w.kind == kind).and_then(|w| w.effect);
+        let effects = Menu::new()?;
+        effects.item(list, "Like the others", own.is_none(), Choice::WidgetEffect(kind, None))?;
+        effects.line()?;
+        for effect in Effect::ALL {
+            let choice = Choice::WidgetEffect(kind, Some(effect));
+            effects.item(list, effect.label(), own == Some(effect), choice)?;
+        }
+        menu.group("Material", effects)?;
         menu.line()?;
         menu.item(list, "Lock all in place", settings.widgets_locked, Choice::Lock)?;
         menu.item(list, &format!("Remove {}", kind.label()), false, Choice::Widget(kind))?;

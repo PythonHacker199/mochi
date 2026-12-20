@@ -12,6 +12,7 @@ use mochi_paint::{Align, Block, Canvas, Picture, Rect, Resources};
 
 use crate::apps::Pixels;
 use crate::art::backdrop;
+use crate::colors::{Trio, of_cover};
 use crate::media::{LIBRARY, Playing, Words};
 use crate::touch::{Action, Touch};
 
@@ -64,6 +65,7 @@ pub struct Player {
     stage_lyrics: Option<Arc<Lyrics>>,
     list: Option<List>,
     cover: Option<(Arc<Pixels>, Picture, Picture)>,
+    colors: Option<Trio>,
 }
 
 pub struct View<'a> {
@@ -104,6 +106,11 @@ impl Player {
         self.cover = None;
     }
 
+    /// The strongest colours of the cover.
+    pub fn colors(&self) -> Option<Trio> {
+        self.colors
+    }
+
     /// The cover's colours as a soft picture. Returns false without a cover.
     pub fn backdrop(&self, canvas: &Canvas, rect: Rect, radius: f32, opacity: f32) -> bool {
         self.cover.as_ref().is_some_and(|(_, _, soft)| {
@@ -116,14 +123,23 @@ impl Player {
     pub fn take_cover(&mut self, canvas: &Canvas, playing: Option<&Playing>) {
         let art = playing.and_then(|p| p.art.as_ref());
         match (art, &self.cover) {
-            (None, _) => self.cover = None,
+            (None, _) => (self.cover, self.colors) = (None, None),
             (Some(new), Some((old, _, _))) if Arc::ptr_eq(new, old) => {}
             (Some(new), _) => {
                 let picture = |p: &Pixels| canvas.make_picture(p.width, p.height, &p.data);
                 self.cover =
                     picture(new).zip(picture(&backdrop(new))).map(|(full, soft)| (new.clone(), full, soft));
+                self.colors = of_cover(new);
             }
         }
+    }
+
+    /// The sharp cover as a background. Returns false without one.
+    pub fn draw_whole(&self, canvas: &Canvas, rect: Rect, radius: f32) -> bool {
+        self.cover.as_ref().is_some_and(|(_, full, _)| {
+            canvas.picture(full, rect, radius, 1.0);
+            true
+        })
     }
 
     /// Everything fades together with `look.ink`.

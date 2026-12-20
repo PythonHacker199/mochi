@@ -17,22 +17,31 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GetProcessHeap, HEAP_FLAGS, HeapCompact, SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::DragAcceptFiles;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
 use crate::apps::{self, Cover};
+use crate::backdrop::{Backdrop, Key};
+use crate::effects::Effect;
 use crate::facts::{self, Battery, Focus, Load, LoadMeter, Loudness, Now};
 use crate::media::{Bell, Media, Playing, Words};
-use crate::notch::{self, Mode, Notch};
+use crate::mixer::{Mixer, Volume};
+use crate::notch::{self, Mode, Notch, Notice, Tab};
 use crate::pc::{self, CityTime, Pc, PcMeter};
 use crate::photos::Photos;
 use crate::player::Next;
+use crate::pocket::Pocket;
 use crate::scenes::Scene;
-use crate::settings::{self, Placed, Settings};
+use crate::settings::{self, Placed, Settings, TaskbarLook};
 use crate::skins::Skin;
 use crate::sound::Sound;
 use crate::taskbar::{self, Taskbar};
@@ -58,6 +67,11 @@ const NO_WALLPAPER: u32 = WM_APP + 6;
 /// A forecast or a photo has arrived.
 const ARRIVED: u32 = WM_APP + 7;
 const GALLERY: u32 = WM_APP + 8;
+const VOLUME: u32 = WM_APP + 9;
+/// Sound comes out of another device now.
+const SPEAKERS: u32 = WM_APP + 10;
+/// The blurred wallpaper is ready.
+const BACKDROP: u32 = WM_APP + 11;
 
 /// Timers. All belong to the hidden main window.
 const WAKE_NOTCH: usize = 1;
@@ -73,11 +87,16 @@ const MEASURE: usize = 12;
 const FOCUS_DONE: usize = 13;
 const PHOTO: usize = 14;
 const WAKE_GALLERY: usize = 15;
+const NOTICE: usize = 16;
+const COPIED: usize = 17;
+const SETTLE: usize = 18;
 /// One for each widget, in the order of [`Widget::ALL`].
 const WAKE_CARD: usize = 100;
 
 /// How long a photo stays, in milliseconds.
 const PHOTO_TIME: u32 = 5 * 60 * 1000;
+/// How long the notch tells that something changed.
+const NOTICE_TIME: u32 = 1800;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -181,12 +200,22 @@ struct Shell {
     notch: Notch,
     /// The part of the notch's window that takes clicks, in pixels.
     reach: RECT,
+    /// What the notch is telling right now.
+    notice: Option<Notice>,
+    mixer: Mixer,
+    volume: Option<Volume>,
+    pocket: Pocket,
+    /// Where the button was pressed, in DIPs.
+    grip: (f32, f32),
+    /// The last time a swipe changed the song.
+    swiped: Option<Instant>,
     /// The panels behind the taskbar.
     plate: Pane,
     taskbar: Taskbar,
     cards: Vec<Card>,
     gallery: Option<Box<gallery::Gallery>>,
     wallpaper: Option<Wallpaper>,
+    backdrop: Backdrop,
     sound: Sound,
     /// The screen is off, or Windows saves energy.
     resting: (bool, bool),
@@ -282,6 +311,7 @@ pub fn run() -> Result<()> {
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
 
         SHELL.set(Some(Shell::new(main, notch, plate)?));
+        DragAcceptFiles(notch, true);
         tray::add(main, TRAY);
         tick_clock();
         with(|s| {
@@ -289,6 +319,8 @@ pub fn run() -> Result<()> {
             s.place()?;
             s.refresh_cover();
             s.refresh_wallpaper();
+            s.follow_clipboard();
+            set_timer(SETTLE, 3000);
             Ok::<(), windows::core::Error>(())
         })
         .transpose()?;
@@ -387,6 +419,7 @@ impl Shell {
         let design = Preferences { theme: settings.theme, ..Default::default() }.resolve(system_animations());
         let mut taskbar = Taskbar::new(main, BAR_MEASURED);
         BAR.set(taskbar.look_again().unwrap_or_default());
+        let mixer = Mixer::new(Bell::new(main, VOLUME), Bell::new(main, SPEAKERS));
         Ok(Self {
             gpu: Gpu::new(&res)?,
             res,
@@ -398,11 +431,18 @@ impl Shell {
             notch_pane: Pane::new(notch),
             notch: Notch::default(),
             reach: RECT::default(),
+            notice: None,
+            volume: mixer.volume(),
+            mixer,
+            pocket: Pocket::default(),
+            grip: (0.0, 0.0),
+            swiped: None,
             plate: Pane::new(plate),
             taskbar,
             cards: Vec::new(),
             gallery: None,
             wallpaper: None,
+            backdrop: Backdrop::new(Bell::new(main, BACKDROP)),
             sound: Sound::start(),
             resting: (false, false),
             drag: None,
@@ -449,13 +489,13 @@ impl Shell {
 
     fn redraw_all(&mut self) {
         (self.notch_pane.dirty, self.plate.dirty) = (true, true);
-        self.redraw_cards(&Widget::ALL);
+        self.redraw_cards(|_| true);
     }
 
-    fn redraw_cards(&mut self, kinds: &[Widget]) {
+    fn redraw_cards(&mut self, which: impl Fn(Widget) -> bool) {
         // The gallery shows samples of them.
         self.redraw_gallery();
-        self.cards.iter_mut().filter(|c| kinds.contains(&c.kind)).for_each(|card| card.pane.dirty = true);
+        self.cards.iter_mut().filter(|card| which(card.kind)).for_each(|card| card.pane.dirty = true);
     }
 
     fn save(&self) {
@@ -489,16 +529,26 @@ impl Shell {
         }
         self.refresh_own();
         self.refresh_sound();
+        self.refresh_backdrop();
         Ok(())
     }
 
     fn has(&self, kind: Widget) -> bool {
-        self.cards.iter().any(|card| card.kind == kind)
+        self.any(|other| other == kind)
+    }
+
+    fn any(&self, which: impl Fn(Widget) -> bool) -> bool {
+        self.cards.iter().any(|card| which(card.kind))
     }
 
     /// Whether anything shows readings from this PC.
     fn measures(&self) -> bool {
-        self.gallery.is_some() || self.cards.iter().any(|card| card.kind.measures())
+        self.gallery.is_some() || self.any(Widget::measures) || self.notch_measures()
+    }
+
+    /// The open notch shows this PC.
+    fn notch_measures(&self) -> bool {
+        self.notch.mode == Mode::Open && self.notch.tab == Tab::Pc
     }
 
     fn measure(&mut self) {
@@ -508,7 +558,7 @@ impl Shell {
 
     /// Gets what the widgets with personal content need, and only for those.
     fn refresh_own(&mut self) {
-        let city = if self.has(Widget::Weather) { self.settings.own.city.as_str() } else { "" };
+        let city = if self.any(Widget::forecasts) { self.settings.own.city.as_str() } else { "" };
         self.weather.follow(city);
         if self.has(Widget::Photo) {
             if self.photos.open(&self.settings.own.photos) {
@@ -532,7 +582,7 @@ impl Shell {
         let wallpaper = wallpaper::Source::read(&self.settings.wallpaper)
             == Some(wallpaper::Source::Scene(Scene::Sound))
             && !self.saving();
-        self.sound.want(!self.hidden() && (wallpaper || self.has(Widget::Sound)));
+        self.sound.want(!self.hidden() && (wallpaper || self.any(Widget::listens)));
     }
 
     /// The wallpaper stands still to save energy.
@@ -545,12 +595,58 @@ impl Shell {
         own.unwrap_or(self.settings.skin)
     }
 
+    /// What a widget is made of.
+    fn effect(&self, kind: Widget) -> Effect {
+        let own = self.settings.widgets.iter().find(|w| w.kind == kind).and_then(|w| w.effect);
+        own.unwrap_or(self.settings.effect)
+    }
+
+    fn looks_through(&self, kind: Widget) -> bool {
+        self.skin(kind).material(self.effect(kind)).looks_through()
+    }
+
+    fn bar_effect(&self) -> Effect {
+        let effect = self.settings.bar_effect;
+        if effect == Effect::Auto { Effect::Acrylic } else { effect }
+    }
+
     fn look(&self, skin: Skin) -> Rc<Design> {
         let index = Skin::ALL.iter().position(|other| *other == skin).unwrap_or(0);
         self.looks[index].clone()
     }
 
     /// Puts the windows where they belong and shows them.
+    /// Only the height ever changes, so what is shown stays where it is.
+    fn place_notch(&mut self) -> Result<()> {
+        let px = |v: f32| (v * self.dpi / 96.0) as i32;
+        let size = (px(notch::SIZE.0), px(self.notch.room()));
+        self.notch_pane.put(&self.gpu, ((self.screen.0 - size.0) / 2, 0), size, None)
+    }
+
+    /// Some time after the last big change, gives back the memory that was only
+    /// needed to start, to open something or to move.
+    fn settle(&mut self) {
+        if self.gallery.is_some() || self.notch.mode == Mode::Open {
+            return set_timer(SETTLE, 3000);
+        }
+        // A song would need all of it again for the next line.
+        if !self.moving {
+            self.gpu.trim();
+        }
+        // SAFETY: our own process; Windows brings back whatever is needed again.
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                HeapCompact(heap, HEAP_FLAGS(0));
+            }
+            let _ = SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                usize::MAX,
+                usize::MAX,
+                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            );
+        }
+    }
+
     fn place(&mut self) -> Result<()> {
         // SAFETY: plain queries; out pointers are to locals.
         unsafe {
@@ -560,10 +656,8 @@ impl Shell {
             self.dpi = x.max(96) as f32;
             self.screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         }
-        let scale = self.dpi / 96.0;
-        let size = ((notch::SIZE.0 * scale) as i32, (notch::SIZE.1 * scale) as i32);
         self.notch_pane.dpi = self.dpi;
-        self.notch_pane.put(&self.gpu, ((self.screen.0 - size.0) / 2, 0), size, None)?;
+        self.place_notch()?;
         self.place_cards()?;
         self.refresh_taskbar()?;
         self.redraw_all();
@@ -657,7 +751,9 @@ impl Shell {
             card.keep.forget();
             card.pane.surface = None;
         }
+        self.backdrop.forget();
         self.gpu = Gpu::new(&self.res)?;
+        self.backdrop.refresh(&self.gpu);
         if let Some(gallery) = &mut self.gallery {
             gallery.studio.forget();
             gallery.pane.surface = None;
@@ -676,23 +772,34 @@ impl Shell {
         let mut more = false;
 
         let (panels, scale, dark) = (&self.taskbar.panels, self.dpi / 96.0, self.dark);
+        let (effect, bar) = (self.bar_effect(), self.taskbar.rect);
+        let origin = (bar.left, bar.top - (taskbar::ABOVE * scale).round() as i32);
+        let behind = self.backdrop.behind(self.around(origin, scale));
         self.plate.draw(gpu, res, &design, |canvas, _| {
-            taskbar::draw(canvas, &design, panels, scale, dark);
+            taskbar::draw(canvas, &design, panels, scale, dark, effect, behind.as_ref());
         })?;
 
         if self.notch_pane.shown && self.notch_pane.dirty {
+            self.place_notch()?;
+            let (gpu, res) = (&self.gpu, &self.res);
             let playing = self.playing.as_ref().is_some_and(|p| p.playing);
             let view = notch::View {
+                settings: &self.settings,
                 now: &self.now,
                 battery: self.battery,
                 focus: &self.focus,
                 song: self.song.as_deref(),
                 playing: self.playing.as_ref(),
                 words: &self.words,
-                style: self.settings.style(),
-                tall: self.settings.notch_tall,
                 loudness: if playing { self.loudness.read() } else { 0.0 },
                 elapsed,
+                notice: self.notice,
+                volume: self.volume,
+                apps: &self.mixer.apps,
+                pocket: &self.pocket,
+                load: self.load,
+                pc: &self.pc,
+                weather: &self.weather.now(),
             };
             let mut next = Next::Never;
             let notch = &mut self.notch;
@@ -720,6 +827,11 @@ impl Shell {
             drawn?;
         }
         self.set_reach();
+        // Closing has ended, so there is less to hold.
+        if !more && self.notch_pane.shown && self.notch.room() * scale + 1.0 < self.notch_pane.size.1 as f32 {
+            (self.notch_pane.dirty, more) = (true, true);
+            set_timer(SETTLE, 3000);
+        }
         self.moving = more;
         Ok(more)
     }
@@ -753,8 +865,13 @@ impl Shell {
             let (kind, keep, skin) = (card.kind, &mut card.keep, self.skin(card.kind));
             let design = self.look(skin);
             let mut next = Next::Never;
+            let scale = card.pane.dpi / 96.0;
+            let margin = (widgets::MARGIN * scale).round() as i32;
+            let whole = self.around((card.rect.left - margin, card.rect.top - margin), scale);
+            let behind = self.backdrop.behind(whole);
+            let panel = widgets::Panel { skin, effect: self.effect(kind), behind: behind.as_ref() };
             card.pane.draw(&self.gpu, &self.res, &design, |canvas, touch| {
-                next = widgets::draw(kind, skin, canvas, &self.res, &design, &view, keep, touch);
+                next = widgets::draw(kind, &panel, canvas, &self.res, &design, &view, keep, touch);
             })?;
             match next {
                 Next::Frame => (card.pane.dirty, more) = (true, true),
@@ -768,13 +885,28 @@ impl Shell {
         Ok(more)
     }
 
+    /// The whole screen on the canvas of a window at `origin` (in pixels).
+    fn around(&self, origin: (i32, i32), scale: f32) -> Rect {
+        Rect::new(
+            -origin.0 as f32 / scale,
+            -origin.1 as f32 / scale,
+            self.screen.0 as f32 / scale,
+            self.screen.1 as f32 / scale,
+        )
+    }
+
     /// Only the notch itself takes clicks, not the empty window around it.
     fn set_reach(&mut self) {
         let scale = self.dpi / 96.0;
         let r = self.notch.rect();
         let px = |v: f32| (v * scale).round() as i32;
         let (left, right) = (px(r.x - 14.0), px(r.right() + 14.0));
-        let reach = RECT { left, top: 0, right, bottom: px(r.bottom()) + 1 };
+        let reach = RECT {
+            left,
+            top: 0,
+            right,
+            bottom: px(r.bottom() + if self.settings.notch_glow { 6.0 } else { 0.0 }) + 1,
+        };
         if self.reach != reach {
             self.reach = reach;
             // SAFETY: the system owns the region once it is set.
@@ -802,6 +934,7 @@ impl Shell {
     /// Starts, changes, pauses or removes the moving wallpaper.
     fn refresh_wallpaper(&mut self) {
         self.refresh_sound();
+        self.refresh_backdrop();
         let Some(source) = wallpaper::Source::read(&self.settings.wallpaper) else {
             self.wallpaper = None;
             return;
@@ -819,18 +952,52 @@ impl Shell {
         }
     }
 
+    /// Keeps the blurred wallpaper up to date, but only if a panel shows it.
+    fn refresh_backdrop(&mut self) {
+        let bar = self.settings.taskbar != TaskbarLook::Windows && self.bar_effect().looks_through();
+        if bar || self.any(|kind| self.looks_through(kind)) {
+            let source = wallpaper::Source::read(&self.settings.wallpaper);
+            self.backdrop.follow(Key::of(source.as_ref(), &self.design), self.screen);
+        } else {
+            self.backdrop.rest();
+        }
+    }
+
+    /// Shows for a moment that something changed.
+    fn tell(&mut self, notice: Notice) {
+        self.notch_pane.dirty = true;
+        if self.settings.notch_notices && self.notch.mode != Mode::Open && self.notch_pane.shown {
+            self.notice = Some(notice);
+            set_timer(NOTICE, NOTICE_TIME);
+        }
+    }
+
     /// The notch when nobody uses it.
     fn rest_notch(&mut self) {
         let hide = self.cover.top && !self.settings.notch_always;
         let mode = if hide { Mode::Lip } else { Mode::Closed };
         if self.notch.mode != mode {
             (self.notch.mode, self.notch_pane.dirty) = (mode, true);
+            self.mixer.apps.clear();
         }
     }
 
+    /// Opens on the first page, and otherwise leaves the page that is shown.
     fn open_notch(&mut self) {
         if self.notch.mode != Mode::Open {
-            (self.notch.mode, self.notch_pane.dirty) = (Mode::Open, true);
+            self.notch.mode = Mode::Open;
+            self.turn_notch(Tab::Home);
+        }
+    }
+
+    fn turn_notch(&mut self, tab: Tab) {
+        (self.notch.tab, self.notice, self.notch_pane.dirty) = (tab, None, true);
+        if tab == Tab::Sound {
+            self.mixer.read_apps();
+        }
+        if self.notch_measures() {
+            self.measure();
+            set_timer(LOAD, 600);
         }
     }
 }

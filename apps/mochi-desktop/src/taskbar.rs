@@ -21,6 +21,8 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
+use crate::backdrop::Behind;
+use crate::effects::{Effect, tint};
 use crate::settings::TaskbarLook;
 
 /// Room above the taskbar for the shadow of the panels.
@@ -285,18 +287,38 @@ fn plate_color(design: &Design, dark: bool) -> Color {
 
 /// Draws the panels that show through and around the taskbar.
 /// The origin is [`ABOVE`] over the taskbar's top-left corner.
-pub fn draw(canvas: &Canvas, design: &Design, panels: &[RECT], scale: f32, dark: bool) {
-    let fill = plate_color(design, dark);
-    let edge = if dark { Color::WHITE.fade(0.16) } else { Color::BLACK.fade(0.10) };
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    canvas: &Canvas,
+    design: &Design,
+    panels: &[RECT],
+    scale: f32,
+    dark: bool,
+    effect: Effect,
+    behind: Option<&Behind>,
+) {
+    let plate = plate_color(design, dark);
+    let signs = if dark { Color::WHITE } else { Color::BLACK };
+    let effect = if effect == Effect::Auto { Effect::Acrylic } else { effect };
     let dip = |v: i32| v as f32 / scale;
     for p in panels {
         let rect = Rect::new(dip(p.left), dip(p.top) + ABOVE, dip(p.right - p.left), dip(p.bottom - p.top));
         // A little larger than the hole, so the smooth edge of this panel hides
         // the stepped edge of the taskbar's shape.
         let rect = rect.inset(-1.0);
-        canvas.shadow(rect, RADIUS + 1.0, Elevation::Raised, design.theme.color.shadow);
-        canvas.fill(rect, RADIUS + 1.0, fill.fade(0.94));
-        canvas.outline(rect, RADIUS + 1.0, 1.0, edge);
+        let radius = RADIUS + 1.0;
+        if effect == Effect::Clear {
+            // The signs belong to Windows and cannot change their colour or get a
+            // shadow, so even a clear bar takes the little colour they need.
+            let sky = behind.map_or((Color::BLACK, Color::WHITE), |b| b.range(rect, true));
+            canvas.fill(rect, radius, plate.fade(tint(plate, signs, sky, 0.0, 3.0)));
+        } else {
+            canvas.shadow(rect, radius, Elevation::Raised, design.theme.color.shadow);
+        }
+        effect.panel(canvas, behind, rect, radius, plate, signs, 1.0);
+        if effect == Effect::Opaque {
+            canvas.outline(rect, radius, 1.0, signs.fade(0.14));
+        }
     }
 }
 

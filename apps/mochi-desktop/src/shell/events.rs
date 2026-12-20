@@ -1,15 +1,19 @@
 //! Clicks, menus, timers and news from Windows.
 
+use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Power::*;
-use windows::Win32::System::SystemServices::{GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS};
+use windows::Win32::System::SystemServices::{
+    GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS, MK_SHIFT,
+};
 
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{HDROP, ShellExecuteW};
 
 use super::*;
 use crate::ask::{self, Field};
 use crate::media::Command;
 use crate::menu::{self, Choice};
+use crate::pocket;
 use crate::setups;
 use crate::touch::Action;
 
@@ -23,32 +27,32 @@ pub(super) fn stop_timer(id: usize) {
     let _ = unsafe { KillTimer(Some(MAIN.get()), id) };
 }
 
-/// Widgets that change with the clock.
-const TIMED: [Widget; 12] = [
-    Widget::Clock,
-    Widget::Today,
-    Widget::Calendar,
-    Widget::Battery,
-    Widget::Mochi,
-    Widget::Weather,
-    Widget::Countdown,
-    Widget::World,
-    Widget::Words,
-    Widget::Progress,
-    Widget::Moon,
-    Widget::Kind,
-];
+/// What to tell when the battery went from one state to the other.
+fn battery_news(before: Battery, now: Battery) -> Option<Notice> {
+    let passed = |limit: u8| before.percent > limit && now.percent <= limit;
+    match (before.charging, now.charging) {
+        (false, true) => Some(Notice::Plugged(now.percent)),
+        (true, false) => Some(Notice::Unplugged(now.percent)),
+        (false, false) if passed(20) || passed(10) => Some(Notice::Low(now.percent)),
+        _ => None,
+    }
+}
 
 /// Updates the clock, and wakes again when the minute changes.
 pub(super) fn tick_clock() {
     let now = Now::read();
     set_timer(CLOCK, (60 - u32::from(now.second).min(59)) * 1000 + 50);
     with(|s| {
-        (s.now, s.battery, s.notch_pane.dirty) = (now, facts::battery(), true);
+        let battery = facts::battery();
+        let news = s.battery.zip(battery).and_then(|(before, now)| battery_news(before, now));
+        (s.now, s.battery, s.notch_pane.dirty) = (now, battery, true);
+        if let Some(news) = news {
+            s.tell(news);
+        }
         if s.has(Widget::World) {
             s.cities = pc::city_times(&s.settings.own.cities);
         }
-        s.redraw_cards(&TIMED);
+        s.redraw_cards(Widget::ticks);
         s.taskbar.measure();
     });
 }
@@ -133,7 +137,7 @@ impl Shell {
             self.loudness.look_again();
         }
         self.notch_pane.dirty = true;
-        self.redraw_cards(&[Widget::Music, Widget::Mochi]);
+        self.redraw_cards(Widget::sings);
         self.refresh_song();
     }
 
@@ -179,19 +183,19 @@ impl Shell {
             set_timer(FOCUS_DONE, (self.focus.left() * 1000.0) as u32 + 20);
         }
         self.notch_pane.dirty = true;
-        self.redraw_cards(&[Widget::Focus, Widget::Mochi]);
+        self.redraw_cards(|kind| matches!(kind, Widget::Focus | Widget::Mochi));
     }
 
     /// Does what a click asks for. What needs other windows comes back as a choice.
     pub(super) fn act(&mut self, action: Action, rect: Rect, x: f32) -> Option<Choice> {
         match action {
-            Action::Page(_) | Action::Choose(_) => return self.gallery_action(action),
+            Action::Page(_) | Action::Group(_) | Action::Choose(_) => return self.gallery_action(action),
             Action::Edit(kind) => return Some(Choice::Edit(kind)),
             Action::Open(index) => return Some(Choice::Open(index)),
             Action::Task(index) => {
                 if let Some(task) = self.settings.own.tasks.get_mut(index) {
                     task.done = !task.done;
-                    self.redraw_cards(&[Widget::Tasks]);
+                    self.redraw_cards(|kind| kind == Widget::Tasks);
                     self.save();
                 }
             }
@@ -210,16 +214,46 @@ impl Shell {
                 self.refresh_focus();
             }
             Action::FocusReset => {
-                self.focus = Focus::default();
+                self.focus = self.focus.again();
                 self.refresh_focus();
             }
+            Action::FocusFor(minutes) => {
+                self.focus = Focus::of(minutes);
+                self.refresh_focus();
+            }
+            Action::Tab(tab) => self.turn_notch(tab),
+            Action::Volume => self.set_volume((x - rect.x) / rect.w),
+            Action::AppVolume(index) => {
+                self.mixer.set_app(index, (x - rect.x) / rect.w);
+                self.notch_pane.dirty = true;
+            }
+            Action::Mute => self.mixer.toggle_mute(),
+            Action::File(index) => return Some(Choice::File(index)),
+            Action::ForgetFile(index) => {
+                if index < self.pocket.files.len() {
+                    self.pocket.files.remove(index);
+                }
+                self.notch_pane.dirty = true;
+            }
+            Action::ClearFiles => {
+                self.pocket.files.clear();
+                self.notch_pane.dirty = true;
+            }
+            Action::CopyAgain(index) => {
+                if let Some(text) = self.pocket.texts.get(index)
+                    && let Err(error) = pocket::copy(MAIN.get(), text)
+                {
+                    eprintln!("mochi-desktop: the text could not be copied: {error}");
+                }
+            }
+            Action::KeepTexts => return Some(Choice::Texts),
             Action::Previous => self.media.command(Command::Previous),
             Action::PlayPause => self.media.command(Command::PlayPause),
             Action::Next => self.media.command(Command::Next),
             Action::NextStyle => {
                 self.settings.lyrics_style = self.settings.style().next().name().to_lowercase();
                 self.notch_pane.dirty = true;
-                self.redraw_cards(&[Widget::Music]);
+                self.redraw_cards(|kind| kind == Widget::Music);
                 self.save();
             }
             Action::AllowLyrics => self.allow_lyrics(true),
@@ -238,6 +272,75 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// From 0 to 1.
+    fn set_volume(&mut self, level: f32) {
+        self.mixer.set(level);
+        self.refresh_volume();
+    }
+
+    fn refresh_volume(&mut self) {
+        let volume = self.mixer.volume();
+        if volume == self.volume {
+            return;
+        }
+        self.volume = volume;
+        if let Some(volume) = volume {
+            self.tell(Notice::Volume(volume));
+        }
+    }
+
+    /// The wheel over the notch: up and down for the volume, sideways for the song.
+    fn wheel(&mut self, kind: Kind, amount: i16, sideways: bool) {
+        if kind != Kind::Notch {
+            return;
+        }
+        let turns = f32::from(amount) / 120.0;
+        if !sideways {
+            if let Some(volume) = self.volume {
+                // A quiet song that was off starts quietly again.
+                let from = if volume.muted { 0.0 } else { volume.level };
+                self.set_volume(((from + turns * 0.02) * 100.0).round() / 100.0);
+            }
+        } else if self.swiped.is_none_or(|last| last.elapsed().as_millis() > 600) && amount != 0 {
+            // One swipe sends many messages.
+            self.swiped = Some(Instant::now());
+            self.media.command(if amount > 0 { Command::Next } else { Command::Previous });
+        }
+    }
+
+    /// Moves a slider that is held.
+    fn slide(&mut self, kind: Kind, at: (f32, f32)) {
+        let Some(touch) = self.pane(kind).map(|pane| &pane.touch) else { return };
+        let Some(pressed) = touch.pressed.filter(|action| action.slides()) else { return };
+        if let Some((rect, _)) = touch.targets.iter().find(|(_, action)| *action == pressed).copied() {
+            self.act(pressed, rect, at.0);
+        }
+    }
+
+    /// The file on the shelf that the person has started to drag.
+    fn lift_file(&mut self, kind: Kind, at: (f32, f32)) -> Option<PathBuf> {
+        let grip = self.grip;
+        let touch = &mut self.pane(kind)?.touch;
+        let Some(Action::File(index)) = touch.pressed else { return None };
+        if (at.0 - grip.0).hypot(at.1 - grip.1) < 6.0 {
+            return None;
+        }
+        touch.pressed = None;
+        self.pocket.files.get(index).cloned()
+    }
+
+    /// Windows tells about the clipboard only while the notch has a use for it.
+    pub(super) fn follow_clipboard(&self) {
+        let wanted = self.settings.notch && (self.settings.notch_notices || self.settings.notch_texts);
+        // SAFETY: our own window. Removing first keeps it in the list once.
+        unsafe {
+            let _ = RemoveClipboardFormatListener(MAIN.get());
+            if wanted {
+                let _ = AddClipboardFormatListener(MAIN.get());
+            }
+        }
     }
 
     fn pointer(&mut self, kind: Kind, at: Option<(f32, f32)>) {
@@ -306,6 +409,12 @@ impl Shell {
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: our own live window.
         let _ = unsafe { SetWindowPos(card.pane.hwnd, None, x - margin, y - margin, 0, 0, flags) };
+        // Another part of the wallpaper lies behind it now.
+        if self.looks_through(kind)
+            && let Some(pane) = self.pane(Kind::Widget(kind))
+        {
+            pane.dirty = true;
+        }
     }
 
     fn drop_card(&mut self) {
@@ -325,6 +434,12 @@ impl Shell {
                 self.settings.taskbar = look;
                 self.taskbar.measure();
                 self.refresh_taskbar()?;
+                self.refresh_backdrop();
+            }
+            Choice::BarEffect(effect) => {
+                self.settings.bar_effect = effect;
+                self.plate.dirty = true;
+                self.refresh_backdrop();
             }
             Choice::Widget(kind) => {
                 let before = self.settings.widgets.len();
@@ -344,6 +459,7 @@ impl Shell {
             Choice::Notch => {
                 self.settings.notch = !self.settings.notch;
                 self.show();
+                self.follow_clipboard();
             }
             Choice::NotchAlways => {
                 self.settings.notch_always = !self.settings.notch_always;
@@ -352,6 +468,29 @@ impl Shell {
             Choice::NotchTall => {
                 self.settings.notch_tall = !self.settings.notch_tall;
                 self.notch_pane.dirty = true;
+            }
+            Choice::NotchForm(form) => (self.settings.notch_form, self.notch_pane.dirty) = (form, true),
+            Choice::NotchPaint(paint) => (self.settings.notch_paint, self.notch_pane.dirty) = (paint, true),
+            Choice::NotchColors(colors) => {
+                (self.settings.notch_colors, self.notch_pane.dirty) = (colors, true);
+                // Colours that nobody could see would look like a mistake.
+                if self.settings.notch_paint == notch::Paint::Black {
+                    self.settings.notch_glow = true;
+                }
+            }
+            Choice::NotchGlow => {
+                self.settings.notch_glow = !self.settings.notch_glow;
+                self.notch_pane.dirty = true;
+            }
+            Choice::Notices => {
+                self.settings.notch_notices = !self.settings.notch_notices;
+                self.follow_clipboard();
+            }
+            Choice::Texts => {
+                self.settings.notch_texts = !self.settings.notch_texts;
+                self.pocket.texts.clear();
+                self.notch_pane.dirty = true;
+                self.follow_clipboard();
             }
             Choice::Theme(theme) => {
                 self.settings.theme = theme;
@@ -378,18 +517,33 @@ impl Shell {
             Choice::Skin(skin) => {
                 self.settings.skin = skin;
                 self.settings.widgets.iter_mut().for_each(|w| w.skin = None);
+                self.refresh_backdrop();
+                self.redraw_all();
+            }
+            Choice::Effect(effect) => {
+                self.settings.effect = effect;
+                self.settings.widgets.iter_mut().for_each(|w| w.effect = None);
+                self.refresh_backdrop();
                 self.redraw_all();
             }
             Choice::WidgetSkin(kind, skin) => {
                 if let Some(widget) = self.settings.widgets.iter_mut().find(|w| w.kind == kind) {
                     widget.skin = skin;
                 }
-                self.redraw_cards(&[kind]);
+                self.refresh_backdrop();
+                self.redraw_cards(|other| other == kind);
+            }
+            Choice::WidgetEffect(kind, effect) => {
+                if let Some(widget) = self.settings.widgets.iter_mut().find(|w| w.kind == kind) {
+                    widget.effect = effect;
+                }
+                self.refresh_backdrop();
+                self.redraw_cards(|other| other == kind);
             }
             Choice::City(index) => {
                 self.settings.own.toggle_city(index);
                 self.refresh_own();
-                self.redraw_cards(&[Widget::World]);
+                self.redraw_cards(|kind| kind == Widget::World);
             }
             Choice::Wallpaper(scene) => {
                 self.settings.wallpaper = scene.map_or_else(String::new, |scene| scene.slug().to_owned());
@@ -402,7 +556,12 @@ impl Shell {
             Choice::Online => self.allow_lyrics(!self.settings.lyrics_online),
             Choice::Startup => tray::set_start_with_windows(!tray::starts_with_windows()),
             // These have windows of their own and are handled before.
-            Choice::Edit(_) | Choice::Open(_) | Choice::WallpaperFile | Choice::Gallery | Choice::Quit => {}
+            Choice::Edit(_)
+            | Choice::Open(_)
+            | Choice::File(_)
+            | Choice::WallpaperFile
+            | Choice::Gallery
+            | Choice::Quit => {}
         }
         self.redraw_gallery();
         self.save();
@@ -441,6 +600,11 @@ pub(super) fn chosen(choice: Option<Choice>) {
         },
         Some(Choice::Edit(kind)) => edit(kind),
         Some(Choice::Open(index)) => open(index),
+        Some(Choice::File(index)) => {
+            if let Some(file) = with(|s| s.pocket.files.get(index).cloned()).flatten() {
+                pocket::open(&file);
+            }
+        }
         Some(Choice::WallpaperFile) => choose_wallpaper(),
         Some(Choice::Gallery) => gallery::open(),
         Some(choice) => report(with(|s| s.choose(choice))),
@@ -470,13 +634,26 @@ fn asking<T>(ask: impl FnOnce(HWND) -> Option<T>) -> Option<T> {
     answer
 }
 
+/// Hands a file from the shelf to wherever the person lets it go.
+fn drag_out(hwnd: HWND, file: &std::path::Path) {
+    // SAFETY: no arguments; Windows takes the mouse over next.
+    let _ = unsafe { ReleaseCapture() };
+    // Windows runs its own loop meanwhile.
+    set_timer(FRAME, 33);
+    if let Err(error) = pocket::drag_out(hwnd, file) {
+        eprintln!("mochi-desktop: {} could not be dragged: {error}", file.display());
+    }
+    stop_timer(FRAME);
+    set_timer(LEAVE, 600);
+}
+
 /// Lets the person type or choose what a widget shows.
 fn edit(kind: Widget) {
     let Some((own, now)) = with(|s| (s.settings.own.clone(), s.now.clone())) else { return };
     let changed = asking(|owner| {
         let mut own = own;
         let ok = match kind {
-            Widget::Weather => {
+            Widget::Weather | Widget::Sidebar => {
                 let mut fields = [("City", Field::Line(own.city.clone()))];
                 let note =
                     "MOCHI asks open-meteo.com for the weather there. Only the name of the city is sent.";
@@ -528,7 +705,7 @@ fn edit(kind: Widget) {
         with(|s| {
             s.settings.own = own;
             s.refresh_own();
-            s.redraw_cards(&[kind]);
+            s.redraw_cards(|_| true);
             s.save();
         });
     }
@@ -567,6 +744,15 @@ fn timer(id: usize) {
                 set_timer(PHOTO, PHOTO_TIME);
             }
             NEXT_LINE => s.refresh_song(),
+            NOTICE => (s.notice, s.notch_pane.dirty) = (None, true),
+            COPIED => {
+                if s.settings.notch_texts
+                    && let Some(text) = pocket::copied(MAIN.get())
+                {
+                    s.pocket.add_text(text);
+                }
+                s.tell(Notice::Copied);
+            }
             DWELL if s.notch_pane.touch.pointer.is_some() => s.open_notch(),
             LEAVE if s.notch_pane.touch.pointer.is_none() => s.rest_notch(),
             LOAD if s.measures() => {
@@ -574,6 +760,12 @@ fn timer(id: usize) {
                     s.measure();
                     s.redraw_gallery();
                     s.cards.iter_mut().filter(|c| c.kind.measures()).for_each(|c| c.pane.dirty = true);
+                }
+                if s.notch_measures() {
+                    if s.hidden() {
+                        s.measure();
+                    }
+                    s.notch_pane.dirty = true;
                 }
                 set_timer(LOAD, 2000);
             }
@@ -584,17 +776,19 @@ fn timer(id: usize) {
             }
             MEASURE => s.taskbar.measure(),
             WAKE_GALLERY => s.animate_gallery(),
+            SETTLE => s.settle(),
             PLACE => return s.place(),
             FOCUS_DONE if s.focus.finish() => {
                 s.refresh_focus();
                 s.open_notch();
+                s.turn_notch(Tab::Focus);
                 set_timer(LEAVE, 6000);
                 // SAFETY: plays the sound chosen in the Windows settings.
                 let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
             }
             _ => {
                 if let Some(kind) = id.checked_sub(WAKE_CARD).and_then(|index| Widget::ALL.get(index)) {
-                    s.redraw_cards(&[*kind]);
+                    s.redraw_cards(|other| other == *kind);
                 }
             }
         }
@@ -621,9 +815,15 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
     match message {
         WM_MOUSEMOVE => {
             if let Some((kind, at)) = place() {
+                let file = with(|s| s.lift_file(kind, at)).flatten();
+                if let Some(file) = file {
+                    drag_out(hwnd, &file);
+                    return LRESULT(0);
+                }
                 with(|s| {
                     s.drag();
                     s.pointer(kind, Some(at));
+                    s.slide(kind, at);
                     if s.pane(kind).is_some_and(|pane| !std::mem::replace(&mut pane.tracking, true)) {
                         let size = size_of::<TRACKMOUSEEVENT>() as u32;
                         let mut track = TRACKMOUSEEVENT {
@@ -656,7 +856,9 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                     let Some(pane) = s.pane(kind) else { return };
                     pane.touch.pressed = pane.touch.hit().map(|(_, action)| action);
                     pane.dirty = true;
+                    s.grip = at;
                     s.grab(kind);
+                    s.slide(kind, at);
                 });
             }
         }
@@ -669,13 +871,54 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                     let pressed = pane.touch.pressed.take();
                     pane.dirty = true;
                     let (rect, action) = pane.touch.hit()?;
-                    if pressed == Some(action) { s.act(action, rect, at.0) } else { None }
+                    // A slider has followed the pointer already.
+                    if pressed == Some(action) && !action.slides() { s.act(action, rect, at.0) } else { None }
                 });
                 // Last, because it clears what was pressed.
                 // SAFETY: no arguments; harmless without a capture.
                 let _ = unsafe { ReleaseCapture() };
                 chosen(choice.flatten());
             }
+        }
+        // These come with places on the screen, but the notch is where the pointer is.
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let sideways = message == WM_MOUSEHWHEEL || w.0 & MK_SHIFT.0 as usize != 0;
+            let amount = (w.0 >> 16) as i16;
+            // Down with the Shift key is the same as to the right.
+            let amount = if sideways && message == WM_MOUSEWHEEL { amount.saturating_neg() } else { amount };
+            with(|s| s.kind(hwnd).map(|kind| s.wheel(kind, amount, sideways)));
+        }
+        WM_MBUTTONUP => {
+            with(|s| {
+                if s.kind(hwnd) == Some(Kind::Notch) {
+                    s.media.command(Command::PlayPause);
+                }
+            });
+        }
+        WM_DROPFILES => {
+            let files = pocket::dropped(HDROP(w.0 as *mut _));
+            with(|s| {
+                s.pocket.add_files(files);
+                s.open_notch();
+                s.turn_notch(Tab::Shelf);
+                set_timer(LEAVE, 2500);
+            });
+        }
+        WM_CLIPBOARDUPDATE => set_timer(COPIED, 60),
+        VOLUME => {
+            with(Shell::refresh_volume);
+        }
+        SPEAKERS => {
+            with(|s| {
+                s.mixer.look_again();
+                (s.volume, s.notch_pane.dirty) = (s.mixer.volume(), true);
+            });
+        }
+        BACKDROP => {
+            with(|s| {
+                s.backdrop.refresh(&s.gpu);
+                s.redraw_all();
+            });
         }
         WM_CAPTURECHANGED => {
             with(|s| {
@@ -722,7 +965,10 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
             }
         }
         ARRIVED => {
-            with(|s| s.redraw_cards(&[Widget::Weather, Widget::Photo]));
+            with(|s| {
+                s.notch_pane.dirty = true;
+                s.redraw_cards(|kind| kind.forecasts() || kind == Widget::Photo);
+            });
         }
         FRONT => {
             with(|s| {

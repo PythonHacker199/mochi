@@ -8,6 +8,9 @@ use mochi_design::{Color, ThemeId};
 use mochi_paint::{Canvas, Rect};
 use serde::{Deserialize, Serialize};
 
+use crate::backdrop::Behind;
+use crate::effects::Effect;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Skin {
@@ -96,51 +99,70 @@ impl Skin {
         design
     }
 
+    /// The material that suits this look, unless the person chose one.
+    pub const fn material(self, effect: Effect) -> Effect {
+        match (effect, self) {
+            (Effect::Auto, Self::Card | Self::Neon) => Effect::Acrylic,
+            (Effect::Auto, Self::Glass) => Effect::Glass,
+            (Effect::Auto, Self::Bare) => Effect::Clear,
+            (Effect::Auto, Self::Paper | Self::Terminal) => Effect::Opaque,
+            (chosen, _) => chosen,
+        }
+    }
+
     /// The shadow or glow behind the content: its colour and softness.
-    pub fn halo(self, design: &Design) -> Option<(Color, f32)> {
+    pub fn halo(self, effect: Effect, design: &Design) -> Option<(Color, f32)> {
+        let accent = design.theme.color.accent;
         match self {
-            Self::Card | Self::Paper => None,
-            Self::Glass => Some((Color::BLACK.fade(0.55), 2.5)),
-            Self::Bare => Some((Color::BLACK.fade(0.75), 3.0)),
-            Self::Neon => Some((design.theme.color.accent.fade(0.85), 5.0)),
-            Self::Terminal => Some((design.theme.color.accent.fade(0.55), 3.0)),
+            Self::Neon => Some((accent.fade(0.85), 5.0)),
+            Self::Terminal => Some((accent.fade(0.55), 3.0)),
+            // Without a panel the text brings its own contrast.
+            _ if self.material(effect) == Effect::Clear => {
+                let white = design.theme.color.text.luminance() > 0.5;
+                Some(if white { (Color::BLACK.fade(0.75), 3.0) } else { (Color::WHITE.fade(0.85), 3.0) })
+            }
+            _ => None,
         }
     }
 
     /// Draws what is behind the content and returns the radius of its corners.
     /// `design` comes from [`Skin::design`].
-    pub fn panel(self, canvas: &Canvas, design: &Design, card: Rect) -> f32 {
+    pub fn panel(
+        self,
+        canvas: &Canvas,
+        design: &Design,
+        card: Rect,
+        effect: Effect,
+        behind: Option<&Behind>,
+    ) -> f32 {
         let style = components::panel(design);
         let radius = style.radius.min(26.0);
-        let accent = design.theme.color.accent;
+        let color = &design.theme.color;
+        if self == Self::Bare && effect == Effect::Auto {
+            return radius;
+        }
+        let material = self.material(effect);
+        if material != Effect::Clear && !matches!(self, Self::Neon | Self::Terminal) {
+            canvas.shadow(card, radius, Elevation::Resting, color.shadow);
+        }
+        // Opaque means opaque, whatever the look would do by itself.
+        let alpha = if effect == Effect::Opaque { 1.0 } else { style.fill.opacity() };
+        material.panel(canvas, behind, card, radius, color.surface_raised, color.text, alpha);
         match self {
-            Self::Card | Self::Paper => {
-                canvas.shadow(card, radius, Elevation::Resting, design.theme.color.shadow);
-                canvas.fill(card, radius, style.fill);
+            Self::Card | Self::Bare | Self::Glass if material == Effect::Opaque => {
                 canvas.outline(card, radius, style.border_width, style.border);
-                if self == Self::Paper {
-                    let (w, h) = (58.0, 15.0);
-                    let x = card.x + card.w / 2.0;
-                    let tape = Rect::new(x - w / 2.0, card.y - 8.0, w, h);
-                    canvas.turned(x, card.y, -0.03, || canvas.fill(tape, 1.5, accent.fade(0.55)));
-                }
             }
-            Self::Glass => {
-                canvas.fill(card, radius, style.fill);
-                let white = |part| Color::WHITE.fade(part);
-                let shine = [(0.0, white(0.26)), (0.45, white(0.07)), (1.0, white(0.02))];
-                canvas.gradient(card, radius, &shine, (card.x, card.y), (card.right() * 0.8, card.bottom()));
-                canvas.outline(card, radius, 1.2, white(0.34));
+            Self::Card | Self::Bare | Self::Glass => {}
+            Self::Paper => {
+                let (w, h) = (58.0, 15.0);
+                let x = card.x + card.w / 2.0;
+                let tape = Rect::new(x - w / 2.0, card.y - 8.0, w, h);
+                canvas.turned(x, card.y, -0.03, || canvas.fill(tape, 1.5, color.accent.fade(0.55)));
             }
-            Self::Bare => {}
             Self::Neon => {
-                canvas.fill(card, radius, style.fill);
-                canvas.halo(accent, 4.5, || canvas.outline(card, radius, 1.6, accent));
+                canvas.halo(color.accent, 4.5, || canvas.outline(card, radius, 1.6, color.accent));
             }
-            Self::Terminal => {
-                canvas.fill(card, radius, style.fill);
-                canvas.outline(card, radius, 1.0, accent.fade(0.55));
-            }
+            Self::Terminal => canvas.outline(card, radius, 1.0, color.accent.fade(0.55)),
         }
         radius
     }

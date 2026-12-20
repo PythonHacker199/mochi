@@ -135,17 +135,20 @@ let style = components::button(&design, ButtonKind::Primary, ButtonSize::Medium,
 
 ### Notch
 
-Near black (#08080B) in every theme, so it reads as part of the screen's edge. The upper corners curve outwards, the lower ones inwards.
+Near black (#08080B) unless the person chooses a gradient, so it reads as part of the screen's edge. The upper corners curve outwards, the lower ones inwards. As an island it hangs 8 below the edge and all corners are round.
 
 | State | Size | When |
 |---|---|---|
 | Lip | 110 x 5 | A window reaches the top edge |
 | Closed | 196 to 420 x 32 | Resting. The width follows the text |
-| Open | 456 x 252, 456 x 420 for all lyrics, 380 x 124 without music | Pointed at or clicked |
+| Notice | As wide as its text, 32 high | 1.8 s after a change of volume, power or clipboard |
+| Open | 456 wide; the height follows the page | Pointed at or clicked |
 
 It opens after 160 ms, or 420 ms from the lip, so passing by does not open it. It closes 350 ms after the pointer leaves. The small content is gone before the large content appears.
 
-With a cover, the backdrop is a soft mix of its colours, darkened until white text reaches about 7:1.
+Eight gradients of three colours each colour the edge, the bars, rings and sliders. Filled with a gradient, marks become white, because the same colours would not be seen. A test checks white text on every gradient.
+
+With a cover and a black notch, the backdrop is a soft mix of its colours, darkened until white text reaches about 7:1.
 
 | Lyrics style | Moves by | What happens |
 |---|---|---|
@@ -179,13 +182,28 @@ A look is a set of colours, a font and a panel. Widgets never ask which look the
 | Paper | Cream sheet with a strip of tape | Ink and red | Serif |
 | Terminal | Black, thin edge | Green | Fixed width |
 
+### Materials
+
+A material is what a panel is made of. It is independent of the look, for widgets and for the taskbar.
+
+| Material | Wallpaper behind it | Edge | Least own colour |
+|---|---|---|---|
+| Clear | Untouched | Thin line | 0%, at most 34% on mixed wallpapers |
+| Glass | Slightly blurred, larger at the rim | Bright at two corners | 14% |
+| Acrylic | Strongly blurred | Thin and light | 46% |
+| Opaque | Hidden | That of the look | 100% |
+
+Glass and Acrylic measure the darkest and lightest place behind the panel and take on colour until text reaches 4.5:1 on both. Clear chooses white or dark text for its place and adds a shadow. A test checks every look and theme over black, white and mixed wallpapers.
+
+To cost almost nothing, the wallpaper is blurred once into two pictures of 256 and 72 pixels. All panels share them.
+
 ### Live wallpapers
 
 A scene is a function of time. It keeps no earlier frames, so it can stop anywhere and looks the same in the gallery and on the desktop. Motion is slow and has no sudden flashes. Scenes are calm in the upper right, where widgets start.
 
 ### Gallery window
 
-1000 x 690, smaller on small screens. The list at the side has four pages. Only the tile under the pointer or with the keyboard moves. What is in use has a thick edge **and** a tick (rule 2). Tab goes through everything, arrow keys go to the nearest tile in their direction, Enter or Space chooses, Esc closes. The same choices are in the tray menu, which screen readers can read.
+1000 x 690, smaller on small screens. The list at the side has five pages. Only the tile under the pointer or with the keyboard moves. What is in use has a thick edge **and** a tick (rule 2). Tab goes through everything, arrow keys go to the nearest tile in their direction, Enter or Space chooses, Esc closes. The same choices are in the tray menu, which screen readers can read.
 
 ## Mochi
 

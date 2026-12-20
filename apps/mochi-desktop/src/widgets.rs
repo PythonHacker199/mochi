@@ -14,6 +14,8 @@ use mochi_paint::{Align, Canvas, Picture, Rect, Resources};
 use serde::{Deserialize, Serialize};
 
 use crate::apps::Pixels;
+use crate::backdrop::Behind;
+use crate::effects::Effect;
 use crate::facts::{Battery, Focus, Load, Now};
 use crate::media::{Playing, Words};
 use crate::pc::{CityTime, Pc};
@@ -24,6 +26,8 @@ use crate::sound::Bands;
 use crate::touch::{Action, Touch};
 use crate::weather::Report;
 
+mod boards;
+mod clocks;
 mod more;
 pub use more::PLACES;
 
@@ -60,10 +64,28 @@ pub enum Widget {
     Moon,
     Kind,
     ThisPc,
+    Slim,
+    BigDay,
+    Rings,
+    Ticks,
+    Flip,
+    Dots,
+    Spaced,
+    Colour,
+    Stack,
+    Orbit,
+    Week,
+    Month,
+    YearDots,
+    Sidebar,
+    Hive,
+    Album,
+    Arch,
+    Links,
 }
 
 impl Widget {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 42] = [
         Self::Clock,
         Self::Today,
         Self::Calendar,
@@ -88,6 +110,24 @@ impl Widget {
         Self::Moon,
         Self::Kind,
         Self::ThisPc,
+        Self::Slim,
+        Self::BigDay,
+        Self::Rings,
+        Self::Ticks,
+        Self::Flip,
+        Self::Dots,
+        Self::Spaced,
+        Self::Colour,
+        Self::Stack,
+        Self::Orbit,
+        Self::Week,
+        Self::Month,
+        Self::YearDots,
+        Self::Sidebar,
+        Self::Hive,
+        Self::Album,
+        Self::Arch,
+        Self::Links,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -116,6 +156,24 @@ impl Widget {
             Self::Moon => "Moon",
             Self::Kind => "Kind words",
             Self::ThisPc => "This PC",
+            Self::Slim => "Slim clock",
+            Self::BigDay => "Big day",
+            Self::Rings => "Ring clock",
+            Self::Ticks => "Fine lines",
+            Self::Flip => "Flip clock",
+            Self::Dots => "Dot clock",
+            Self::Spaced => "Airy letters",
+            Self::Colour => "Colour clock",
+            Self::Stack => "Tall clock",
+            Self::Orbit => "Orbit clock",
+            Self::Week => "This week",
+            Self::Month => "Large calendar",
+            Self::YearDots => "Year in dots",
+            Self::Sidebar => "Side column",
+            Self::Hive => "Honeycomb",
+            Self::Album => "Album cover",
+            Self::Arch => "Sound arch",
+            Self::Links => "Words to click",
         }
     }
 
@@ -125,19 +183,128 @@ impl Widget {
             Self::Clock | Self::Calendar | Self::Battery | Self::Focus | Self::Countdown | Self::Moon => {
                 (UNIT, UNIT)
             }
-            Self::Tasks | Self::Photo => (UNIT * 2.0 + GAP, UNIT * 2.0 + GAP),
+            Self::Rings | Self::Ticks | Self::Orbit => (UNIT, UNIT),
+            Self::Stack => (UNIT, UNIT * 2.0 + GAP),
+            Self::Sidebar => (UNIT, UNIT * 3.0 + GAP * 2.0),
+            Self::Tasks | Self::Photo | Self::Month | Self::Album => (UNIT * 2.0 + GAP, UNIT * 2.0 + GAP),
             _ => (UNIT * 2.0 + GAP, UNIT),
         }
     }
 
     /// Whether the person can type or choose what it shows.
     pub const fn editable(self) -> bool {
-        matches!(self, Self::Weather | Self::Note | Self::Tasks | Self::Countdown | Self::Photo)
+        matches!(
+            self,
+            Self::Weather | Self::Sidebar | Self::Note | Self::Tasks | Self::Countdown | Self::Photo
+        )
     }
 
     /// Whether it shows something that [`crate::pc::PcMeter`] reads.
     pub const fn measures(self) -> bool {
-        matches!(self, Self::System | Self::Network | Self::Processor | Self::Drives | Self::ThisPc)
+        matches!(
+            self,
+            Self::System
+                | Self::Network
+                | Self::Processor
+                | Self::Drives
+                | Self::ThisPc
+                | Self::Sidebar
+                | Self::Hive
+        )
+    }
+
+    /// Whether it dances to the sound of the PC.
+    pub const fn listens(self) -> bool {
+        matches!(self, Self::Sound | Self::Arch)
+    }
+
+    /// Whether it shows the song.
+    pub const fn sings(self) -> bool {
+        matches!(self, Self::Music | Self::Album | Self::Mochi)
+    }
+
+    /// Whether it shows the weather.
+    pub const fn forecasts(self) -> bool {
+        matches!(self, Self::Weather | Self::Sidebar)
+    }
+
+    /// Whether it changes with the minute.
+    pub const fn ticks(self) -> bool {
+        matches!(self.group(), Group::Clocks | Group::Days)
+            || matches!(self, Self::Battery | Self::Mochi | Self::Kind | Self::Hive)
+    }
+
+    pub const fn group(self) -> Group {
+        match self {
+            Self::Clock
+            | Self::Today
+            | Self::Words
+            | Self::World
+            | Self::Slim
+            | Self::Rings
+            | Self::Ticks
+            | Self::Flip
+            | Self::Dots
+            | Self::Spaced
+            | Self::Colour
+            | Self::Stack
+            | Self::Orbit => Group::Clocks,
+            Self::BigDay
+            | Self::Calendar
+            | Self::Weather
+            | Self::Countdown
+            | Self::Progress
+            | Self::Moon
+            | Self::Week
+            | Self::Month
+            | Self::YearDots
+            | Self::Sidebar => Group::Days,
+            Self::System
+            | Self::Battery
+            | Self::Network
+            | Self::Processor
+            | Self::Drives
+            | Self::ThisPc
+            | Self::Hive => Group::Pc,
+            Self::Music | Self::Album | Self::Sound | Self::Arch => Group::Music,
+            Self::Focus
+            | Self::Mochi
+            | Self::Note
+            | Self::Tasks
+            | Self::Shortcuts
+            | Self::Links
+            | Self::Photo
+            | Self::Kind => Group::Own,
+        }
+    }
+}
+
+/// Widgets that belong together, for the gallery and the menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Group {
+    #[default]
+    Clocks,
+    Days,
+    Music,
+    Pc,
+    Own,
+}
+
+impl Group {
+    pub const ALL: [Self; 5] = [Self::Clocks, Self::Days, Self::Music, Self::Pc, Self::Own];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clocks => "Clocks",
+            Self::Days => "Days and weather",
+            Self::Music => "Music",
+            Self::Pc => "This PC",
+            Self::Own => "For you",
+        }
+    }
+
+    pub fn widgets(self) -> impl Iterator<Item = Widget> {
+        Widget::ALL.into_iter().filter(move |kind| kind.group() == self)
     }
 }
 
@@ -225,11 +392,19 @@ pub fn snap(card: Rect, others: &[Rect], screen: (f32, f32), gap: f32) -> (f32, 
     (x, y)
 }
 
+/// What a card is made of.
+#[derive(Clone, Copy)]
+pub struct Panel<'a> {
+    pub skin: Skin,
+    pub effect: Effect,
+    pub behind: Option<&'a Behind<'a>>,
+}
+
 /// `design` comes from [`Skin::design`] of the same look.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     kind: Widget,
-    skin: Skin,
+    panel: &Panel,
     canvas: &Canvas,
     res: &Resources,
     design: &Design,
@@ -241,13 +416,18 @@ pub fn draw(
     let (w, h) = kind.size();
     let card = Rect::new(MARGIN, MARGIN, w, h);
     let mut next = Next::Never;
+    let Panel { skin, effect, behind } = *panel;
+    let design = &*skin.material(effect).design(design, behind, card);
     canvas.lettered(&design.font, || {
-        let radius = skin.panel(canvas, design, card);
+        let radius = skin.panel(canvas, design, card, effect, behind);
         let ink = design.theme.color.text;
         let pen = Pen { canvas, res, design, card, ink, quiet: ink.fade(0.82) };
         let mut content = || next = pen.content(kind, view, keep, touch, radius);
         // A picture needs no glow, and a moving song would pay for it in every frame.
-        match skin.halo(design).filter(|_| !matches!(kind, Widget::Photo | Widget::Music)) {
+        match skin
+            .halo(effect, design)
+            .filter(|_| !matches!(kind, Widget::Photo | Widget::Music | Widget::Album))
+        {
             Some((color, blur)) => canvas.halo(color, blur, content),
             None => content(),
         }
@@ -292,6 +472,24 @@ impl Pen<'_> {
             Widget::Moon => self.moon(view.now),
             Widget::Kind => self.kind_words(view.now),
             Widget::ThisPc => self.this_pc(view.pc),
+            Widget::Slim => self.slim(view.now),
+            Widget::BigDay => self.big_day(view.now),
+            Widget::Rings => self.rings(view.now),
+            Widget::Ticks => self.ticks(view.now),
+            Widget::Flip => self.flip(view.now),
+            Widget::Dots => self.dots(view.now),
+            Widget::Spaced => self.spaced(view.now),
+            Widget::Colour => self.colour(view.now),
+            Widget::Stack => self.stack(view.now),
+            Widget::Orbit => self.orbit(view.now),
+            Widget::Week => self.week(view.now),
+            Widget::Month => self.month(view.now),
+            Widget::YearDots => self.year_dots(view.now),
+            Widget::Sidebar => self.sidebar(view),
+            Widget::Hive => self.hive(view),
+            Widget::Album => return self.album(view, &mut keep.player, touch, radius),
+            Widget::Arch => return self.arch(view),
+            Widget::Links => self.links(touch),
         }
         Next::Never
     }
@@ -426,7 +624,7 @@ impl Pen<'_> {
 
     fn focus(&self, focus: &Focus, touch: &mut Touch) -> Next {
         let (x, y) = self.middle();
-        let part = focus.left() / Focus::LENGTH;
+        let part = focus.left() / focus.length();
         let text = if focus.done() { "Done".to_owned() } else { focus.text() };
         self.gauge(x, y - 18.0, 42.0, part, self.design.theme.color.companion, &text);
         let row = self.card.bottom() - 25.0;
@@ -528,7 +726,7 @@ mod tests {
     #[test]
     fn all_widgets_find_places_without_overlap() {
         // All of them on a large screen, and as many as people would use on a small one.
-        for (screen, count) in [((2560.0, 1440.0), 24), (SCREEN, 12), ((1280.0, 720.0), 8)] {
+        for (screen, count) in [((3840.0, 2160.0), 42), (SCREEN, 12), ((1280.0, 720.0), 8)] {
             let mut taken = vec![notch_area(screen, 1.0)];
             for kind in Widget::ALL.into_iter().take(count) {
                 let size = kind.size();

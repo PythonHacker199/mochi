@@ -29,6 +29,15 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(res: &Resources) -> Result<Self> {
+        Self::with(res, D3D11_CREATE_DEVICE_FLAG(0))
+    }
+
+    /// One that can also play films. It needs a few megabytes more.
+    pub fn for_video(res: &Resources) -> Result<Self> {
+        Self::with(res, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+    }
+
+    fn with(res: &Resources, wanted: D3D11_CREATE_DEVICE_FLAG) -> Result<Self> {
         // SAFETY: plain device creation; out pointers are to locals.
         unsafe {
             let create = |kind, extra| {
@@ -46,9 +55,11 @@ impl Gpu {
                 )?;
                 device.ok_or_else(windows::core::Error::empty)
             };
+            // So little is drawn that the driver needs no threads and buffers for it.
+            let calm = D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             // WARP draws on the processor; slow, but it works without a graphics driver.
             let none = D3D11_CREATE_DEVICE_FLAG(0);
-            let d3d = create(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+            let d3d = create(D3D_DRIVER_TYPE_HARDWARE, wanted | calm)
                 .or_else(|_| create(D3D_DRIVER_TYPE_HARDWARE, none))
                 .or_else(|_| create(D3D_DRIVER_TYPE_WARP, none))?;
             let device: IDXGIDevice = d3d.cast()?;
@@ -59,6 +70,20 @@ impl Gpu {
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let composer = DCompositionCreateDevice(&device)?;
             Ok(Self { d3d, device, context, composer })
+        }
+    }
+
+    /// Gives back what was only kept to draw the next frame faster. Everything that
+    /// was made from this device stays.
+    pub fn trim(&self) {
+        // SAFETY: no drawing is in progress, because that borrows `self` too.
+        unsafe {
+            if let Ok(device) = self.context.GetDevice() {
+                device.ClearResources(0);
+            }
+            if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
+                device.Trim();
+            }
         }
     }
 

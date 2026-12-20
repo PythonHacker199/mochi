@@ -16,7 +16,11 @@ hidden icons: click the arrow (^), then the cloud.
  - Taskbar: Islands, Dock, Floating bar, or Windows default
  - Widgets: add, remove, resize, lock. Drag them anywhere on the desktop.
    Right-click one to change its look or what is in it.
- - Notch: point at it to open it. It shows the music and the lyrics.
+   Choose Clear, Glass, Acrylic or Opaque for widgets and the taskbar.
+ - Notch: point at it to open it. It shows the music and the lyrics, the
+   volume of each app, a timer and this PC. Scroll on it for the volume.
+   Drop files on it to keep them at hand; the files stay where they are.
+   Shape and colours are on the Notch page of the gallery.
 
 CLOSE
 Click the cloud and choose "Quit MOCHI". The taskbar and your wallpaper go
@@ -34,6 +38,8 @@ two things, and only after you ask for them:
  - "Find lyrics online" sends the title and artist of the songs you play to
    lrclib.net, a free lyrics library.
  - The weather widget sends the city you typed to open-meteo.com.
+The notch can remember the last texts you copied. This is off until you turn
+it on, stays in memory only and is gone when MOCHI quits.
 Bars that dance to music listen to what the speakers play while they are
 visible. The sound is never saved or sent.
 Weather data by Open-Meteo.com (CC BY 4.0).

@@ -83,6 +83,38 @@ impl PngWriter {
         }
     }
 
+    /// Draws without a graphics card and gives back the pixels.
+    pub fn pixels(
+        &self,
+        res: &Resources,
+        size: (u32, u32),
+        draw: impl FnOnce(&ID2D1RenderTarget) -> Result<()>,
+    ) -> Result<Raw> {
+        let (w, h) = size;
+        // SAFETY: every object is created here; the buffer has the size that is given.
+        unsafe {
+            let bitmap = self.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            draw(&self.target(res, &bitmap, 1.0)?)?;
+            let mut pixels = vec![0; w as usize * h as usize * 4];
+            bitmap.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
+            Ok((w, h, pixels))
+        }
+    }
+
+    fn target(&self, res: &Resources, bitmap: &IWICBitmap, scale: f32) -> Result<ID2D1RenderTarget> {
+        let properties = D2D1_RENDER_TARGET_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            ..Default::default()
+        };
+        // SAFETY: the bitmap is live, and the target keeps its own reference to it.
+        unsafe { res.d2d.CreateWicBitmapRenderTarget(bitmap, &properties) }
+    }
+
     /// `size` is in DIPs; the file has `size * scale` pixels.
     pub fn write(
         &self,
@@ -96,19 +128,7 @@ impl PngWriter {
         // SAFETY: every object is created here and outlives its uses.
         unsafe {
             let bitmap = self.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-            let target = res.d2d.CreateWicBitmapRenderTarget(
-                &bitmap,
-                &D2D1_RENDER_TARGET_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0 * scale,
-                    dpiY: 96.0 * scale,
-                    ..Default::default()
-                },
-            )?;
-            draw(&target)?;
+            draw(&self.target(res, &bitmap, scale)?)?;
 
             let stream = self.wic.CreateStream()?;
             stream.InitializeFromFilename(&HSTRING::from(file), GENERIC_WRITE.0)?;

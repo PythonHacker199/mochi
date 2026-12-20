@@ -4,8 +4,9 @@ use mochi_design::components::State;
 use mochi_paint::Rect;
 
 use crate::menu::Choice;
+use crate::notch::Tab;
 use crate::studio::Page;
-use crate::widgets::Widget;
+use crate::widgets::{Group, Widget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -23,6 +24,21 @@ pub enum Action {
     Line(usize),
     FocusToggle,
     FocusReset,
+    /// Another length, in minutes.
+    FocusFor(u16),
+    /// Another page of the notch.
+    Tab(Tab),
+    /// The volume of everything, and of one app. The pointer says how loud.
+    Volume,
+    AppVolume(usize),
+    Mute,
+    /// A file on the shelf.
+    File(usize),
+    ForgetFile(usize),
+    ClearFiles,
+    /// Puts a text on the clipboard once more.
+    CopyAgain(usize),
+    KeepTexts,
     /// Tick a task, or take the tick away.
     Task(usize),
     /// Open one of the shortcuts.
@@ -32,10 +48,19 @@ pub enum Action {
     Edit(Widget),
     /// Another page of the gallery.
     Page(Page),
+    /// Other widgets in the gallery.
+    Group(Group),
     /// Something that is also in the menu.
     Choose(Choice),
     /// The whole closed notch.
     OpenNotch,
+}
+
+impl Action {
+    /// Whether it follows the pointer while the button is held.
+    pub const fn slides(self) -> bool {
+        matches!(self, Self::Volume | Self::AppVolume(_))
+    }
 }
 
 #[derive(Default)]

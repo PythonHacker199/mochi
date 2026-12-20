@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Dwm::*;
 use super::events::{chosen, stop_timer};
 use super::*;
 use crate::menu::Choice;
-use crate::studio::{self, Key, Stage, Studio};
+use crate::studio::{self, Stage, Step, Studio};
 use crate::touch::Action;
 
 pub(super) struct Gallery {
@@ -99,6 +99,11 @@ pub(super) fn close() {
         drop(gallery);
         // SAFETY: our own window, on its own thread.
         let _ = unsafe { DestroyWindow(hwnd) };
+        // The driver keeps what it needed for the gallery as long as the device lives.
+        if let Some(Err(error)) = with(Shell::rebuild) {
+            eprintln!("mochi-desktop: the graphics card did not start again: {error}");
+        }
+        set_timer(SETTLE, 3000);
     }
 }
 
@@ -120,11 +125,11 @@ pub(super) fn key(code: u16) -> bool {
             chosen(choice.flatten());
             return true;
         }
-        VK_TAB => Key::Tab { back },
-        VK_LEFT => Key::Arrow(-1.0, 0.0),
-        VK_RIGHT => Key::Arrow(1.0, 0.0),
-        VK_UP => Key::Arrow(0.0, -1.0),
-        VK_DOWN => Key::Arrow(0.0, 1.0),
+        VK_TAB => Step::Tab { back },
+        VK_LEFT => Step::Arrow(-1.0, 0.0),
+        VK_RIGHT => Step::Arrow(1.0, 0.0),
+        VK_UP => Step::Arrow(0.0, -1.0),
+        VK_DOWN => Step::Arrow(0.0, 1.0),
         _ => return false,
     };
     with(|s| {
@@ -205,6 +210,11 @@ impl Shell {
     pub(super) fn gallery_action(&mut self, action: Action) -> Option<Choice> {
         match action {
             Action::Page(page) => self.turn_page(page),
+            Action::Group(group) => {
+                if let Some(gallery) = &mut self.gallery {
+                    (gallery.studio.group, gallery.pane.dirty) = (group, true);
+                }
+            }
             Action::Choose(choice) => return Some(choice),
             _ => {}
         }

@@ -6,6 +6,9 @@ use mochi_design::ThemeId;
 use mochi_music::Style;
 use serde::{Deserialize, Serialize};
 
+use crate::colors::Gradient;
+use crate::effects::Effect;
+use crate::notch::{Form, Paint};
 use crate::pc::CITIES;
 use crate::setups::Arrangement;
 use crate::skins::Skin;
@@ -77,11 +80,14 @@ pub struct Placed {
     /// A look of its own. `None` follows the one for all widgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<Skin>,
+    /// The same for what it is made of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<Effect>,
 }
 
 impl Placed {
     pub const fn new(kind: Widget) -> Self {
-        Self { kind, at: None, skin: None }
+        Self { kind, at: None, skin: None, effect: None }
     }
 }
 
@@ -176,7 +182,18 @@ pub struct Settings {
     /// Keep it moving when the PC runs on its battery.
     pub wallpaper_on_battery: bool,
     pub taskbar: TaskbarLook,
+    /// What the panels behind the taskbar are made of.
+    pub bar_effect: Effect,
     pub notch: bool,
+    pub notch_form: Form,
+    pub notch_paint: Paint,
+    pub notch_colors: Gradient,
+    /// Light in the same colours around its edge.
+    pub notch_glow: bool,
+    /// Tell for a moment when the volume, the charger or the clipboard changes.
+    pub notch_notices: bool,
+    /// Remember the last copied texts. Off until the person wants it.
+    pub notch_texts: bool,
     /// Stay visible over maximised windows.
     pub notch_always: bool,
     /// Open the notch with the whole list of lyrics.
@@ -188,6 +205,8 @@ pub struct Settings {
     pub widgets_locked: bool,
     /// How all widgets look.
     pub skin: Skin,
+    /// What all widgets are made of.
+    pub effect: Effect,
     /// The gallery opened by itself once.
     pub welcomed: bool,
     // Last, because TOML wants tables after plain values.
@@ -205,7 +224,14 @@ impl Default for Settings {
             wallpaper: String::new(),
             wallpaper_on_battery: true,
             taskbar: TaskbarLook::default(),
+            bar_effect: Effect::default(),
             notch: true,
+            notch_form: Form::default(),
+            notch_paint: Paint::default(),
+            notch_colors: Gradient::default(),
+            notch_glow: true,
+            notch_notices: true,
+            notch_texts: false,
             notch_always: false,
             notch_tall: false,
             lyrics_style: Style::default().name().to_lowercase(),
@@ -213,6 +239,7 @@ impl Default for Settings {
             widget_size: WidgetSize::default(),
             widgets_locked: false,
             skin: Skin::default(),
+            effect: Effect::default(),
             welcomed: false,
             own: Own::default(),
             widgets: [Widget::Today, Widget::Clock, Widget::Calendar, Widget::System, Widget::Mochi]
@@ -280,8 +307,17 @@ mod tests {
         let settings = Settings {
             theme: ThemeId::Noir,
             taskbar: TaskbarLook::Dock,
+            bar_effect: Effect::Glass,
+            notch_form: Form::Island,
+            notch_paint: Paint::Vivid,
+            notch_colors: Gradient::Aurora,
             widgets: vec![
-                Placed { at: Some((-20, 40)), skin: Some(Skin::Neon), ..Placed::new(Widget::Music) },
+                Placed {
+                    at: Some((-20, 40)),
+                    skin: Some(Skin::Neon),
+                    effect: Some(Effect::Clear),
+                    ..Placed::new(Widget::Music)
+                },
                 Placed::new(Widget::Tasks),
             ],
             own: Own {
@@ -305,6 +341,15 @@ mod tests {
         crate::setups::Setup::Neon.apply(&mut changed);
         changed.save(&file).expect("saves");
         assert_eq!(Settings::load(&file), changed);
+        // Version 0.3 knew nothing of effects.
+        let old = "skin = \"neon\"\n[before]\ntheme = \"noir\"\ntaskbar = \"bar\"\nwallpaper = \"\"\n\
+                   skin = \"card\"\nwidgets = [{ kind = \"clock\" }]";
+        std::fs::write(&file, old).expect("writes");
+        let old = Settings::load(&file);
+        assert_eq!(
+            (old.skin, old.before.map(|b| (b.theme, b.effect))),
+            (Skin::Neon, Some((ThemeId::Noir, Effect::Auto)))
+        );
         let odd = "[own]\nevent_day = [2027, 13, 1]\ncities = [\"Atlantis\", \"Tokyo\"]";
         std::fs::write(&file, odd).expect("writes");
         let own = Settings::load(&file).own;
@@ -328,6 +373,11 @@ mod tests {
     #[test]
     fn nothing_is_asked_online_until_someone_agrees() {
         assert!(Settings::default().own.city.is_empty());
+    }
+
+    #[test]
+    fn copied_texts_are_not_kept_until_someone_wants_it() {
+        assert!(!Settings::default().notch_texts);
     }
 
     #[test]

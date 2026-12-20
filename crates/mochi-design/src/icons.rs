@@ -35,6 +35,11 @@ pub enum Icon {
     Close,
     Minus,
     Plus,
+    Speaker,
+    Quiet,
+    Clock,
+    Copy,
+    Bolt,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,7 +65,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Shape {
 }
 
 impl Icon {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 31] = [
         Self::Cloud,
         Self::Palette,
         Self::Text,
@@ -87,6 +92,11 @@ impl Icon {
         Self::Close,
         Self::Minus,
         Self::Plus,
+        Self::Speaker,
+        Self::Quiet,
+        Self::Clock,
+        Self::Copy,
+        Self::Bolt,
     ];
 
     pub fn strokes(self) -> Vec<Stroke> {
@@ -273,6 +283,49 @@ impl Icon {
             Self::Plus => {
                 vec![line(Path::start(5.5, 12.0).to(18.5, 12.0)), line(Path::start(12.0, 5.5).to(12.0, 18.5))]
             }
+            Self::Speaker => vec![
+                tinted(Shape::Path(
+                    Path::start(4.0, 9.6)
+                        .to(7.6, 9.6)
+                        .to(12.0, 5.6)
+                        .to(12.0, 18.4)
+                        .to(7.6, 14.4)
+                        .to(4.0, 14.4)
+                        .close(),
+                )),
+                line(Path::arc(Point(12.0, 12.0), 4.0, 4.0, -45.0, 90.0)),
+                line(Path::arc(Point(12.0, 12.0), 8.0, 8.0, -45.0, 90.0)),
+            ],
+            Self::Quiet => vec![
+                tinted(Shape::Path(
+                    Path::start(4.0, 9.6)
+                        .to(7.6, 9.6)
+                        .to(12.0, 5.6)
+                        .to(12.0, 18.4)
+                        .to(7.6, 14.4)
+                        .to(4.0, 14.4)
+                        .close(),
+                )),
+                line(Path::start(15.6, 9.6).to(20.4, 14.4)),
+                line(Path::start(20.4, 9.6).to(15.6, 14.4)),
+            ],
+            Self::Clock => vec![
+                tinted(Shape::circle(12.0, 12.0, 9.0)),
+                line(Path::start(12.0, 7.0).to(12.0, 12.0).to(15.4, 14.0)),
+            ],
+            Self::Copy => vec![
+                line(Path::start(5.5, 15.5).to(4.0, 15.5).to(4.0, 4.0).to(15.5, 4.0).to(15.5, 5.5)),
+                tinted(rect(8.5, 8.5, 11.5, 11.5, 3.0)),
+            ],
+            Self::Bolt => vec![tinted(Shape::Path(
+                Path::start(13.4, 3.4)
+                    .to(5.6, 13.6)
+                    .to(11.4, 13.6)
+                    .to(10.4, 20.6)
+                    .to(18.4, 10.4)
+                    .to(12.6, 10.4)
+                    .close(),
+            ))],
         }
     }
 }

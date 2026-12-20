@@ -148,7 +148,7 @@ impl Pen<'_> {
     }
 
     /// The accent, darkened or lightened until it stands out from the panel.
-    fn strong(&self, color: Color) -> Color {
+    pub(super) fn strong(&self, color: Color) -> Color {
         color.readable_on(&[self.design.theme.color.surface_raised], 3.0)
     }
 
@@ -220,7 +220,7 @@ impl Pen<'_> {
     }
 
     /// A small picture of the weather, centred on `(x, y)`.
-    fn sky(&self, sky: Sky, night: bool, x: f32, y: f32, size: f32) {
+    pub(super) fn sky(&self, sky: Sky, night: bool, x: f32, y: f32, size: f32) {
         let s = size / 54.0;
         let (sun, cloud, drop) = (Color::rgb(255, 196, 87), self.cloud_color(), Color::rgb(102, 178, 240));
         let light = |x: f32, y: f32, r: f32| {

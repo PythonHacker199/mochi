@@ -218,7 +218,8 @@ struct Stage {
 impl Stage {
     fn new(res: &Resources, source: &Source) -> Result<Option<Self>> {
         let Some((parent, front)) = host() else { return Ok(None) };
-        let gpu = Gpu::new(res)?;
+        let film = matches!(source, Source::Video(_));
+        let gpu = if film { Gpu::for_video(res)? } else { Gpu::new(res)? };
         let screens = screens();
         let mut panes = Vec::new();
         for r in &screens {

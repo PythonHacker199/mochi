@@ -55,6 +55,19 @@ pub fn days_since_1970(year: u16, month: u16, day: u16) -> i64 {
     year * 365 + leaps + (month * 153 + 2) / 5 + day - 1 - 719_468
 }
 
+/// The year, month and day that [`days_since_1970`] was given.
+pub fn date_of(days: i64) -> (u16, u16, u16) {
+    // The same trick backwards: whole turns of 400 years, then years from March on.
+    let days = days + 719_468;
+    let (turn, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let date = day - (153 * month + 2) / 5 + 1;
+    let (month, late) = if month < 10 { (month + 3, 0) } else { (month - 9, 1) };
+    ((year + turn * 400 + late) as u16, month as u16, date as u16)
+}
+
 /// The United States measure temperature differently.
 pub fn uses_fahrenheit() -> bool {
     locale(LOCALE_IMEASURE) == "1"
@@ -96,6 +109,16 @@ impl Now {
         }
     }
 
+    /// Hours and minutes as the person is used to, without "AM" or "PM".
+    pub fn parts(&self) -> (String, String) {
+        let mut numbers = self.time.split(|c: char| !c.is_ascii_digit()).filter(|part| !part.is_empty());
+        match (numbers.next(), numbers.next()) {
+            (Some(hour), Some(minute)) => (hour.to_owned(), minute.to_owned()),
+            // Some languages have digits of their own.
+            _ => (self.hour.to_string(), format!("{:02}", self.minute)),
+        }
+    }
+
     pub fn greeting(&self) -> &'static str {
         match self.hour {
             5..=11 => "Good morning",
@@ -116,6 +139,16 @@ impl Now {
             2 => 28,
             _ => 31,
         }
+    }
+
+    /// This week: the weekday (0 is Monday), the day of the month, and whether it is today.
+    pub fn week(&self) -> [(usize, u16, bool); 7] {
+        let place = (self.weekday + 7 - self.first_day) % 7;
+        let first = days_since_1970(self.year, self.month, self.day) - i64::from(place);
+        std::array::from_fn(|i| {
+            let weekday = (usize::from(self.first_day) + i) % 7;
+            (weekday, date_of(first + i as i64).2, i == usize::from(place))
+        })
     }
 
     /// How many empty places come before day 1 in a calendar.
@@ -213,28 +246,46 @@ impl Loudness {
     }
 }
 
-/// A timer for 25 minutes of quiet work.
+/// A timer for quiet work.
 #[derive(Clone, Copy, Debug)]
 pub struct Focus {
+    /// Both in seconds.
+    length: f32,
     left: f32,
     since: Option<Instant>,
 }
 
 impl Default for Focus {
     fn default() -> Self {
-        Self { left: Self::LENGTH, since: None }
+        Self::of(25)
     }
 }
 
 impl Focus {
-    pub const LENGTH: f32 = 25.0 * 60.0;
+    /// In minutes.
+    pub const LENGTHS: [u16; 4] = [5, 15, 25, 50];
+
+    pub fn of(minutes: u16) -> Self {
+        let length = f32::from(minutes) * 60.0;
+        Self { length, left: length, since: None }
+    }
+
+    /// The same length from the start.
+    pub fn again(&self) -> Self {
+        Self { left: self.length, since: None, ..*self }
+    }
+
+    /// In seconds.
+    pub fn length(&self) -> f32 {
+        self.length
+    }
 
     pub fn running(&self) -> bool {
         self.since.is_some()
     }
 
     pub fn started(&self) -> bool {
-        self.running() || self.left < Self::LENGTH
+        self.running() || self.left < self.length
     }
 
     pub fn left(&self) -> f32 {
@@ -247,7 +298,7 @@ impl Focus {
 
     pub fn toggle(&mut self) {
         if self.done() {
-            *self = Self::default();
+            *self = self.again();
         }
         self.left = self.left();
         self.since = if self.running() { None } else { Some(Instant::now()) };
@@ -285,11 +336,35 @@ mod tests {
     }
 
     #[test]
+    fn the_time_has_two_parts_in_every_format() {
+        let parts = |time: &str| Now { time: time.into(), hour: 9, minute: 5, ..Default::default() }.parts();
+        for (time, hour) in [("10:24", "10"), ("9:05 PM", "9"), ("21.05", "21"), ("下午 9:05", "9")] {
+            assert_eq!(parts(time).0, hour, "{time}");
+        }
+        assert_eq!(parts("٩:٠٥"), ("9".to_owned(), "05".to_owned()));
+    }
+
+    #[test]
     fn days_are_counted_across_leap_years() {
         assert_eq!(days_since_1970(1970, 1, 1), 0);
         assert_eq!(days_since_1970(2000, 1, 6), 10_962);
         assert_eq!(days_since_1970(2024, 3, 1) - days_since_1970(2024, 2, 28), 2);
         assert_eq!(days_since_1970(2027, 1, 1) - days_since_1970(2026, 12, 20), 12);
+    }
+
+    #[test]
+    fn dates_come_back_and_weeks_cross_months() {
+        for days in (0..60_000).step_by(17) {
+            let (year, month, day) = date_of(days);
+            assert_eq!(days_since_1970(year, month, day), days);
+        }
+        // Wednesday 2 December 2026; the week starts on Monday 30 November.
+        let mut now = Now { year: 2026, month: 12, day: 2, weekday: 2, ..Default::default() };
+        assert_eq!(now.week().map(|(_, day, _)| day), [30, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(now.week()[2], (2, 2, true));
+        now.first_day = 6;
+        assert_eq!(now.week().map(|(_, day, _)| day), [29, 30, 1, 2, 3, 4, 5]);
+        assert_eq!(now.week()[3], (2, 2, true));
     }
 
     #[test]
@@ -307,7 +382,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         focus.toggle();
         assert!(!focus.running() && focus.started());
-        focus = Focus { left: 0.0, since: Some(Instant::now()) };
+        focus = Focus { left: 0.0, since: Some(Instant::now()), ..focus };
         assert!(focus.finish() && !focus.finish());
         focus.toggle();
         assert!(focus.running() && focus.left() > 1490.0, "starts over");
