@@ -1,5 +1,7 @@
 //! Small cards that lie on the desktop, behind all windows.
 
+use std::sync::Arc;
+
 use mochi_design::Color;
 use mochi_design::components::{self, Tone, badge, load_tone};
 use mochi_design::icons::Icon;
@@ -8,13 +10,22 @@ use mochi_design::prefs::{Design, IconStyle};
 use mochi_design::theme::Appearance;
 use mochi_design::tokens::Text;
 use mochi_music::Style;
-use mochi_paint::{Align, Canvas, Rect, Resources};
+use mochi_paint::{Align, Canvas, Picture, Rect, Resources};
 use serde::{Deserialize, Serialize};
 
+use crate::apps::Pixels;
 use crate::facts::{Battery, Focus, Load, Now};
 use crate::media::{Playing, Words};
+use crate::pc::{CityTime, Pc};
 use crate::player::{self, Look, Next, Player, progress_wake};
+use crate::settings::{Own, Task};
+use crate::skins::Skin;
+use crate::sound::Bands;
 use crate::touch::{Action, Touch};
+use crate::weather::Report;
+
+mod more;
+pub use more::PLACES;
 
 /// Around each card, for its shadow.
 pub const MARGIN: f32 = 14.0;
@@ -33,10 +44,26 @@ pub enum Widget {
     Music,
     Focus,
     Mochi,
+    Weather,
+    Network,
+    Processor,
+    Drives,
+    Sound,
+    Note,
+    Tasks,
+    Countdown,
+    World,
+    Shortcuts,
+    Photo,
+    Words,
+    Progress,
+    Moon,
+    Kind,
+    ThisPc,
 }
 
 impl Widget {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 24] = [
         Self::Clock,
         Self::Today,
         Self::Calendar,
@@ -45,6 +72,22 @@ impl Widget {
         Self::Music,
         Self::Focus,
         Self::Mochi,
+        Self::Weather,
+        Self::Network,
+        Self::Processor,
+        Self::Drives,
+        Self::Sound,
+        Self::Note,
+        Self::Tasks,
+        Self::Countdown,
+        Self::World,
+        Self::Shortcuts,
+        Self::Photo,
+        Self::Words,
+        Self::Progress,
+        Self::Moon,
+        Self::Kind,
+        Self::ThisPc,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -57,15 +100,59 @@ impl Widget {
             Self::Music => "Music",
             Self::Focus => "Focus timer",
             Self::Mochi => "Mochi",
+            Self::Weather => "Weather",
+            Self::Network => "Network speed",
+            Self::Processor => "Processor",
+            Self::Drives => "Drives",
+            Self::Sound => "Dancing bars",
+            Self::Note => "Note",
+            Self::Tasks => "Tasks",
+            Self::Countdown => "Countdown",
+            Self::World => "World clock",
+            Self::Shortcuts => "Shortcuts",
+            Self::Photo => "Photos",
+            Self::Words => "Time in words",
+            Self::Progress => "Day, month, year",
+            Self::Moon => "Moon",
+            Self::Kind => "Kind words",
+            Self::ThisPc => "This PC",
         }
     }
 
     /// The card without its margin, in DIPs.
     pub const fn size(self) -> (f32, f32) {
         match self {
-            Self::Clock | Self::Calendar | Self::Battery | Self::Focus => (UNIT, UNIT),
+            Self::Clock | Self::Calendar | Self::Battery | Self::Focus | Self::Countdown | Self::Moon => {
+                (UNIT, UNIT)
+            }
+            Self::Tasks | Self::Photo => (UNIT * 2.0 + GAP, UNIT * 2.0 + GAP),
             _ => (UNIT * 2.0 + GAP, UNIT),
         }
+    }
+
+    /// Whether the person can type or choose what it shows.
+    pub const fn editable(self) -> bool {
+        matches!(self, Self::Weather | Self::Note | Self::Tasks | Self::Countdown | Self::Photo)
+    }
+
+    /// Whether it shows something that [`crate::pc::PcMeter`] reads.
+    pub const fn measures(self) -> bool {
+        matches!(self, Self::System | Self::Network | Self::Processor | Self::Drives | Self::ThisPc)
+    }
+}
+
+/// What a card keeps between two pictures.
+#[derive(Default)]
+pub struct Keep {
+    pub player: Player,
+    photo: Option<(Arc<Pixels>, Picture)>,
+}
+
+impl Keep {
+    /// The graphics device is gone, and everything on it.
+    pub fn forget(&mut self) {
+        self.player.forget();
+        self.photo = None;
     }
 }
 
@@ -78,6 +165,12 @@ pub struct View<'a> {
     pub words: &'a Words,
     pub style: Style,
     pub elapsed: f32,
+    pub own: &'a Own,
+    pub pc: &'a Pc,
+    pub cities: &'a [CityTime],
+    pub weather: Report,
+    pub photo: Option<Arc<Pixels>>,
+    pub bands: Bands,
 }
 
 /// New cards keep clear of the notch. `scale` is the size of the cards.
@@ -102,7 +195,8 @@ pub fn free_spot(size: (f32, f32), taken: &[Rect], screen: (f32, f32)) -> (f32, 
                     let both = spot.intersect(*other);
                     both.w <= 0.5 || both.h <= 0.5
                 });
-                if free && spot.right() <= screen.0 - edge + 0.5 {
+                let inside = spot.right() <= screen.0 - edge + 0.5 && spot.bottom() <= screen.1 - edge;
+                if free && inside {
                     return (spot.x, spot.y);
                 }
             }
@@ -131,36 +225,34 @@ pub fn snap(card: Rect, others: &[Rect], screen: (f32, f32), gap: f32) -> (f32, 
     (x, y)
 }
 
+/// `design` comes from [`Skin::design`] of the same look.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     kind: Widget,
+    skin: Skin,
     canvas: &Canvas,
     res: &Resources,
     design: &Design,
     view: &View,
-    player: &mut Player,
+    keep: &mut Keep,
     touch: &mut Touch,
 ) -> Next {
     touch.targets.clear();
     let (w, h) = kind.size();
     let card = Rect::new(MARGIN, MARGIN, w, h);
-    let style = components::panel(design);
-    let radius = style.radius.min(26.0);
-    canvas.shadow(card, radius, mochi_design::tokens::Elevation::Resting, design.theme.color.shadow);
-    canvas.fill(card, radius, style.fill);
-    canvas.outline(card, radius, style.border_width, style.border);
-    let pen = Pen { canvas, res, design, card, ink: style.ink, quiet: style.ink.fade(0.82) };
-    match kind {
-        Widget::Clock => pen.clock(view.now),
-        Widget::Today => pen.today(view.now),
-        Widget::Calendar => pen.calendar(view.now),
-        Widget::System => pen.system(view.load),
-        Widget::Battery => pen.battery(view.battery),
-        Widget::Focus => return pen.focus(view.focus, touch),
-        Widget::Mochi => pen.mochi(view),
-        Widget::Music => return pen.music(view, player, touch, radius),
-    }
-    Next::Never
+    let mut next = Next::Never;
+    canvas.lettered(&design.font, || {
+        let radius = skin.panel(canvas, design, card);
+        let ink = design.theme.color.text;
+        let pen = Pen { canvas, res, design, card, ink, quiet: ink.fade(0.82) };
+        let mut content = || next = pen.content(kind, view, keep, touch, radius);
+        // A picture needs no glow, and a moving song would pay for it in every frame.
+        match skin.halo(design).filter(|_| !matches!(kind, Widget::Photo | Widget::Music)) {
+            Some((color, blur)) => canvas.halo(color, blur, content),
+            None => content(),
+        }
+    });
+    next
 }
 
 struct Pen<'a> {
@@ -174,6 +266,36 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
+    fn content(&self, kind: Widget, view: &View, keep: &mut Keep, touch: &mut Touch, radius: f32) -> Next {
+        match kind {
+            Widget::Clock => self.clock(view.now),
+            Widget::Today => self.today(view.now),
+            Widget::Calendar => self.calendar(view.now),
+            Widget::System => self.system(view.load),
+            Widget::Battery => self.battery(view.battery),
+            Widget::Focus => return self.focus(view.focus, touch),
+            Widget::Mochi => self.mochi(view),
+            Widget::Music => return self.music(view, &mut keep.player, touch, radius),
+            Widget::Weather => self.weather(&view.weather, view.now, touch),
+            Widget::Network => self.network(view.pc),
+            Widget::Processor => self.processor(view.pc),
+            Widget::Drives => self.drives(&view.pc.drives),
+            Widget::Sound => return self.sound(&view.bands),
+            Widget::Note => self.note(&view.own.note, touch),
+            Widget::Tasks => self.tasks(&view.own.tasks, touch),
+            Widget::Countdown => self.countdown(view.own, view.now),
+            Widget::World => self.world(view.cities),
+            Widget::Shortcuts => self.shortcuts(touch),
+            Widget::Photo => self.photo(view, keep, touch, radius),
+            Widget::Words => self.words(view.now),
+            Widget::Progress => self.progress(view.now),
+            Widget::Moon => self.moon(view.now),
+            Widget::Kind => self.kind_words(view.now),
+            Widget::ThisPc => self.this_pc(view.pc),
+        }
+        Next::Never
+    }
+
     /// Large text, centred on `(x, y)` or starting at `x`.
     fn big(&self, text: &str, size: f32, x: f32, y: f32, align: Align) {
         let made =
@@ -405,9 +527,10 @@ mod tests {
 
     #[test]
     fn all_widgets_find_places_without_overlap() {
-        for screen in [SCREEN, (1280.0, 720.0)] {
+        // All of them on a large screen, and as many as people would use on a small one.
+        for (screen, count) in [((2560.0, 1440.0), 24), (SCREEN, 12), ((1280.0, 720.0), 8)] {
             let mut taken = vec![notch_area(screen, 1.0)];
-            for kind in Widget::ALL {
+            for kind in Widget::ALL.into_iter().take(count) {
                 let size = kind.size();
                 let (x, y) = free_spot(size, &taken, screen);
                 let rect = Rect::new(x, y, size.0, size.1);

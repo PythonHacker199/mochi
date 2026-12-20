@@ -1,10 +1,16 @@
 //! Clicks, menus, timers and news from Windows.
 
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::Power::*;
+use windows::Win32::System::SystemServices::{GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS};
+
+use windows::Win32::UI::Shell::ShellExecuteW;
 
 use super::*;
+use crate::ask::{self, Field};
 use crate::media::Command;
 use crate::menu::{self, Choice};
+use crate::setups;
 use crate::touch::Action;
 
 pub(super) fn set_timer(id: usize, milliseconds: u32) {
@@ -12,10 +18,26 @@ pub(super) fn set_timer(id: usize, milliseconds: u32) {
     unsafe { SetTimer(Some(MAIN.get()), id, milliseconds.max(10), None) };
 }
 
-fn stop_timer(id: usize) {
+pub(super) fn stop_timer(id: usize) {
     // SAFETY: stopping a timer that is not running only fails.
     let _ = unsafe { KillTimer(Some(MAIN.get()), id) };
 }
+
+/// Widgets that change with the clock.
+const TIMED: [Widget; 12] = [
+    Widget::Clock,
+    Widget::Today,
+    Widget::Calendar,
+    Widget::Battery,
+    Widget::Mochi,
+    Widget::Weather,
+    Widget::Countdown,
+    Widget::World,
+    Widget::Words,
+    Widget::Progress,
+    Widget::Moon,
+    Widget::Kind,
+];
 
 /// Updates the clock, and wakes again when the minute changes.
 pub(super) fn tick_clock() {
@@ -23,7 +45,10 @@ pub(super) fn tick_clock() {
     set_timer(CLOCK, (60 - u32::from(now.second).min(59)) * 1000 + 50);
     with(|s| {
         (s.now, s.battery, s.notch_pane.dirty) = (now, facts::battery(), true);
-        s.redraw_cards(&[Widget::Clock, Widget::Today, Widget::Calendar, Widget::Battery, Widget::Mochi]);
+        if s.has(Widget::World) {
+            s.cities = pc::city_times(&s.settings.own.cities);
+        }
+        s.redraw_cards(&TIMED);
         s.taskbar.measure();
     });
 }
@@ -79,6 +104,12 @@ pub(super) fn listen() {
         hook(first, last, 0, 0);
     }
     follow_taskbar();
+    for what in [GUID_SESSION_DISPLAY_STATUS, GUID_POWER_SAVING_STATUS] {
+        // SAFETY: our own window gets the news until the program ends.
+        let _ = unsafe {
+            RegisterPowerSettingNotification(HANDLE(MAIN.get().0), &what, DEVICE_NOTIFY_WINDOW_HANDLE)
+        };
+    }
 }
 
 /// The taskbar slides when it hides by itself.
@@ -151,8 +182,23 @@ impl Shell {
         self.redraw_cards(&[Widget::Focus, Widget::Mochi]);
     }
 
-    fn act(&mut self, action: Action, rect: Rect, x: f32) {
+    /// Does what a click asks for. What needs other windows comes back as a choice.
+    pub(super) fn act(&mut self, action: Action, rect: Rect, x: f32) -> Option<Choice> {
         match action {
+            Action::Page(_) | Action::Choose(_) => return self.gallery_action(action),
+            Action::Edit(kind) => return Some(Choice::Edit(kind)),
+            Action::Open(index) => return Some(Choice::Open(index)),
+            Action::Task(index) => {
+                if let Some(task) = self.settings.own.tasks.get_mut(index) {
+                    task.done = !task.done;
+                    self.redraw_cards(&[Widget::Tasks]);
+                    self.save();
+                }
+            }
+            Action::NextPhoto => {
+                self.photos.next();
+                set_timer(PHOTO, PHOTO_TIME);
+            }
             Action::OpenNotch => self.open_notch(),
             Action::Taller => {
                 self.settings.notch_tall = !self.settings.notch_tall;
@@ -191,14 +237,25 @@ impl Shell {
                 }
             }
         }
+        None
     }
 
     fn pointer(&mut self, kind: Kind, at: Option<(f32, f32)>) {
         let Some(pane) = self.pane(kind) else { return };
-        let (before, was_over) = (pane.touch.hit(), pane.touch.pointer.is_some());
+        let (before, last) = (pane.touch.hit(), pane.touch.pointer);
+        let was_over = last.is_some();
         pane.touch.pointer = at;
         // Panels only change when another target is reached.
         pane.dirty |= before != pane.touch.hit();
+        if kind == Kind::Gallery
+            && was_over
+            && at.is_some_and(|at| Some(at) != last)
+            && let Some(gallery) = &mut self.gallery
+        {
+            // The mouse takes over from the keyboard, but only once it moves: Windows
+            // also reports a mouse that lies still when a window appears under it.
+            gallery.pane.dirty |= gallery.studio.focus.take().is_some();
+        }
         if kind == Kind::Notch && was_over != at.is_some() {
             if at.is_some() {
                 stop_timer(LEAVE);
@@ -273,7 +330,7 @@ impl Shell {
                 let before = self.settings.widgets.len();
                 self.settings.widgets.retain(|w| w.kind != kind);
                 if self.settings.widgets.len() == before {
-                    self.settings.widgets.push(Placed { kind, at: None });
+                    self.settings.widgets.push(Placed::new(kind));
                 }
                 self.make_cards()?;
                 self.place()?;
@@ -304,10 +361,50 @@ impl Shell {
                 self.settings.lyrics_style = style.name().to_lowercase();
                 self.redraw_all();
             }
+            Choice::Setup(_) | Choice::Undo => {
+                let bar = self.settings.taskbar;
+                if let Choice::Setup(setup) = choice {
+                    setup.apply(&mut self.settings);
+                } else {
+                    setups::undo(&mut self.settings);
+                }
+                self.refresh_design();
+                self.make_cards()?;
+                if bar != self.settings.taskbar {
+                    self.taskbar.measure();
+                }
+                self.place()?;
+            }
+            Choice::Skin(skin) => {
+                self.settings.skin = skin;
+                self.settings.widgets.iter_mut().for_each(|w| w.skin = None);
+                self.redraw_all();
+            }
+            Choice::WidgetSkin(kind, skin) => {
+                if let Some(widget) = self.settings.widgets.iter_mut().find(|w| w.kind == kind) {
+                    widget.skin = skin;
+                }
+                self.redraw_cards(&[kind]);
+            }
+            Choice::City(index) => {
+                self.settings.own.toggle_city(index);
+                self.refresh_own();
+                self.redraw_cards(&[Widget::World]);
+            }
+            Choice::Wallpaper(scene) => {
+                self.settings.wallpaper = scene.map_or_else(String::new, |scene| scene.slug().to_owned());
+                self.refresh_wallpaper();
+            }
+            Choice::OnBattery => {
+                self.settings.wallpaper_on_battery = !self.settings.wallpaper_on_battery;
+                self.refresh_wallpaper();
+            }
             Choice::Online => self.allow_lyrics(!self.settings.lyrics_online),
             Choice::Startup => tray::set_start_with_windows(!tray::starts_with_windows()),
-            Choice::Quit => {}
+            // These have windows of their own and are handled before.
+            Choice::Edit(_) | Choice::Open(_) | Choice::WallpaperFile | Choice::Gallery | Choice::Quit => {}
         }
+        self.redraw_gallery();
         self.save();
         Ok(())
     }
@@ -319,9 +416,14 @@ impl Shell {
 
     fn refresh_design(&mut self) {
         let preferences = Preferences { theme: self.settings.theme, ..Default::default() };
-        self.design = Rc::new(preferences.resolve(system_animations()));
+        let design = preferences.resolve(system_animations());
+        self.looks = looks(&design);
+        self.design = Rc::new(design);
         self.dark = taskbar::windows_is_dark();
         self.redraw_all();
+        self.refresh_wallpaper();
+        self.color_gallery();
+        self.redraw_gallery();
     }
 }
 
@@ -331,14 +433,116 @@ fn report(result: Option<Result<()>>) {
     }
 }
 
-fn chosen(choice: Option<Choice>) {
+pub(super) fn chosen(choice: Option<Choice>) {
     match choice {
         // SAFETY: closes our own window, on its own thread.
         Some(Choice::Quit) => unsafe {
             let _ = DestroyWindow(MAIN.get());
         },
+        Some(Choice::Edit(kind)) => edit(kind),
+        Some(Choice::Open(index)) => open(index),
+        Some(Choice::WallpaperFile) => choose_wallpaper(),
+        Some(Choice::Gallery) => gallery::open(),
         Some(choice) => report(with(|s| s.choose(choice))),
         None => {}
+    }
+}
+
+/// Opens one of the places of the shortcuts widget.
+fn open(index: usize) {
+    let Some((_, _, place)) = widgets::PLACES.get(index) else { return };
+    // SAFETY: the strings outlive the call. The places are fixed, nothing a file says ends up here.
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(*place), None, None, SW_SHOWNORMAL) };
+}
+
+/// Shows a window that waits for the person, while everything else goes on.
+fn asking<T>(ask: impl FnOnce(HWND) -> Option<T>) -> Option<T> {
+    thread_local!(static BUSY: Cell<bool> = const { Cell::new(false) });
+    if BUSY.replace(true) {
+        return None;
+    }
+    set_timer(FRAME, 33);
+    // In front of the gallery, if the person is there.
+    let gallery = with(|s| s.gallery.as_ref().map(|gallery| gallery.pane.hwnd)).flatten();
+    let answer = ask(gallery.unwrap_or(MAIN.get()));
+    stop_timer(FRAME);
+    BUSY.set(false);
+    answer
+}
+
+/// Lets the person type or choose what a widget shows.
+fn edit(kind: Widget) {
+    let Some((own, now)) = with(|s| (s.settings.own.clone(), s.now.clone())) else { return };
+    let changed = asking(|owner| {
+        let mut own = own;
+        let ok = match kind {
+            Widget::Weather => {
+                let mut fields = [("City", Field::Line(own.city.clone()))];
+                let note =
+                    "MOCHI asks open-meteo.com for the weather there. Only the name of the city is sent.";
+                let ok = ask::form(owner, "Weather", &mut fields, note);
+                if let [(_, Field::Line(city))] = fields {
+                    own.city = city.trim().to_owned();
+                }
+                ok
+            }
+            Widget::Note => {
+                let mut fields = [("Your note", Field::Lines(own.note.clone()))];
+                let ok = ask::form(owner, "Note", &mut fields, "");
+                if let [(_, Field::Lines(note))] = fields {
+                    own.note = note;
+                }
+                ok
+            }
+            Widget::Tasks => {
+                let list: Vec<_> = own.tasks.iter().map(|task| task.text.as_str()).collect();
+                let mut fields = [("One task on each line", Field::Lines(list.join("\n")))];
+                let ok = ask::form(owner, "Tasks", &mut fields, "");
+                if let [(_, Field::Lines(list))] = &fields {
+                    own.set_tasks(list);
+                }
+                ok
+            }
+            Widget::Countdown => {
+                let day = own.event_day.unwrap_or((now.year + 1, 1, 1));
+                let name = if own.event_day.is_some() { own.event.clone() } else { "New Year".to_owned() };
+                let mut fields =
+                    [("What are you looking forward to?", Field::Line(name)), ("When", Field::Date(day))];
+                let ok = ask::form(owner, "Countdown", &mut fields, "");
+                if let [(_, Field::Line(name)), (_, Field::Date(day))] = fields {
+                    (own.event, own.event_day) = (name.trim().to_owned(), Some(day));
+                }
+                ok
+            }
+            Widget::Photo => {
+                let folder = ask::folder(owner, "Choose a folder with pictures");
+                let ok = folder.is_some();
+                own.photos = folder.unwrap_or_default();
+                ok
+            }
+            _ => false,
+        };
+        ok.then_some(own)
+    });
+    if let Some(own) = changed {
+        with(|s| {
+            s.settings.own = own;
+            s.refresh_own();
+            s.redraw_cards(&[kind]);
+            s.save();
+        });
+    }
+}
+
+fn choose_wallpaper() {
+    let kinds: Vec<_> = wallpaper::VIDEOS.into_iter().chain(wallpaper::PICTURES).collect();
+    if let Some(file) = asking(|owner| ask::file(owner, "Choose a film or a picture", &kinds)) {
+        with(|s| {
+            s.settings.wallpaper = file;
+            s.refresh_wallpaper();
+            s.redraw_gallery();
+            s.save();
+        });
     }
 }
 
@@ -356,15 +560,20 @@ fn timer(id: usize) {
         stop_timer(id);
         match id {
             WAKE_NOTCH => s.notch_pane.dirty = true,
-            WAKE_MUSIC => s.redraw_cards(&[Widget::Music]),
-            WAKE_FOCUS => s.redraw_cards(&[Widget::Focus]),
+            PHOTO if s.has(Widget::Photo) => {
+                if !s.hidden() {
+                    s.photos.next();
+                }
+                set_timer(PHOTO, PHOTO_TIME);
+            }
             NEXT_LINE => s.refresh_song(),
             DWELL if s.notch_pane.touch.pointer.is_some() => s.open_notch(),
             LEAVE if s.notch_pane.touch.pointer.is_none() => s.rest_notch(),
-            LOAD if s.cards.iter().any(|card| card.kind == Widget::System) => {
-                if !s.cover.desktop && !s.cover.full {
-                    s.load = s.meter.read();
-                    s.redraw_cards(&[Widget::System]);
+            LOAD if s.measures() => {
+                if !s.hidden() || s.gallery.is_some() {
+                    s.measure();
+                    s.redraw_gallery();
+                    s.cards.iter_mut().filter(|c| c.kind.measures()).for_each(|c| c.pane.dirty = true);
                 }
                 set_timer(LOAD, 2000);
             }
@@ -374,6 +583,7 @@ fn timer(id: usize) {
                 return s.refresh_taskbar();
             }
             MEASURE => s.taskbar.measure(),
+            WAKE_GALLERY => s.animate_gallery(),
             PLACE => return s.place(),
             FOCUS_DONE if s.focus.finish() => {
                 s.refresh_focus();
@@ -382,7 +592,11 @@ fn timer(id: usize) {
                 // SAFETY: plays the sound chosen in the Windows settings.
                 let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
             }
-            _ => {}
+            _ => {
+                if let Some(kind) = id.checked_sub(WAKE_CARD).and_then(|index| Widget::ALL.get(index)) {
+                    s.redraw_cards(&[*kind]);
+                }
+            }
         }
         Ok(())
     });
@@ -448,21 +662,19 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
         }
         WM_LBUTTONUP => {
             if let Some((kind, at)) = place() {
-                with(|s| {
+                let choice = with(|s| {
                     s.drop_card();
                     s.pointer(kind, Some(at));
-                    let Some(pane) = s.pane(kind) else { return };
+                    let pane = s.pane(kind)?;
                     let pressed = pane.touch.pressed.take();
                     pane.dirty = true;
-                    if let Some((rect, action)) = pane.touch.hit()
-                        && pressed == Some(action)
-                    {
-                        s.act(action, rect, at.0);
-                    }
+                    let (rect, action) = pane.touch.hit()?;
+                    if pressed == Some(action) { s.act(action, rect, at.0) } else { None }
                 });
                 // Last, because it clears what was pressed.
                 // SAFETY: no arguments; harmless without a capture.
                 let _ = unsafe { ReleaseCapture() };
+                chosen(choice.flatten());
             }
         }
         WM_CAPTURECHANGED => {
@@ -480,7 +692,7 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
             let _ = unsafe { ClientToScreen(hwnd, &mut at) };
             match with(|s| (s.kind(hwnd), s.settings.clone())) {
                 Some((Some(Kind::Widget(kind)), settings)) => {
-                    chosen(menu::widget(MAIN.get(), at, kind, settings.widgets_locked));
+                    chosen(menu::widget(MAIN.get(), at, kind, &settings));
                 }
                 Some((Some(Kind::Notch), settings)) => {
                     chosen(menu::main(MAIN.get(), at, &settings, tray::starts_with_windows()));
@@ -488,8 +700,11 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                 _ => {}
             }
         }
+        WM_KEYDOWN if with(|s| s.kind(hwnd)) == Some(Some(Kind::Gallery)) && gallery::key(w.0 as u16) => {}
         // Clicks never take the keyboard away from the app in front.
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE if with(|s| s.kind(hwnd)) != Some(Some(Kind::Gallery)) => {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
         // Menus run their own loop inside Windows; keep drawing meanwhile.
         WM_ENTERMENULOOP => set_timer(FRAME, 16),
         WM_EXITMENULOOP => stop_timer(FRAME),
@@ -506,6 +721,9 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                 set_timer(NEXT_LINE, 50);
             }
         }
+        ARRIVED => {
+            with(|s| s.redraw_cards(&[Widget::Weather, Widget::Photo]));
+        }
         FRONT => {
             with(|s| {
                 s.refresh_cover();
@@ -517,12 +735,42 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
         WM_SETTINGCHANGE if is_main => {
             with(Shell::refresh_design);
         }
+        NO_WALLPAPER => {
+            let file = with(|s| {
+                let file = std::mem::take(&mut s.settings.wallpaper);
+                s.refresh_wallpaper();
+                s.save();
+                file
+            });
+            let text =
+                HSTRING::from(format!("This wallpaper could not be shown:\n\n{}", file.unwrap_or_default()));
+            // SAFETY: the strings outlive the call.
+            unsafe { MessageBoxW(Some(hwnd), &text, TITLE, MB_OK | MB_ICONINFORMATION) };
+        }
         WM_POWERBROADCAST if is_main => {
             tick_clock();
+            if w.0 == PBT_POWERSETTINGCHANGE as usize && l.0 != 0 {
+                // SAFETY: Windows sends this struct with this event.
+                let (what, value) = unsafe {
+                    let news = &*(l.0 as *const POWERBROADCAST_SETTING);
+                    (news.PowerSetting, news.Data[0])
+                };
+                with(|s| match what {
+                    GUID_SESSION_DISPLAY_STATUS => s.resting.0 = value == 0,
+                    GUID_POWER_SAVING_STATUS => s.resting.1 = value == 1,
+                    _ => {}
+                });
+            }
+            with(Shell::refresh_wallpaper);
             return LRESULT(1);
         }
         WM_ENDSESSION if is_main && w.0 != 0 => taskbar::restore(),
-        WM_CLOSE if !is_main => {}
+        GALLERY if is_main => gallery::open(),
+        WM_CLOSE if !is_main => {
+            if with(|s| s.kind(hwnd)) == Some(Some(Kind::Gallery)) {
+                gallery::close();
+            }
+        }
         WM_DESTROY if is_main => {
             taskbar::restore();
             tray::remove(hwnd);

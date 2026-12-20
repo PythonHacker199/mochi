@@ -8,10 +8,12 @@ publish.workspace = true
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [lints.clippy]
 unwrap_used = "warn"
+
+[dev-dependencies]
+serde_json = { workspace = true }

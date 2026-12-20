@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::*;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
@@ -37,6 +37,29 @@ pub struct Now {
     pub first_day: u16,
 }
 
+/// The time of day in the person's own format.
+pub fn clock_text(time: &SYSTEMTIME) -> String {
+    let none = PCWSTR::null();
+    let mut text = [0u16; 80];
+    // SAFETY: the buffer is valid for its length.
+    let length = unsafe { GetTimeFormatEx(none, TIME_NOSECONDS, Some(time), none, Some(&mut text)) };
+    String::from_utf16_lossy(&text[..(length - 1).max(0) as usize])
+}
+
+/// Days from 1 January 1970, for counting between dates.
+pub fn days_since_1970(year: u16, month: u16, day: u16) -> i64 {
+    // Years that start in March have the leap day at their end.
+    let (year, month, day) = (i64::from(year), i64::from(month), i64::from(day));
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let leaps = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    year * 365 + leaps + (month * 153 + 2) / 5 + day - 1 - 719_468
+}
+
+/// The United States measure temperature differently.
+pub fn uses_fahrenheit() -> bool {
+    locale(LOCALE_IMEASURE) == "1"
+}
+
 fn locale(what: u32) -> String {
     let mut text = [0u16; 80];
     // SAFETY: the buffer is valid for its length; a null name means the user's own format.
@@ -56,9 +79,6 @@ impl Now {
             let length = unsafe { GetDateFormatEx(none, flags, Some(&now), format, Some(&mut text), none) };
             String::from_utf16_lossy(&text[..(length - 1).max(0) as usize])
         };
-        let mut time = [0u16; 80];
-        // SAFETY: as above.
-        let length = unsafe { GetTimeFormatEx(none, TIME_NOSECONDS, Some(&now), none, Some(&mut time)) };
         Self {
             year: now.wYear,
             month: now.wMonth,
@@ -67,7 +87,7 @@ impl Now {
             hour: now.wHour,
             minute: now.wMinute,
             second: now.wSecond,
-            time: String::from_utf16_lossy(&time[..(length - 1).max(0) as usize]),
+            time: clock_text(&now),
             date: date(w!("dddd d MMMM")),
             short_date: date(w!("ddd d MMM")),
             month_name: date(w!("MMMM")),
@@ -262,6 +282,14 @@ mod tests {
         for (year, days) in [(2024, 29), (2026, 28), (2100, 28), (2000, 29)] {
             assert_eq!(Now { year, month: 2, ..Default::default() }.days_in_month(), days);
         }
+    }
+
+    #[test]
+    fn days_are_counted_across_leap_years() {
+        assert_eq!(days_since_1970(1970, 1, 1), 0);
+        assert_eq!(days_since_1970(2000, 1, 6), 10_962);
+        assert_eq!(days_since_1970(2024, 3, 1) - days_since_1970(2024, 2, 28), 2);
+        assert_eq!(days_since_1970(2027, 1, 1) - days_since_1970(2026, 12, 20), 12);
     }
 
     #[test]

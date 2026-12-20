@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! mochi-desktop                start
+//! mochi-desktop --gallery      open the gallery of the running one
 //! mochi-desktop --quit         close the running one
 //! mochi-desktop --reset        give the taskbar its normal shape back
 //! mochi-desktop --preview DIR  draw sample pictures without touching the desktop
@@ -15,17 +16,28 @@
 
 mod apps;
 mod art;
+mod ask;
 mod facts;
 mod media;
 mod menu;
 mod notch;
+mod pc;
+mod photos;
 mod player;
 mod preview;
+mod scenes;
 mod settings;
+mod setups;
 mod shell;
+mod skins;
+mod sound;
+mod studio;
 mod taskbar;
 mod touch;
 mod tray;
+mod wallpaper;
+mod weather;
+mod web;
 mod widgets;
 
 use std::path::Path;
@@ -45,13 +57,17 @@ fn main() {
             }
             Ok(())
         }
+        ["--gallery"] => {
+            shell::show_gallery();
+            Ok(())
+        }
         ["--reset"] => {
             taskbar::restore();
             Ok(())
         }
         ["--preview", folder] => preview::write(Path::new(folder)),
         _ => {
-            eprintln!("usage: mochi-desktop [--quit | --reset | --preview DIR]");
+            eprintln!("usage: mochi-desktop [--gallery | --quit | --reset | --preview DIR]");
             std::process::exit(2);
         }
     };

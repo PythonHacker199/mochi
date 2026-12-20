@@ -88,13 +88,17 @@ pub struct Media {
 
 /// Tells the window thread to look again.
 #[derive(Clone, Copy)]
-struct Bell {
+pub struct Bell {
     hwnd: isize,
     message: u32,
 }
 
 impl Bell {
-    fn ring(self) {
+    pub fn new(hwnd: HWND, message: u32) -> Self {
+        Self { hwnd: hwnd.0 as isize, message }
+    }
+
+    pub fn ring(self) {
         // SAFETY: posting to a window that is gone only fails.
         let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), self.message, WPARAM(0), LPARAM(0)) };
     }
@@ -105,7 +109,7 @@ impl Media {
     pub fn start(hwnd: HWND, message: u32, online: bool, folder: PathBuf) -> Self {
         let shared = Arc::<Mutex<Shared>>::default();
         let (signal, signals) = channel();
-        let bell = Bell { hwnd: hwnd.0 as isize, message };
+        let bell = Bell::new(hwnd, message);
         let (worker_shared, worker_signal) = (shared.clone(), signal.clone());
         std::thread::spawn(move || {
             if let Err(error) = watch(&worker_shared, &worker_signal, &signals, bell, online, &folder) {
@@ -381,7 +385,7 @@ pub fn look_up(track: &Track) -> Result<Words> {
 }
 
 /// Percent-encoding for one value in a web address.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     use std::fmt::Write;
     text.bytes().fold(String::with_capacity(text.len() * 2), |mut out, byte| {
         if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {

@@ -26,16 +26,24 @@ use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
 use crate::apps::{self, Cover};
 use crate::facts::{self, Battery, Focus, Load, LoadMeter, Loudness, Now};
-use crate::media::{Media, Playing, Words};
+use crate::media::{Bell, Media, Playing, Words};
 use crate::notch::{self, Mode, Notch};
-use crate::player::{Next, Player};
+use crate::pc::{self, CityTime, Pc, PcMeter};
+use crate::photos::Photos;
+use crate::player::Next;
+use crate::scenes::Scene;
 use crate::settings::{self, Placed, Settings};
+use crate::skins::Skin;
+use crate::sound::Sound;
 use crate::taskbar::{self, Taskbar};
 use crate::touch::Touch;
 use crate::tray;
-use crate::widgets::{self, Widget};
+use crate::wallpaper::{self, Wallpaper};
+use crate::weather::Weather;
+use crate::widgets::{self, Keep, Widget};
 
 mod events;
+mod gallery;
 use events::{listen, set_timer, tick_clock, window_proc};
 
 const CLASS: PCWSTR = w!("MochiDesktop");
@@ -46,11 +54,13 @@ const MEDIA: u32 = WM_APP + 2;
 const FRONT: u32 = WM_APP + 3;
 const BAR_MOVED: u32 = WM_APP + 4;
 const BAR_MEASURED: u32 = WM_APP + 5;
+const NO_WALLPAPER: u32 = WM_APP + 6;
+/// A forecast or a photo has arrived.
+const ARRIVED: u32 = WM_APP + 7;
+const GALLERY: u32 = WM_APP + 8;
 
 /// Timers. All belong to the hidden main window.
 const WAKE_NOTCH: usize = 1;
-const WAKE_MUSIC: usize = 2;
-const WAKE_FOCUS: usize = 3;
 const FRAME: usize = 4;
 const CLOCK: usize = 5;
 const NEXT_LINE: usize = 6;
@@ -61,11 +71,19 @@ const LOAD: usize = 10;
 const REFRESH: usize = 11;
 const MEASURE: usize = 12;
 const FOCUS_DONE: usize = 13;
+const PHOTO: usize = 14;
+const WAKE_GALLERY: usize = 15;
+/// One for each widget, in the order of [`Widget::ALL`].
+const WAKE_CARD: usize = 100;
+
+/// How long a photo stays, in milliseconds.
+const PHOTO_TIME: u32 = 5 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Notch,
     Widget(Widget),
+    Gallery,
 }
 
 struct Pane {
@@ -143,7 +161,7 @@ struct Card {
     pane: Pane,
     /// Without the shadow, in pixels.
     rect: RECT,
-    player: Player,
+    keep: Keep,
 }
 
 struct Shell {
@@ -152,6 +170,8 @@ struct Shell {
     settings: Settings,
     file: PathBuf,
     design: Rc<Design>,
+    /// The same for each look in [`Skin::ALL`].
+    looks: Vec<Rc<Design>>,
     /// Whether the taskbar itself is dark.
     dark: bool,
     dpi: f32,
@@ -165,6 +185,11 @@ struct Shell {
     plate: Pane,
     taskbar: Taskbar,
     cards: Vec<Card>,
+    gallery: Option<Box<gallery::Gallery>>,
+    wallpaper: Option<Wallpaper>,
+    sound: Sound,
+    /// The screen is off, or Windows saves energy.
+    resting: (bool, bool),
     /// The widget that is being moved, and where on it the pointer is.
     drag: Option<(Widget, (i32, i32))>,
     media: Media,
@@ -175,6 +200,11 @@ struct Shell {
     battery: Option<Battery>,
     meter: LoadMeter,
     load: Load,
+    pc_meter: PcMeter,
+    pc: Pc,
+    cities: Vec<CityTime>,
+    weather: Weather,
+    photos: Photos,
     loudness: Loudness,
     focus: Focus,
     cover: Cover,
@@ -204,6 +234,14 @@ pub fn running() -> Option<HWND> {
     unsafe { FindWindowW(CLASS, TITLE).ok() }
 }
 
+/// Asks the running MOCHI to show its gallery.
+pub fn show_gallery() {
+    if let Some(hwnd) = running() {
+        // SAFETY: posting a message to another window is always allowed to fail.
+        let _ = unsafe { PostMessageW(Some(hwnd), GALLERY, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 fn window(title: &str, extra: WINDOW_EX_STYLE) -> Result<HWND> {
     let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra;
     // SAFETY: the class is registered before the first call; the title outlives the call.
@@ -216,6 +254,8 @@ fn window(title: &str, extra: WINDOW_EX_STYLE) -> Result<HWND> {
 
 pub fn run() -> Result<()> {
     if running().is_some() {
+        // Starting it again is what people do when they look for it.
+        show_gallery();
         return Ok(());
     }
     // A crash must not leave the taskbar in pieces.
@@ -248,10 +288,17 @@ pub fn run() -> Result<()> {
             s.make_cards()?;
             s.place()?;
             s.refresh_cover();
+            s.refresh_wallpaper();
             Ok::<(), windows::core::Error>(())
         })
         .transpose()?;
         listen();
+        // The first start of this version shows what there is.
+        let new = with(|s| !std::mem::replace(&mut s.settings.welcomed, true));
+        if new == Some(true) {
+            with(|s| s.save());
+            gallery::open();
+        }
     }
 
     let mut message = MSG::default();
@@ -297,6 +344,10 @@ fn frame() -> bool {
     }
 }
 
+fn looks(design: &Design) -> Vec<Rc<Design>> {
+    Skin::ALL.iter().map(|skin| Rc::new(skin.design(design))).collect()
+}
+
 /// The Windows "Animation effects" setting.
 fn system_animations() -> bool {
     let mut on = BOOL(1);
@@ -339,6 +390,7 @@ impl Shell {
         Ok(Self {
             gpu: Gpu::new(&res)?,
             res,
+            looks: looks(&design),
             design: Rc::new(design),
             dark: taskbar::windows_is_dark(),
             dpi: 96.0,
@@ -349,6 +401,10 @@ impl Shell {
             plate: Pane::new(plate),
             taskbar,
             cards: Vec::new(),
+            gallery: None,
+            wallpaper: None,
+            sound: Sound::start(),
+            resting: (false, false),
             drag: None,
             media: Media::start(main, MEDIA, settings.lyrics_online, file.with_file_name("lyrics")),
             playing: None,
@@ -358,6 +414,11 @@ impl Shell {
             battery: None,
             meter: LoadMeter::default(),
             load: Load::default(),
+            pc_meter: PcMeter::default(),
+            pc: Pc::default(),
+            cities: Vec::new(),
+            weather: Weather::start(Bell::new(main, ARRIVED)),
+            photos: Photos::new(Bell::new(main, ARRIVED)),
             loudness: Loudness::default(),
             focus: Focus::default(),
             cover: Cover::default(),
@@ -371,6 +432,7 @@ impl Shell {
     fn pane(&mut self, kind: Kind) -> Option<&mut Pane> {
         match kind {
             Kind::Notch => Some(&mut self.notch_pane),
+            Kind::Gallery => self.gallery.as_mut().map(|gallery| &mut gallery.pane),
             Kind::Widget(kind) => self.cards.iter_mut().find(|c| c.kind == kind).map(|c| &mut c.pane),
         }
     }
@@ -378,6 +440,9 @@ impl Shell {
     fn kind(&self, hwnd: HWND) -> Option<Kind> {
         if hwnd == self.notch_pane.hwnd {
             return Some(Kind::Notch);
+        }
+        if self.gallery.as_ref().is_some_and(|gallery| gallery.pane.hwnd == hwnd) {
+            return Some(Kind::Gallery);
         }
         self.cards.iter().find(|card| card.pane.hwnd == hwnd).map(|card| Kind::Widget(card.kind))
     }
@@ -388,6 +453,8 @@ impl Shell {
     }
 
     fn redraw_cards(&mut self, kinds: &[Widget]) {
+        // The gallery shows samples of them.
+        self.redraw_gallery();
         self.cards.iter_mut().filter(|c| kinds.contains(&c.kind)).for_each(|card| card.pane.dirty = true);
     }
 
@@ -412,15 +479,75 @@ impl Shell {
         for kind in wanted {
             if !self.cards.iter().any(|card| card.kind == kind) {
                 let hwnd = window(&format!("MOCHI widget {}", kind.label()), WINDOW_EX_STYLE(0))?;
-                let (pane, player) = (Pane::new(hwnd), Player::default());
-                self.cards.push(Card { kind, pane, rect: RECT::default(), player });
+                let (pane, keep) = (Pane::new(hwnd), Keep::default());
+                self.cards.push(Card { kind, pane, rect: RECT::default(), keep });
             }
         }
-        if self.cards.iter().any(|card| card.kind == Widget::System) {
-            self.load = self.meter.read();
+        if self.measures() {
+            self.measure();
             set_timer(LOAD, 600);
         }
+        self.refresh_own();
+        self.refresh_sound();
         Ok(())
+    }
+
+    fn has(&self, kind: Widget) -> bool {
+        self.cards.iter().any(|card| card.kind == kind)
+    }
+
+    /// Whether anything shows readings from this PC.
+    fn measures(&self) -> bool {
+        self.gallery.is_some() || self.cards.iter().any(|card| card.kind.measures())
+    }
+
+    fn measure(&mut self) {
+        self.load = self.meter.read();
+        self.pc_meter.read(&mut self.pc);
+    }
+
+    /// Gets what the widgets with personal content need, and only for those.
+    fn refresh_own(&mut self) {
+        let city = if self.has(Widget::Weather) { self.settings.own.city.as_str() } else { "" };
+        self.weather.follow(city);
+        if self.has(Widget::Photo) {
+            if self.photos.open(&self.settings.own.photos) {
+                set_timer(PHOTO, PHOTO_TIME);
+            }
+        } else {
+            self.photos.open("");
+        }
+        if self.has(Widget::World) {
+            self.cities = pc::city_times(&self.settings.own.cities);
+        }
+    }
+
+    /// Nobody can see the desktop.
+    fn hidden(&self) -> bool {
+        self.cover.desktop || self.cover.full || self.resting.0
+    }
+
+    /// Listens to the sound of the PC only while something on the desktop moves with it.
+    fn refresh_sound(&self) {
+        let wallpaper = wallpaper::Source::read(&self.settings.wallpaper)
+            == Some(wallpaper::Source::Scene(Scene::Sound))
+            && !self.saving();
+        self.sound.want(!self.hidden() && (wallpaper || self.has(Widget::Sound)));
+    }
+
+    /// The wallpaper stands still to save energy.
+    fn saving(&self) -> bool {
+        self.resting.1 || (!self.settings.wallpaper_on_battery && self.battery.is_some_and(|b| !b.charging))
+    }
+
+    fn skin(&self, kind: Widget) -> Skin {
+        let own = self.settings.widgets.iter().find(|w| w.kind == kind).and_then(|w| w.skin);
+        own.unwrap_or(self.settings.skin)
+    }
+
+    fn look(&self, skin: Skin) -> Rc<Design> {
+        let index = Skin::ALL.iter().position(|other| *other == skin).unwrap_or(0);
+        self.looks[index].clone()
     }
 
     /// Puts the windows where they belong and shows them.
@@ -453,7 +580,7 @@ impl Shell {
         let mut order: Vec<usize> = (0..self.settings.widgets.len()).collect();
         order.sort_by_key(|index| self.settings.widgets[*index].at.is_none());
         for index in order {
-            let Placed { kind, at } = self.settings.widgets[index];
+            let Placed { kind, at, .. } = self.settings.widgets[index];
             let (w, h) = kind.size();
             let (width, height) = (px(w), px(h));
             let (x, y) = at.unwrap_or_else(|| {
@@ -527,10 +654,15 @@ impl Shell {
         self.notch.player.forget();
         (self.notch_pane.surface, self.plate.surface) = (None, None);
         for card in &mut self.cards {
-            card.player.forget();
+            card.keep.forget();
             card.pane.surface = None;
         }
         self.gpu = Gpu::new(&self.res)?;
+        if let Some(gallery) = &mut self.gallery {
+            gallery.studio.forget();
+            gallery.pane.surface = None;
+            gallery.pane.surface = Some(Surface::new(&self.gpu, gallery.pane.hwnd, gallery.pane.size)?);
+        }
         self.place()
     }
 
@@ -575,33 +707,64 @@ impl Shell {
         }
 
         // Behind a maximised window nobody sees the widgets.
-        if !self.cover.desktop && !self.cover.full {
-            let view = widgets::View {
-                now: &self.now,
-                battery: self.battery,
-                load: self.load,
-                focus: &self.focus,
-                playing: self.playing.as_ref(),
-                words: &self.words,
-                style: self.settings.style(),
-                elapsed,
-            };
-            for card in &mut self.cards {
-                let (kind, player) = (card.kind, &mut card.player);
-                let mut next = Next::Never;
-                card.pane.draw(gpu, res, &design, |canvas, touch| {
-                    next = widgets::draw(kind, canvas, res, &design, &view, player, touch);
-                })?;
-                let timer = if kind == Widget::Focus { WAKE_FOCUS } else { WAKE_MUSIC };
-                match next {
-                    Next::Frame => (card.pane.dirty, more) = (true, true),
-                    Next::After(seconds) => set_timer(timer, (seconds * 1000.0).ceil() as u32),
-                    Next::Never => {}
-                }
-            }
+        if !self.hidden() {
+            // The cards are taken out, so the rest can be shown on them.
+            let mut cards = std::mem::take(&mut self.cards);
+            let drawn = self.draw_cards(&mut cards, elapsed);
+            self.cards = cards;
+            more |= drawn?;
+        }
+        if let Some(mut gallery) = self.gallery.take() {
+            let drawn = self.draw_gallery(&mut gallery);
+            self.gallery = Some(gallery);
+            drawn?;
         }
         self.set_reach();
         self.moving = more;
+        Ok(more)
+    }
+
+    fn view(&self, elapsed: f32) -> widgets::View<'_> {
+        widgets::View {
+            now: &self.now,
+            battery: self.battery,
+            load: self.load,
+            focus: &self.focus,
+            playing: self.playing.as_ref(),
+            words: &self.words,
+            style: self.settings.style(),
+            elapsed,
+            own: &self.settings.own,
+            pc: &self.pc,
+            cities: &self.cities,
+            weather: self.weather.now(),
+            photo: self.photos.current(),
+            bands: self.sound.bands(),
+        }
+    }
+
+    fn draw_cards(&self, cards: &mut [Card], elapsed: f32) -> Result<bool> {
+        if !cards.iter().any(|card| card.pane.dirty) {
+            return Ok(false);
+        }
+        let view = self.view(elapsed);
+        let mut more = false;
+        for card in cards {
+            let (kind, keep, skin) = (card.kind, &mut card.keep, self.skin(card.kind));
+            let design = self.look(skin);
+            let mut next = Next::Never;
+            card.pane.draw(&self.gpu, &self.res, &design, |canvas, touch| {
+                next = widgets::draw(kind, skin, canvas, &self.res, &design, &view, keep, touch);
+            })?;
+            match next {
+                Next::Frame => (card.pane.dirty, more) = (true, true),
+                Next::After(seconds) => {
+                    let index = Widget::ALL.iter().position(|other| *other == kind).unwrap_or(0);
+                    set_timer(WAKE_CARD + index, (seconds * 1000.0).ceil() as u32);
+                }
+                Next::Never => {}
+            }
+        }
         Ok(more)
     }
 
@@ -631,6 +794,27 @@ impl Shell {
             self.show();
             if self.notch.mode != Mode::Open {
                 self.rest_notch();
+            }
+            self.refresh_wallpaper();
+        }
+    }
+
+    /// Starts, changes, pauses or removes the moving wallpaper.
+    fn refresh_wallpaper(&mut self) {
+        self.refresh_sound();
+        let Some(source) = wallpaper::Source::read(&self.settings.wallpaper) else {
+            self.wallpaper = None;
+            return;
+        };
+        let still = self.hidden() || self.saving();
+        let design = Design::clone(&self.design);
+        match &self.wallpaper {
+            Some(wallpaper) => wallpaper.change(|wish| {
+                (wish.source, wish.design, wish.still) = (source, design, still);
+            }),
+            None => {
+                let wish = wallpaper::Wish { source, design, still };
+                self.wallpaper = Wallpaper::start(wish, self.sound.clone(), MAIN.get(), NO_WALLPAPER).ok();
             }
         }
     }

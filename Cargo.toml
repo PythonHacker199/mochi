@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
 publish = false
@@ -17,6 +17,7 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde", "std"] }
 windows = "0.101"
 windows-numerics = "0.101"
+windows-core = "0.101"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -164,7 +164,28 @@ Windows draws the signs on the taskbar in white or black, whatever theme MOCHI h
 
 ### Widgets
 
-Cards are 156 x 156 or 328 x 156 with a gap of 16, so two small ones are as wide as a large one. Text uses `text` only (rule 3). A ring always has its number inside (rule 2). Every widget is one idea: if it needs a heading to explain it, it is too much.
+Cards are 156 x 156, 328 x 156 or 328 x 328 with a gap of 16, so two small ones are as wide as a large one. Text uses `text` only (rule 3). A ring always has its number inside (rule 2). Every widget is one idea: if it needs a heading to explain it, it is too much. An empty widget says what it is for and has one button.
+
+### Looks
+
+A look is a set of colours, a font and a panel. Widgets never ask which look they have, so every widget works in all of them. A test checks text contrast for each look in each theme.
+
+| Look | Panel | Colours | Font |
+|---|---|---|---|
+| Soft card | Rounded card with a soft shadow | Theme | Theme |
+| Glass | See-through, bright edge | White on dark | Theme |
+| No panel | None; a soft shadow behind the text | White | Theme |
+| Neon | Dark, glowing edge | Theme accent, brighter | Theme |
+| Paper | Cream sheet with a strip of tape | Ink and red | Serif |
+| Terminal | Black, thin edge | Green | Fixed width |
+
+### Live wallpapers
+
+A scene is a function of time. It keeps no earlier frames, so it can stop anywhere and looks the same in the gallery and on the desktop. Motion is slow and has no sudden flashes. Scenes are calm in the upper right, where widgets start.
+
+### Gallery window
+
+1000 x 690, smaller on small screens. The list at the side has four pages. Only the tile under the pointer or with the keyboard moves. What is in use has a thick edge **and** a tick (rule 2). Tab goes through everything, arrow keys go to the nearest tile in their direction, Enter or Space chooses, Esc closes. The same choices are in the tray menu, which screen readers can read.
 
 ## Mochi
 
@@ -182,7 +203,7 @@ Do not stretch, recolour outside a theme, remove the puff, or go below 28 px wid
 
 ## Known gaps
 
-- **Screen readers:** the controls are custom drawn and not yet exposed to Windows UI Automation. This includes the notch and the widgets; only their menus can be read. This must be solved before release, and it should weigh in the UI framework decision.
+- **Screen readers:** the controls are custom drawn and not yet exposed to Windows UI Automation. This includes the notch, the widgets and the gallery; only their menus can be read. This must be solved before release, and it should weigh in the UI framework decision.
 - **Windows high contrast themes** are not supported yet.
 - **Mica and Acrylic** are settings only. Nothing is blurred yet.
-- **Not designed yet:** text field, menu, dialog, notification and history graph.
+- **Not designed yet:** notification. Menus and the small windows for typing are the ones from Windows.

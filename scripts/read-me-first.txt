@@ -7,14 +7,20 @@ Windows may say it does not know this app, because it has no paid signature
 yet. Choose "More info", then "Run anyway" if you trust where you got it.
 
 USE
-Everything is in the small cloud near the clock. It starts among the hidden
-icons: click the arrow (^), then the cloud.
+The gallery opens on the first start. Pick a setup there, or choose the
+wallpaper, the widgets and the look one by one. Open MOCHI.exe again to see
+the gallery again.
+Everything is also in the small cloud near the clock. It starts among the
+hidden icons: click the arrow (^), then the cloud.
+ - Live wallpaper: ten scenes, or your own film or picture
  - Taskbar: Islands, Dock, Floating bar, or Windows default
  - Widgets: add, remove, resize, lock. Drag them anywhere on the desktop.
+   Right-click one to change its look or what is in it.
  - Notch: point at it to open it. It shows the music and the lyrics.
 
 CLOSE
-Click the cloud and choose "Quit MOCHI". The taskbar goes back to normal.
+Click the cloud and choose "Quit MOCHI". The taskbar and your wallpaper go
+back to normal.
 If it ever does not (for example after ending MOCHI in Task Manager), start
 MOCHI and quit it again.
 
@@ -23,6 +29,11 @@ Turn off "Start with Windows" in the menu if you used it, quit, and delete
 MOCHI.exe. Your settings are in %APPDATA%\MOCHI; delete that folder too.
 
 PRIVACY
-MOCHI has no account, no ads and no tracking. It goes online only if you turn
-on "Find lyrics online": then it sends the title and artist of the songs you
-play to lrclib.net, a free lyrics library.
+MOCHI has no account, no ads and no tracking. It goes online only for
+two things, and only after you ask for them:
+ - "Find lyrics online" sends the title and artist of the songs you play to
+   lrclib.net, a free lyrics library.
+ - The weather widget sends the city you typed to open-meteo.com.
+Bars that dance to music listen to what the speakers play while they are
+visible. The sound is never saved or sent.
+Weather data by Open-Meteo.com (CC BY 4.0).

@@ -21,6 +21,7 @@ const PIXELS: D2D1_PIXEL_FORMAT =
     D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
 
 pub struct Gpu {
+    pub(crate) d3d: ID3D11Device,
     device: IDXGIDevice,
     context: ID2D1DeviceContext,
     composer: IDCompositionDevice,
@@ -30,13 +31,13 @@ impl Gpu {
     pub fn new(res: &Resources) -> Result<Self> {
         // SAFETY: plain device creation; out pointers are to locals.
         unsafe {
-            let create = |kind| {
+            let create = |kind, extra| {
                 let mut device: Option<ID3D11Device> = None;
                 D3D11CreateDevice(
                     None::<&IDXGIAdapter>,
                     kind,
                     HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | extra,
                     None,
                     D3D11_SDK_VERSION,
                     Some(&mut device),
@@ -46,15 +47,18 @@ impl Gpu {
                 device.ok_or_else(windows::core::Error::empty)
             };
             // WARP draws on the processor; slow, but it works without a graphics driver.
-            let device: IDXGIDevice =
-                create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?.cast()?;
+            let none = D3D11_CREATE_DEVICE_FLAG(0);
+            let d3d = create(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+                .or_else(|_| create(D3D_DRIVER_TYPE_HARDWARE, none))
+                .or_else(|_| create(D3D_DRIVER_TYPE_WARP, none))?;
+            let device: IDXGIDevice = d3d.cast()?;
             let context = res
                 .d2d
                 .cast::<ID2D1Factory1>()?
                 .CreateDevice(&device)?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let composer = DCompositionCreateDevice(&device)?;
-            Ok(Self { device, context, composer })
+            Ok(Self { d3d, device, context, composer })
         }
     }
 
@@ -114,6 +118,16 @@ impl Surface {
             self.size = size;
         }
         Ok(())
+    }
+
+    /// Lets `fill` write the next frame itself, for video. Nothing is shown if
+    /// it returns false.
+    pub(crate) fn raw(&self, fill: impl FnOnce(&ID3D11Texture2D, (u32, u32)) -> Result<bool>) -> Result<()> {
+        // SAFETY: the buffer is released again before `Present`.
+        unsafe {
+            let filled = fill(&self.swap.GetBuffer(0)?, self.size)?;
+            if filled { self.swap.Present(0, DXGI_PRESENT(0)).ok() } else { Ok(()) }
+        }
     }
 
     /// Moves the picture inside the window without drawing it again. Pixels.

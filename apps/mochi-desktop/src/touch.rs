@@ -3,6 +3,10 @@
 use mochi_design::components::State;
 use mochi_paint::Rect;
 
+use crate::menu::Choice;
+use crate::studio::Page;
+use crate::widgets::Widget;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Previous,
@@ -19,6 +23,17 @@ pub enum Action {
     Line(usize),
     FocusToggle,
     FocusReset,
+    /// Tick a task, or take the tick away.
+    Task(usize),
+    /// Open one of the shortcuts.
+    Open(usize),
+    NextPhoto,
+    /// Type or choose what a widget shows.
+    Edit(Widget),
+    /// Another page of the gallery.
+    Page(Page),
+    /// Something that is also in the menu.
+    Choose(Choice),
     /// The whole closed notch.
     OpenNotch,
 }

@@ -2,9 +2,11 @@
 
 mod png;
 mod surface;
+mod video;
 
-pub use png::PngWriter;
+pub use png::{PngWriter, read_picture};
 pub use surface::{Gpu, Surface, is_lost};
+pub use video::Video;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -236,7 +238,7 @@ pub struct Canvas<'a> {
     target: &'a ID2D1RenderTarget,
     res: &'a Resources,
     brush: ID2D1SolidColorBrush,
-    font: String,
+    font: RefCell<String>,
     error: RefCell<Option<windows::core::Error>>,
 }
 
@@ -250,7 +252,7 @@ impl<'a> Canvas<'a> {
             target.SetTransform(&Matrix3x2::identity());
             brush
         };
-        Ok(Self { target, res, brush, font: design.font.clone(), error: RefCell::new(None) })
+        Ok(Self { target, res, brush, font: RefCell::new(design.font.clone()), error: RefCell::new(None) })
     }
 
     pub fn finish(self) -> Result<()> {
@@ -274,12 +276,41 @@ impl<'a> Canvas<'a> {
         unsafe { self.target.Clear(Some(&color_f(color))) };
     }
 
+    /// Uses another font for everything in `draw`.
+    pub fn lettered(&self, font: &str, draw: impl FnOnce()) {
+        let before = self.font.replace(font.to_owned());
+        draw();
+        self.font.replace(before);
+    }
+
     pub fn clipped(&self, rect: Rect, draw: impl FnOnce()) {
         // SAFETY: push and pop are paired here.
         unsafe { self.target.PushAxisAlignedClip(&rect.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         draw();
         // SAFETY: as above.
         unsafe { self.target.PopAxisAlignedClip() };
+    }
+
+    /// Like [`Self::clipped`], with round corners.
+    pub fn masked(&self, rect: Rect, radius: f32, draw: impl FnOnce()) {
+        // SAFETY: push and pop are paired; the mask outlives the layer. The struct
+        // holds its own reference to the mask, which is let go of at the end.
+        unsafe {
+            let mask = self.res.d2d.CreateRoundedRectangleGeometry(&rounded(rect, radius));
+            let Some(mask) = self.keep(mask) else { return };
+            let mut layer = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect.d2d(),
+                geometricMask: std::mem::ManuallyDrop::new(mask.cast().ok()),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                ..Default::default()
+            };
+            self.target.PushLayer(&layer, None);
+            draw();
+            self.target.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+        }
     }
 
     pub fn fill(&self, rect: Rect, radius: f32, color: Color) {
@@ -376,6 +407,10 @@ impl<'a> Canvas<'a> {
     }
 
     /// A see-through cloud. Its parts are one geometry, so overlaps do not show.
+    pub fn cloud(&self, x: f32, y: f32, w: f32, color: Color) {
+        self.keep(self.distant_cloud(x, y, w, color));
+    }
+
     fn distant_cloud(&self, x: f32, y: f32, w: f32, color: Color) -> Result<()> {
         let pill = Rect::new(x, y, w, w * 0.24);
         let puff =
@@ -405,7 +440,7 @@ impl<'a> Canvas<'a> {
 
     fn metrics(&self, text: &str, style: Text, width: f32) -> (f32, f32) {
         let mut metrics = DWRITE_TEXT_METRICS::default();
-        let Some(layout) = self.keep(self.res.layout(text, style, &self.font, width)) else {
+        let Some(layout) = self.keep(self.res.layout(text, style, &self.font.borrow(), width)) else {
             return (0.0, 0.0);
         };
         // SAFETY: `metrics` is a valid out pointer.
@@ -415,7 +450,9 @@ impl<'a> Canvas<'a> {
 
     /// One line, vertically centred in `rect` and clipped to it.
     pub fn text(&self, rect: Rect, text: &str, style: Text, color: Color, align: Align) {
-        let Some(layout) = self.keep(self.res.layout(text, style, &self.font, rect.w)) else { return };
+        let Some(layout) = self.keep(self.res.layout(text, style, &self.font.borrow(), rect.w)) else {
+            return;
+        };
         let origin = Vector2 { x: rect.x, y: rect.y + (rect.h - style.spec().line) / 2.0 };
         // SAFETY: the layout is live; called between BeginDraw and EndDraw.
         unsafe {
@@ -435,7 +472,9 @@ impl<'a> Canvas<'a> {
 
     /// Wrapped text. Returns its height.
     pub fn paragraph(&self, x: f32, y: f32, width: f32, text: &str, style: Text, color: Color) -> f32 {
-        let Some(layout) = self.keep(self.res.layout(text, style, &self.font, width)) else { return 0.0 };
+        let Some(layout) = self.keep(self.res.layout(text, style, &self.font.borrow(), width)) else {
+            return 0.0;
+        };
         // SAFETY: the layout is live; called between BeginDraw and EndDraw.
         unsafe {
             self.target.DrawTextLayout(
@@ -473,6 +512,28 @@ impl<'a> Canvas<'a> {
         self.keep(Picture::new(self.target, width, height, pixels))
     }
 
+    /// Draws once into a picture of the given size, to be shown many times.
+    pub fn snapshot(&self, size: (f32, f32), draw: impl FnOnce(&Canvas)) -> Option<Picture> {
+        let size = D2D_SIZE_F { width: size.0, height: size.1 };
+        // SAFETY: the size is a live local; begin and end are paired on the new target,
+        // which belongs to the same device as this one.
+        self.keep(unsafe {
+            let options = D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE;
+            self.target.CreateCompatibleRenderTarget(Some(&size), None, None, options).and_then(|target| {
+                let brush = target.CreateSolidColorBrush(&color_f(Color::BLACK), None)?;
+                target.BeginDraw();
+                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                target.Clear(None);
+                let font = self.font.clone();
+                let canvas =
+                    Canvas { target: &target, res: self.res, brush, font, error: RefCell::new(None) };
+                draw(&canvas);
+                canvas.finish()?;
+                target.GetBitmap().map(Picture)
+            })
+        })
+    }
+
     /// Draws a picture over `rect`, cropped to fit, with round corners.
     pub fn picture(&self, picture: &Picture, rect: Rect, radius: f32, opacity: f32) {
         let (w, h) = picture.size();
@@ -508,7 +569,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Runs `draw` with the origin moved to `(x, y)` and everything scaled.
-    fn placed(&self, x: f32, y: f32, scale: f32, draw: impl FnOnce()) {
+    pub fn placed(&self, x: f32, y: f32, scale: f32, draw: impl FnOnce()) {
         let mut before = Matrix3x2::identity();
         // SAFETY: `before` is a valid out pointer; the transform is restored below.
         unsafe {
@@ -574,6 +635,126 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+    }
+
+    /// A round patch of light that fades out towards its edge.
+    pub fn light(&self, x: f32, y: f32, radius: f32, color: Color) {
+        let stops = [(0.0, color), (0.35, color.fade(0.45)), (0.7, color.fade(0.11)), (1.0, color.fade(0.0))];
+        let stops = stops.map(|(position, color)| D2D1_GRADIENT_STOP { position, color: color_f(color) });
+        let place = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: Vector2 { x, y },
+            radiusX: radius,
+            radiusY: radius,
+            ..Default::default()
+        };
+        // SAFETY: all arguments live across the calls.
+        let brush = unsafe {
+            self.target
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .and_then(|stops| self.target.CreateRadialGradientBrush(&place, None, &stops))
+        };
+        if let Some(brush) = self.keep(brush) {
+            self.shape(&Shape::circle(x, y, radius), &brush, None);
+        }
+    }
+
+    /// Fills a shape with a gradient from one point to another.
+    pub fn gradient_shape(&self, shape: &Shape, stops: &[(f32, Color)], from: (f32, f32), to: (f32, f32)) {
+        if let Some(brush) = self.keep(self.gradient_brush(stops, from, to)) {
+            self.shape(shape, &brush, None);
+        }
+    }
+
+    /// Many upright strips with the same gradient from top to bottom, each with
+    /// its own place and opacity. Cheaper than one gradient for each.
+    pub fn gradient_strips(&self, stops: &[(f32, Color)], strips: impl Iterator<Item = (Rect, f32)>) {
+        let Some(brush) = self.keep(self.gradient_brush(stops, (0.0, 0.0), (0.0, 1.0))) else { return };
+        // SAFETY: called between BeginDraw and EndDraw with a live brush.
+        unsafe {
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            for (rect, opacity) in strips {
+                brush.SetStartPoint(Vector2 { x: 0.0, y: rect.y });
+                brush.SetEndPoint(Vector2 { x: 0.0, y: rect.bottom() });
+                brush.SetOpacity(opacity);
+                self.target.FillRectangle(&rect.d2d(), &brush);
+            }
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    /// Runs `draw`, with a soft shadow or glow behind everything it draws.
+    pub fn halo(&self, color: Color, blur: f32, draw: impl FnOnce()) {
+        let mut draw = Some(draw);
+        let mut recorded = || -> Result<()> {
+            // SAFETY: the list is closed before it is used, and the old target is
+            // put back before anything can return.
+            unsafe {
+                let context: ID2D1DeviceContext = self.target.cast()?;
+                let effect = context.CreateEffect(&CLSID_D2D1Shadow)?;
+                let list = context.CreateCommandList()?;
+                let before = context.GetTarget()?;
+                context.SetTarget(&list);
+                if let Some(draw) = draw.take() {
+                    draw();
+                }
+                context.SetTarget(&before);
+                list.Close()?;
+                effect.SetInput(0, &list, true);
+                let rgba = color_f(color);
+                let rgba: Vec<u8> =
+                    [rgba.r, rgba.g, rgba.b, rgba.a].into_iter().flat_map(f32::to_ne_bytes).collect();
+                let any = D2D1_PROPERTY_TYPE_UNKNOWN;
+                effect.SetValue(
+                    D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32,
+                    any,
+                    &blur.to_ne_bytes(),
+                )?;
+                effect.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, any, &rgba)?;
+                let mode = D2D1_INTERPOLATION_MODE_LINEAR;
+                // The recording already contains the transform of this canvas.
+                let mut transform = Matrix3x2::identity();
+                context.GetTransform(&mut transform);
+                context.SetTransform(&Matrix3x2::identity());
+                let over = D2D1_COMPOSITE_MODE_SOURCE_OVER;
+                context.DrawImage(&effect.GetOutput()?, None, None, mode, over);
+                context.DrawImage(&list, None, None, mode, over);
+                context.SetTransform(&transform);
+            }
+            Ok(())
+        };
+        if recorded().is_err()
+            && let Some(draw) = draw.take()
+        {
+            // Without effects the picture is plain, but complete.
+            draw();
+        }
+    }
+
+    /// Turns everything in `draw` around `(x, y)`, clockwise in radians.
+    pub fn turned(&self, x: f32, y: f32, angle: f32, draw: impl FnOnce()) {
+        let mut before = Matrix3x2::identity();
+        let (sin, cos) = angle.sin_cos();
+        // SAFETY: `before` is a valid out pointer; the transform is restored below.
+        unsafe {
+            self.target.GetTransform(&mut before);
+            let turn = Matrix3x2 {
+                m11: cos,
+                m12: sin,
+                m21: -sin,
+                m22: cos,
+                m31: x - x * cos + y * sin,
+                m32: y - x * sin - y * cos,
+            };
+            self.target.SetTransform(&(turn * before));
+        }
+        draw();
+        // SAFETY: as above.
+        unsafe { self.target.SetTransform(&before) };
+    }
+
+    /// Draws the outline of a shape with round ends.
+    pub fn stroke_shape(&self, shape: &Shape, width: f32, color: Color) {
+        self.shape(shape, self.paint(color), Some(width));
     }
 
     pub fn fill_shape(&self, shape: &Shape, color: Color) {
