@@ -4,6 +4,7 @@ description = "MOCHI Design: tokens, themes, mascot and component styles. No ren
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

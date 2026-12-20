@@ -239,3 +239,7 @@ Measured with 0.3 and not again since:
 ## Documentation
 
 [MOCHI Design](docs/DESIGN_SYSTEM.md)
+
+## Licence
+
+MOCHI is open source under the [MIT licence](LICENSE).
