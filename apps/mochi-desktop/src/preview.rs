@@ -774,3 +774,155 @@ pub fn write(folder: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    use super::*;
+
+    /// Songs that are not as tidy as the sample.
+    fn odd_songs() -> Vec<Arc<Lyrics>> {
+        let long = "word ".repeat(70);
+        let endless = "la".repeat(140);
+        let texts = [
+            "[00:01.00]a".to_owned(),
+            format!("[00:00.00]{long}\n[00:09.00]{endless}\n[00:09.10]x"),
+            "[00:02.00]\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{0628}\u{0643}\n\
+             [00:04.00]\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947} \u{0926}\u{0941}\u{0928}\n\
+             [00:06.00]\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}\n[00:08.00]\u{1f3b5} \u{1f469}\u{200d}\u{1f680} hey"
+                .to_owned(),
+            "[00:03.00]same\n[00:03.00]time\n[00:03.01]again\n[59:00.00]much later".to_owned(),
+            "[offset:nan]\n[00:03.00]<00:03.00>one <00:02.00>back <00:03.00>\n[00:05.00]...".to_owned(),
+        ];
+        let mut songs: Vec<_> = texts.iter().map(|text| Lyrics::parse(text, 12.0)).collect();
+        songs.push(verse::sample());
+        songs.push(verse::sample().shifted(-7.0));
+        songs.push(verse::sample().shifted(60.0));
+        songs.push(Lyrics { lines: Vec::new() });
+        songs.into_iter().map(Arc::new).collect()
+    }
+
+    /// Draws into a picture that nobody keeps.
+    fn on_canvas(name: &str, draw: impl FnOnce(&Resources, &Canvas, &Design)) {
+        // SAFETY: a test thread of its own; nothing else on it uses COM.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let res = Resources::new().expect("graphics");
+        let design = Preferences::default().resolve(true);
+        let file = std::env::temp_dir().join(format!("mochi-{name}-{}.png", std::process::id()));
+        let png = PngWriter::new().expect("graphics");
+        png.write(&res, (900, 700), 1.0, &file, |target| {
+            let canvas = Canvas::begin(target, &res, &design)?;
+            draw(&res, &canvas, &design);
+            canvas.finish()
+        })
+        .expect("draws");
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// While it opens there is less than no room for the lyrics.
+    #[test]
+    fn the_notch_opens_and_closes_with_any_song() {
+        on_canvas("notch", |res, canvas, design| {
+            let sample = Sample::new();
+            // Pictures come in different numbers per second, and some come late.
+            let paces = [[8.0; 2], [16.0; 2], [33.0; 2], [70.0; 2], [16.0, 400.0]];
+            let styles = Style::ALL.iter().flat_map(|style| [(*style, true), (*style, false)]);
+            let cases = odd_songs()
+                .into_iter()
+                .flat_map(|song| styles.clone().map(move |style| (song.clone(), style)));
+            for (number, (lyrics, (style, tall))) in cases.enumerate() {
+                let settings =
+                    Settings { lyrics_style: style_name(style), notch_tall: tall, ..Default::default() };
+                let mut playing = sample.playing.clone();
+                playing.track.duration = 0.0;
+                let words = Words::Found(lyrics);
+                // Every pace for the scrolling list, and one of them for each of the rest.
+                let list = style == Style::Flow && tall;
+                for (_, pace) in paces.iter().enumerate().filter(|(i, _)| list || *i == number % paces.len())
+                {
+                    let mut notch = Notch::settled(Mode::Closed, Tab::Home);
+                    for frame in 0..60 {
+                        // Closed at first, then it opens, and closes again half-way.
+                        let open = (2..14).contains(&frame) || frame > 20;
+                        notch.mode = if open { Mode::Open } else { Mode::Closed };
+                        let elapsed = pace[frame % 2];
+                        let view = notch::View {
+                            settings: &settings,
+                            now: &sample.now,
+                            battery: None,
+                            focus: &sample.focus,
+                            song: Some("Song"),
+                            playing: Some(&playing),
+                            words: &words,
+                            loudness: 0.7,
+                            elapsed,
+                            notice: None,
+                            volume: None,
+                            apps: &[],
+                            pocket: &Pocket::default(),
+                            load: Load { cpu: 0.2, memory: 0.5, disk: 0.8 },
+                            pc: &sample.pc,
+                            weather: &Report::Off,
+                        };
+                        notch.draw(canvas, res, design, &view, &mut Touch::default());
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn every_look_and_player_can_draw_any_song() {
+        on_canvas("verse", |res, canvas, design| {
+            let bands = bands();
+            for (number, lyrics) in odd_songs().iter().enumerate() {
+                let mut playing = verse::sample_song(0.0);
+                if number % 2 == 0 {
+                    playing.track.duration = 0.0;
+                }
+                (playing.track.title, playing.track.artist) = if number % 3 == 0 {
+                    (String::new(), String::new())
+                } else {
+                    ("T".repeat(300), "A".into())
+                };
+                for (index, look) in Look::ALL.iter().enumerate() {
+                    let player = PlayerForm::ALL[index % PlayerForm::ALL.len()];
+                    let visual = Visual::ALL[index % Visual::ALL.len()];
+                    let room = verse::Room::ALL[index % verse::Room::ALL.len()];
+                    let mix = Mix { look: *look, player, visual, room, ..Mix::default() };
+                    let (mut keep, mut lines) = (Player::default(), Lines::default());
+                    for step in 0..14 {
+                        let now =
+                            [-1.0, 0.0, 1.0, 2.0, 3.0, 3.005, 4.1, 6.5, 8.9, 9.05, 9.5, 11.9, 14.0, 4e3]
+                                [step];
+                        let show = Show {
+                            res,
+                            design,
+                            mix: &mix,
+                            playing: Some(&playing),
+                            lyrics: Some(lyrics),
+                            now,
+                            time: now as f32,
+                            volume: None,
+                            bands: &bands,
+                            still: step == 7,
+                            detail: [0.5, 1.0, 2.2][step % 3],
+                            elapsed: 16.0,
+                        };
+                        let (w, h) = look.size();
+                        let area = Rect::new(0.0, 0.0, w, h);
+                        show.words(canvas, None, area, &mut keep, &mut lines);
+                        let (w, h) = player.size();
+                        let touch = &mut Touch::default();
+                        show.player(canvas, None, Rect::new(0.0, 0.0, w, h), step == 3, &mut keep, touch);
+                        if step % 5 == 0 {
+                            let small = Rect::new(0.0, 0.0, [1536.0, 640.0, 200.0][step / 5], 360.0);
+                            show.full(canvas, small, &mut keep, &mut lines, touch);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

@@ -260,6 +260,11 @@ impl Player {
                 return Next::Never;
             }
         };
+        // While the notch opens, there can be less than no room. Whoever moves asks for
+        // the next picture, so nothing is missed.
+        if area.w < 1.0 || area.h < 1.0 || lyrics.lines.is_empty() {
+            return Next::Never;
+        }
         let playing = view.playing;
         let now = playing.position();
         let still = design.animation == 0.0;

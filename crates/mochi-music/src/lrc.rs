@@ -59,7 +59,10 @@ impl Lyrics {
                     Some(time) => times.push(time),
                     None => match tag.split_once(':') {
                         // A positive offset means the lyrics should appear sooner.
-                        Some(("offset", ms)) => offset = ms.trim().parse::<f64>().unwrap_or(0.0) / 1000.0,
+                        Some(("offset", ms)) => {
+                            let ms = ms.trim().parse::<f64>().ok().filter(|ms| ms.is_finite());
+                            offset = ms.unwrap_or(0.0) / 1000.0;
+                        }
                         _ if times.is_empty() => {}
                         // Not a tag: the line itself starts with a bracket.
                         _ => break,
