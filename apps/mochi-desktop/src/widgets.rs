@@ -346,49 +346,55 @@ pub fn notch_area(screen: (f32, f32), scale: f32) -> Rect {
     Rect::new((screen.0 - w) / 2.0, 0.0, w, h)
 }
 
-/// Finds a free place, in DIPs: columns from the right, filled from the top.
+/// Finds a free place on a sample screen, in DIPs. Below is room for a taskbar.
 pub fn free_spot(size: (f32, f32), taken: &[Rect], screen: (f32, f32)) -> (f32, f32) {
-    let (edge, below) = (24.0, 72.0);
+    let area = Rect::new(0.0, 0.0, screen.0, screen.1 - 48.0);
+    free_spot_in(size, taken, area).unwrap_or((screen.0 - 24.0 - size.0, 24.0))
+}
+
+/// Finds a free place in `area`, in DIPs: columns from the right, filled from the top.
+pub fn free_spot_in(size: (f32, f32), taken: &[Rect], area: Rect) -> Option<(f32, f32)> {
+    let edge = 24.0;
     let step = UNIT + GAP;
     let pair = step * 2.0;
-    let rows = (((screen.1 - edge - below + GAP) / step) as usize).max(1);
-    let pairs = (((screen.0 - edge * 2.0 + GAP) / pair) as usize).max(1);
-    for column in 0..pairs {
-        let left = screen.0 - edge - pair * (column + 1) as f32 + GAP;
-        for row in 0..rows {
-            for x in [left, left + step] {
-                let spot = Rect::new(x, edge + row as f32 * step, size.0, size.1);
-                let free = taken.iter().all(|other| {
-                    let both = spot.intersect(*other);
-                    both.w <= 0.5 || both.h <= 0.5
-                });
-                let inside = spot.right() <= screen.0 - edge + 0.5 && spot.bottom() <= screen.1 - edge;
-                if free && inside {
-                    return (spot.x, spot.y);
-                }
-            }
-        }
-    }
-    (screen.0 - edge - size.0, edge)
+    let rows = (((area.h - edge * 2.0 + GAP) / step) as usize).max(1);
+    let pairs = (((area.w - edge * 2.0 + GAP) / pair) as usize).max(1);
+    let spots = (0..pairs).flat_map(|column| {
+        let left = area.right() - edge - pair * (column + 1) as f32 + GAP;
+        (0..rows).flat_map(move |row| {
+            [left, left + step].map(|x| Rect::new(x, area.y + edge + row as f32 * step, size.0, size.1))
+        })
+    });
+    let free = |spot: &Rect| {
+        taken.iter().all(|other| {
+            let both = spot.intersect(*other);
+            both.w <= 0.5 || both.h <= 0.5
+        })
+    };
+    let inside = |spot: &Rect| {
+        spot.x >= area.x && spot.right() <= area.right() - edge + 0.5 && spot.bottom() <= area.bottom()
+    };
+    let mut spots = spots;
+    spots.find(|spot| free(spot) && inside(spot)).map(|spot| (spot.x, spot.y))
 }
 
 /// Moves a card to a nice place nearby: in line with another card, next to it,
-/// or at the edge of the screen. Everything is in the same unit.
-pub fn snap(card: Rect, others: &[Rect], screen: (f32, f32), gap: f32) -> (f32, f32) {
+/// or at the edge of the area. Everything is in the same unit.
+pub fn snap(card: Rect, others: &[Rect], area: Rect, gap: f32) -> (f32, f32) {
     let reach = gap * 0.75;
     let nearest = |at: f32, wanted: Vec<f32>| {
         let best = wanted.into_iter().min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
         best.filter(|best| (best - at).abs() <= reach).unwrap_or(at)
     };
     let edge = gap * 1.5;
-    let mut across = vec![edge, screen.0 - edge - card.w];
-    let mut down = vec![edge, screen.1 - edge - card.h];
+    let mut across = vec![area.x + edge, area.right() - edge - card.w];
+    let mut down = vec![area.y + edge, area.bottom() - edge - card.h];
     for o in others {
         across.extend([o.x, o.right() - card.w, o.right() + gap, o.x - gap - card.w]);
         down.extend([o.y, o.bottom() - card.h, o.bottom() + gap, o.y - gap - card.h]);
     }
-    let x = nearest(card.x, across).clamp(0.0, (screen.0 - card.w).max(0.0));
-    let y = nearest(card.y, down).clamp(0.0, (screen.1 - card.h).max(0.0));
+    let x = nearest(card.x, across).clamp(area.x, (area.right() - card.w).max(area.x));
+    let y = nearest(card.y, down).clamp(area.y, (area.bottom() - card.h).max(area.y));
     (x, y)
 }
 
@@ -745,9 +751,10 @@ mod tests {
     #[test]
     fn cards_snap_to_neighbours_and_stay_on_screen() {
         let other = Rect::new(400.0, 300.0, 156.0, 156.0);
+        let all = Rect::new(0.0, 0.0, SCREEN.0, SCREEN.1);
         let card = |x, y| Rect::new(x, y, 156.0, 156.0);
-        assert_eq!(snap(card(577.0, 306.0), &[other], SCREEN, 16.0), (572.0, 300.0));
-        assert_eq!(snap(card(800.0, 600.0), &[other], SCREEN, 16.0), (800.0, 600.0));
-        assert_eq!(snap(card(-90.0, 2000.0), &[], SCREEN, 16.0), (0.0, 804.0));
+        assert_eq!(snap(card(577.0, 306.0), &[other], all, 16.0), (572.0, 300.0));
+        assert_eq!(snap(card(800.0, 600.0), &[other], all, 16.0), (800.0, 600.0));
+        assert_eq!(snap(card(-90.0, 2000.0), &[], all, 16.0), (0.0, 804.0));
     }
 }

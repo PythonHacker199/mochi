@@ -12,27 +12,33 @@ use mochi_design::tokens::Text;
 use mochi_design::{Color, Preferences, ThemeId};
 use mochi_music::{Lyrics, Style, Track};
 use mochi_paint::{Align, Canvas, PngWriter, Rect, Resources};
-use windows::Win32::Foundation::RECT;
 use windows::core::Result;
 
 use crate::apps::Pixels;
 use crate::backdrop::{Behind, Shown};
 use crate::colors::Gradient;
+use crate::dock::{self, Dock};
 use crate::effects::Effect;
 use crate::facts::{Battery, Focus, Load, Now};
-use crate::media::{Playing, Words};
+use crate::layout::Outside;
+use crate::media::{Bell, Playing, Words};
+use crate::menu::Music;
 use crate::mixer::{App, Volume};
 use crate::notch::{self, Form, Mode, Notch, Notice, Paint, Tab};
 use crate::pc::{CityTime, Drive, PAST, Pc};
 use crate::pocket::Pocket;
 use crate::scenes::{Painter, Scene as Wallpaper};
-use crate::settings::{Own, Settings, Task};
+use crate::settings::{Own, Settings, Task, TaskbarMode};
 use crate::setups::Setup;
 use crate::skins::Skin;
 use crate::sound::{BANDS, Bands};
+use crate::studio::music::Part;
 use crate::studio::{self, Page, Stage, Studio};
 use crate::taskbar;
 use crate::touch::Touch;
+use crate::verse::players::Keep as Player;
+use crate::verse::words::Words as Lines;
+use crate::verse::{self, Form as PlayerForm, Look, Mix, Preset, Show, Visual};
 use crate::weather::{Day, Forecast, Report, Sky};
 use crate::widgets::{self, Keep, Panel, Widget};
 
@@ -374,15 +380,166 @@ fn write_effects(folder: &Path, png: &PngWriter, res: &Resources, sample: &Sampl
                 }
                 let top = h - 60.0;
                 at(0.0, top - taskbar::ABOVE, &|| {
-                    let panels = [RECT { left: 60, top: 3, right: 480, bottom: 45 }];
+                    let bar = Rect::new(0.0, taskbar::ABOVE, w, 48.0);
                     let behind: Behind = shown.behind(Rect::new(0.0, taskbar::ABOVE - top, w, h));
-                    taskbar::draw(&canvas, &design, &panels, 1.0, true, effect, Some(&behind));
+                    taskbar::draw(&canvas, &design, bar, true, effect, Some(&behind));
                 });
                 let label = Rect::new(0.0, 372.0, w, 30.0);
                 at(0.0, 0.0, &|| {
                     canvas.text(label, effect.label(), Text::Title, Color::WHITE, Align::Center)
                 });
             }
+        }
+        canvas.finish()
+    })
+}
+
+/// The players, looks, visuals and themes of MusicVerse.
+fn write_music(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
+    let design = Preferences { theme: ThemeId::CloudDark, ..Default::default() }.resolve(true);
+    let lyrics = Arc::new(verse::sample());
+    // In the middle of a line, so that every look shows how it moves.
+    let now = 9.9;
+    let mut playing = verse::sample_song(now);
+    playing.art = Some(cover());
+    let bands = bands();
+    let sheet = |name: &str, (w, h): (f32, f32), columns: usize, all: &[Mix], full: bool, alone: bool| {
+        let rows = all.len().div_ceil(columns);
+        let size = ((w * columns as f32) as u32, (h * rows as f32) as u32);
+        png.write(res, size, 1.0, &folder.join(name), |target| {
+            let canvas = Canvas::begin(target, res, &design)?;
+            for (index, mix) in all.iter().enumerate() {
+                let scene = [Wallpaper::Aurora, Wallpaper::Waves, Wallpaper::Petals][index % 3];
+                let shown = Shown::sample(&canvas, scene, &design, (w, h));
+                let show = Show {
+                    res,
+                    design: &design,
+                    mix,
+                    playing: Some(&playing),
+                    lyrics: Some(&lyrics),
+                    now,
+                    time: 7.3,
+                    volume: Some(Volume { level: 0.62, muted: false }),
+                    bands: &bands,
+                    still: false,
+                    detail: 1.0,
+                    elapsed: 16.0,
+                };
+                let (mut keep, mut lines) = (Player::default(), Lines::default());
+                let screen = Rect::new(0.0, 0.0, w, h);
+                let behind = shown.as_ref().map(|shown| shown.behind(screen));
+                let at = ((index % columns) as f32 * w, (index / columns) as f32 * h);
+                canvas.posed(0.0, 0.0, 1.0, at, || {
+                    canvas.clipped(screen, || {
+                        if full {
+                            show.full(&canvas, screen, &mut keep, &mut lines, &mut Touch::default());
+                            return;
+                        }
+                        Painter::default().draw(scene, &canvas, res, &design, (w, h), 48.4, &bands);
+                        if alone {
+                            let (pw, ph) = mix.player.size();
+                            let area = Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph);
+                            let mut touch = Touch::default();
+                            // Some only show their buttons under the pointer.
+                            if index >= PlayerForm::ALL.len() - 1 {
+                                touch.pointer = Some((w / 2.0, h / 2.0));
+                            }
+                            for _ in 0..90 {
+                                if !keep.opens(mix.player, touch.pointer.is_some()) {
+                                    break;
+                                }
+                                let hidden = Rect { x: area.x - 4000.0, ..area };
+                                show.player(&canvas, None, hidden, false, &mut keep, &mut touch);
+                            }
+                            show.player(&canvas, behind.as_ref(), area, false, &mut keep, &mut touch);
+                        } else {
+                            show.small(&canvas, behind.as_ref(), screen, &[], &mut keep, &mut lines);
+                        }
+                    });
+                });
+            }
+            canvas.finish()
+        })
+    };
+    let base = Mix::default();
+    let forms = PlayerForm::ALL.iter().filter(|form| **form != PlayerForm::None);
+    let forms = forms.chain(&[PlayerForm::Capsule, PlayerForm::Living, PlayerForm::Quiet]);
+    let forms: Vec<_> = forms.map(|form| Mix { player: *form, ..base }).collect();
+    sheet("music-players.png", (820.0, 510.0), 3, &forms, false, true)?;
+    let words = Mix { player: PlayerForm::None, ..base };
+    let looks: Vec<_> = Look::ALL.iter().map(|look| Mix { look: *look, ..words }).collect();
+    sheet("music-lyrics.png", (940.0, 480.0), 4, &looks, false, false)?;
+    let visuals = Visual::ALL.iter().filter(|visual| **visual != Visual::None);
+    let visuals: Vec<_> = visuals.map(|visual| Mix { visual: *visual, lyrics: false, ..words }).collect();
+    sheet("music-sound.png", (940.0, 300.0), 3, &visuals, false, false)?;
+    let themes: Vec<_> = Preset::ALL.iter().map(|preset| preset.mix()).collect();
+    sheet("music-themes.png", (1536.0, 864.0), 3, &themes, false, false)?;
+    let full: Vec<_> = [Preset::MidnightGlass, Preset::CosmicDrift, Preset::RetroWave, Preset::DarkAcademia]
+        .map(Preset::mix)
+        .into();
+    sheet("music-full.png", (1536.0, 960.0), 2, &full, true, false)
+}
+
+/// A plain icon: a round tile with a soft change of colour.
+fn icon(from: [f32; 3], to: [f32; 3]) -> Pixels {
+    let side = 60u32;
+    let data = (0..side * side)
+        .flat_map(|i| {
+            let (x, y) = ((i % side) as f32 / 59.0 - 0.5, (i / side) as f32 / 59.0 - 0.5);
+            let out = ((x.abs() - 0.28).max(0.0)).hypot((y.abs() - 0.28).max(0.0)) - 0.21;
+            let solid = (0.5 - out * 60.0).clamp(0.0, 1.0);
+            let ring = ((x.hypot(y) - 0.2).abs() < 0.05) as u8 as f32;
+            let part = |c: usize| {
+                let color = from[c] + (to[c] - from[c]) * (y + 0.5);
+                ((color + (255.0 - color) * ring * 0.8) * solid) as u8
+            };
+            [part(2), part(1), part(0), (solid * 255.0) as u8]
+        })
+        .collect();
+    Pixels { width: side, height: side, data }
+}
+
+/// The dock on the lower part of a screen, above the taskbar, in each theme.
+fn write_dock(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
+    let (w, h) = (760.0, 230.0);
+    let first = Preferences::default().resolve(true);
+    png.write(res, (w as u32 * 2, h as u32 * 2), 1.5, &folder.join("dock.png"), |target| {
+        let canvas = Canvas::begin(target, res, &first)?;
+        for (index, theme) in ThemeId::ALL.into_iter().enumerate() {
+            let design = Preferences { theme, ..Default::default() }.resolve(true);
+            let corner = ((index % 2) as f32 * w, (index / 2) as f32 * h);
+            let scene = [Wallpaper::Waves, Wallpaper::Aurora, Wallpaper::Petals, Wallpaper::Rain][index];
+            let shown = Shown::sample(&canvas, scene, &design, (w, h));
+            let at = |x: f32, y: f32, draw: &dyn Fn()| {
+                canvas.posed(0.0, 0.0, 1.0, (corner.0 + x, corner.1 + y), draw);
+            };
+            at(0.0, 0.0, &|| {
+                canvas.clipped(Rect::new(0.0, 0.0, w, h), || {
+                    Painter::default().draw(scene, &canvas, res, &design, (w, h), 48.4, &bands());
+                });
+                canvas.fill(Rect::new(0.0, h - 48.0, w, 48.0), 0.0, Color::rgb(30, 32, 40).fade(0.8));
+            });
+            let icons = vec![
+                ("Browser", icon([96.0, 170.0, 240.0], [60.0, 110.0, 220.0])),
+                ("Notes", icon([250.0, 206.0, 110.0], [240.0, 150.0, 80.0])),
+                ("Drawing", icon([244.0, 150.0, 180.0], [214.0, 90.0, 150.0])),
+                ("Mail", icon([120.0, 210.0, 180.0], [50.0, 150.0, 140.0])),
+                ("Photos", icon([180.0, 150.0, 240.0], [120.0, 90.0, 210.0])),
+            ];
+            let free = Rect::new(0.0, 0.0, w, h - 48.0);
+            let Some(spot) = dock::arrange(free, None, &dock::Options::default(), icons.len() + 1, 1.0)
+            else {
+                continue;
+            };
+            let window = spot.window(1.0);
+            let dock = std::cell::RefCell::new(Dock::sample(spot, icons, Bell::new(Default::default(), 0)));
+            let on = (spot.panel.x - window.x + 80.0, spot.panel.y - window.y + 30.0);
+            let behind = shown.as_ref().map(|s| s.behind(Rect::new(-window.x, -window.y, w, h)));
+            at(window.x, window.y, &|| {
+                let mut touch = Touch { pointer: Some(on), ..Default::default() };
+                let effect = Effect::Acrylic;
+                dock.borrow_mut().draw(&canvas, &design, effect, behind.as_ref(), 1.0, &mut touch);
+            });
         }
         canvas.finish()
     })
@@ -437,12 +594,11 @@ pub fn write(folder: &Path) -> Result<()> {
                 sample.notch(&canvas, &res, &design, &scene);
             });
             let top = SCREEN.1 - 48.0;
-            let panel = |left: i32, right: i32| RECT { left, top: 3, right, bottom: 45 };
-            let panels = [panel(584, 911), panel(1292, 1532)];
+            let bar = Rect::new(0.0, taskbar::ABOVE, SCREEN.0, 48.0);
             at(&canvas, 0.0, top - taskbar::ABOVE, &|| {
                 let whole = Rect::new(0.0, taskbar::ABOVE - top, SCREEN.0, SCREEN.1);
                 let behind = shown.as_ref().map(|shown| shown.behind(whole));
-                taskbar::draw(&canvas, &design, &panels, 1.0, true, Effect::Auto, behind.as_ref());
+                taskbar::draw(&canvas, &design, bar, true, Effect::Auto, behind.as_ref());
             });
             sample_buttons(&canvas, &design, top);
             canvas.finish()
@@ -481,6 +637,8 @@ pub fn write(folder: &Path) -> Result<()> {
 
     write_pages(folder, &png, &res, &sample)?;
     write_effects(folder, &png, &res, &sample)?;
+    write_dock(folder, &png, &res)?;
+    write_music(folder, &png, &res)?;
 
     // Every widget, with and without content, and a few of them in every look.
     let sheets: [(&str, &[Skin], bool); 3] = [
@@ -536,8 +694,9 @@ pub fn write(folder: &Path) -> Result<()> {
         })?;
     }
 
-    // The pages of the gallery, two in a light and two in a dark theme.
-    let pages = [Page::Setups, Page::Wallpapers, Page::Widgets, Page::Look, Page::Notch];
+    // The pages of the gallery, in a light and in a dark theme.
+    let first = [Page::Setups, Page::Wallpapers, Page::Widgets, Page::Look, Page::Taskbar, Page::Notch];
+    let pages: Vec<_> = first.into_iter().chain(Part::ALL.map(|_| Page::Music)).collect();
     for (index, page) in pages.into_iter().enumerate() {
         let theme = ThemeId::ALL[index % 2];
         let design = Preferences { theme, ..Default::default() }.resolve(true);
@@ -546,8 +705,22 @@ pub fn write(folder: &Path) -> Result<()> {
         if page == Page::Setups {
             Setup::Night.apply(&mut settings);
         }
+        if page == Page::Taskbar {
+            settings.taskbar = TaskbarMode::WithDock;
+        }
+        let outside = Outside {
+            switches: [Some(true), Some(true), Some(false), Some(true), Some(false)],
+            windows_11: true,
+            ..Default::default()
+        };
         let view = sample.view(true);
         let mut studio = Studio::default();
+        if let Some((part, _)) = index.checked_sub(first.len()).map(|index| Part::ALL[index]) {
+            studio.verse.part = part;
+            settings.verse.use_mix(Preset::ALL[index].mix());
+        }
+        let mine = vec![("My evening".to_owned(), Preset::CosmicDrift.mix())];
+        let music = Music { song: Some((true, 300)), mine, away: false };
         (studio.page, studio.focus) = (page, Some(6));
         let size = (studio::SIZE.0 as u32, studio::SIZE.1 as u32);
         png.write(&res, size, 1.5, &folder.join(format!("gallery-{index}.png")), |target| {
@@ -558,7 +731,9 @@ pub fn write(folder: &Path) -> Result<()> {
                 design: &design,
                 looks: &looks,
                 settings: &settings,
+                outside: &outside,
                 view: &view,
+                music: &music,
             };
             studio.draw(&stage, &mut Touch::default());
             canvas.finish()

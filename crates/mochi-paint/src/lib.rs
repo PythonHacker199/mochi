@@ -236,6 +236,22 @@ impl Resources {
 
     /// Lays out one line in any weight and width.
     pub fn letters(&self, text: &str, how: &Lettering) -> Result<Block> {
+        let mut block = self.wrapped(text, 10_000.0, Align::Left, how, 1.28)?;
+        // The room after the last letter would push centred text to the left.
+        block.width -= how.spacing;
+        Ok(block)
+    }
+
+    /// The same with lines that wrap at `width`. A line is `leading` times as high as
+    /// the letters.
+    pub fn wrapped(
+        &self,
+        text: &str,
+        width: f32,
+        align: Align,
+        how: &Lettering,
+        leading: f32,
+    ) -> Result<Block> {
         let family = if how.font == DEFAULT_FONT { "Segoe UI Variable Display" } else { how.font };
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -251,16 +267,18 @@ impl Resources {
                 how.size,
                 windows::core::w!("en-us"),
             )?;
-            let layout = self.dwrite.CreateTextLayout(&wide, &format, 10_000.0, 10_000.0)?;
-            layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, how.size * 1.28, how.size * 0.98)?;
+            let layout = self.dwrite.CreateTextLayout(&wide, &format, width, 10_000.0)?;
+            let (line, base) = (how.size * leading, how.size * (0.98 + (leading - 1.28) / 2.0));
+            layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, base)?;
             if how.spacing != 0.0 {
                 let range = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
                 layout.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(0.0, how.spacing, 0.0, range)?;
             }
+            if align != Align::Left {
+                layout.SetTextAlignment(alignment(align))?;
+            }
             layout.GetMetrics(&mut metrics)?;
-            // The room after the last letter would push centred text to the left.
-            let width = metrics.widthIncludingTrailingWhitespace - how.spacing;
-            Ok(Block { layout, width, height: metrics.height })
+            Ok(Block { layout, width: metrics.widthIncludingTrailingWhitespace, height: metrics.height })
         }
     }
 
@@ -353,6 +371,28 @@ impl<'a> Canvas<'a> {
             draw();
             self.target.PopLayer();
             std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+        }
+    }
+
+    /// Runs `draw` and shows all of it together, see-through as one picture.
+    pub fn faded(&self, rect: Rect, opacity: f32, draw: impl FnOnce()) {
+        if opacity >= 0.995 {
+            return draw();
+        }
+        if opacity <= 0.0 {
+            return;
+        }
+        let layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: rect.d2d(),
+            maskTransform: Matrix3x2::identity(),
+            opacity,
+            ..Default::default()
+        };
+        // SAFETY: push and pop are paired; the layer has no mask to let go of.
+        unsafe {
+            self.target.PushLayer(&layer, None);
+            draw();
+            self.target.PopLayer();
         }
     }
 

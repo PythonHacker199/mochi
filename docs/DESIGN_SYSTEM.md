@@ -10,7 +10,7 @@ The visual language of MOCHI: cute, calm and premium. This page explains the rul
 | `crates/mochi-design` | Tokens, themes, preferences, mascot, icons, component styles. No drawing, no Windows calls |
 | `crates/mochi-paint` | Draws the design system with Direct2D, on windows and into PNG files |
 | `crates/mochi-music` | Reads timed lyrics and describes how each animation moves. No drawing, no Windows calls |
-| `apps/mochi-desktop` | The notch, widgets and taskbar looks |
+| `apps/mochi-desktop` | The notch, widgets, MusicVerse, the dock and the panel behind the taskbar |
 | `apps/mochi-gallery` | Shows every colour and control |
 | `assets/mascot/*.svg` | Mochi, exported from the code. Do not edit by hand |
 
@@ -161,9 +161,13 @@ With a cover and a black notch, the backdrop is a soft mix of its colours, darke
 
 Scripts whose letters join, such as Arabic, Hindi and Bengali, move by word in every style. With Windows animation effects turned off, lines change without moving and the notch changes size at once.
 
-### Taskbar panels
+### Panel behind the taskbar
 
-Windows draws the signs on the taskbar in white or black, whatever theme MOCHI has. So the panels follow the Windows colour mode and take only a tint from the theme. A test checks at least 7:1 in all themes.
+Windows draws the signs on the taskbar in white or black, whatever theme MOCHI has. So the panel follows the Windows colour mode and takes only a tint from the theme. A test checks at least 7:1 in all themes.
+
+### MusicVerse
+
+The twenty looks of the lyrics differ in how they move and where words are, not in their colour. Words without a ground are white with a dark shadow, or dark with a light one on light wallpapers. A look that needs darkness brings a soft shade that ends without an edge. [More](MUSICVERSE.md)
 
 ### Widgets
 

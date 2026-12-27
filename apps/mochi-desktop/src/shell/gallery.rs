@@ -70,6 +70,8 @@ fn create() -> Result<()> {
         pane.surface = Some(Surface::new(&s.gpu, hwnd, pane.size)?);
         (pane.shown, pane.dirty) = (true, true);
         s.gallery = Some(Box::new(Gallery { pane, studio: Studio::default() }));
+        s.outside = Outside::read();
+        s.refresh_mine();
         s.measure();
         s.cities = pc::city_times(&s.settings.own.cities);
         set_timer(LOAD, 600);
@@ -188,6 +190,7 @@ impl Shell {
         }
         // Samples stand still, so they get no time of their own.
         let view = self.view(0.0);
+        let music = self.menu_music();
         let mut next = Next::Never;
         pane.draw(&self.gpu, &self.res, &self.design, |canvas, touch| {
             let stage = Stage {
@@ -196,7 +199,9 @@ impl Shell {
                 design: &self.design,
                 looks: &self.looks,
                 settings: &self.settings,
+                outside: &self.outside,
                 view: &view,
+                music: &music,
             };
             next = studio.draw(&stage, touch);
         })?;
@@ -210,6 +215,11 @@ impl Shell {
     pub(super) fn gallery_action(&mut self, action: Action) -> Option<Choice> {
         match action {
             Action::Page(page) => self.turn_page(page),
+            Action::Part(part) => {
+                if let Some(gallery) = &mut self.gallery {
+                    (gallery.studio.verse.part, gallery.pane.dirty) = (part, true);
+                }
+            }
             Action::Group(group) => {
                 if let Some(gallery) = &mut self.gallery {
                     (gallery.studio.group, gallery.pane.dirty) = (group, true);

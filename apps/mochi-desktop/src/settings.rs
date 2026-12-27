@@ -7,37 +7,69 @@ use mochi_music::Style;
 use serde::{Deserialize, Serialize};
 
 use crate::colors::Gradient;
+use crate::dock;
 use crate::effects::Effect;
+use crate::native::Changed;
 use crate::notch::{Form, Paint};
 use crate::pc::CITIES;
 use crate::setups::Arrangement;
 use crate::skins::Skin;
+use crate::verse;
 use crate::widgets::Widget;
 
-/// How the Windows taskbar is shaped.
+/// What MOCHI adds to the Windows taskbar. The taskbar itself always stays as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TaskbarLook {
-    /// Apps and tray on separate floating panels, with the weather button beside them.
+#[serde(rename_all = "kebab-case")]
+pub enum TaskbarMode {
     #[default]
-    Islands,
-    /// Only the apps and the tray.
-    Dock,
-    /// One floating bar.
-    Bar,
-    /// Left as Windows draws it.
-    Windows,
+    #[serde(alias = "windows")]
+    Native,
+    /// A coloured panel behind it. The looks of version 0.2 to 0.4 come here: they
+    /// cut the taskbar, which MOCHI does not do any more.
+    #[serde(alias = "islands", alias = "dock", alias = "bar")]
+    Enhanced,
+    /// MOCHI's dock beside it.
+    WithDock,
 }
 
-impl TaskbarLook {
-    pub const ALL: [Self; 4] = [Self::Islands, Self::Dock, Self::Bar, Self::Windows];
+impl TaskbarMode {
+    pub const ALL: [Self; 3] = [Self::Native, Self::Enhanced, Self::WithDock];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Islands => "Islands",
-            Self::Dock => "Dock",
-            Self::Bar => "Floating bar",
-            Self::Windows => "Windows default",
+            Self::Native => "Native taskbar only",
+            Self::Enhanced => "Native taskbar, enhanced",
+            Self::WithDock => "Native taskbar + MOCHI dock",
+        }
+    }
+}
+
+/// What a setup may do to the taskbar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SetupBar {
+    #[default]
+    Keep,
+    Enhance,
+    Dock,
+}
+
+impl SetupBar {
+    pub const ALL: [Self; 3] = [Self::Keep, Self::Enhance, Self::Dock];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "Leave it as it is",
+            Self::Enhance => "Put a matching panel behind it",
+            Self::Dock => "Show the MOCHI dock",
+        }
+    }
+
+    pub const fn mode(self) -> Option<TaskbarMode> {
+        match self {
+            Self::Keep => None,
+            Self::Enhance => Some(TaskbarMode::Enhanced),
+            Self::Dock => Some(TaskbarMode::WithDock),
         }
     }
 }
@@ -181,9 +213,12 @@ pub struct Settings {
     pub wallpaper: String,
     /// Keep it moving when the PC runs on its battery.
     pub wallpaper_on_battery: bool,
-    pub taskbar: TaskbarLook,
-    /// What the panels behind the taskbar are made of.
+    pub taskbar: TaskbarMode,
+    /// What the panel behind the taskbar and the dock are made of.
     pub bar_effect: Effect,
+    pub setup_bar: SetupBar,
+    /// No notch, no dock and no moving wallpaper.
+    pub gaming: bool,
     pub notch: bool,
     pub notch_form: Form,
     pub notch_paint: Paint,
@@ -211,7 +246,11 @@ pub struct Settings {
     pub welcomed: bool,
     // Last, because TOML wants tables after plain values.
     pub own: Own,
+    pub dock: dock::Options,
+    pub verse: verse::Options,
     pub widgets: Vec<Placed>,
+    /// The switches of Windows that MOCHI changed, to put them back.
+    pub windows_changed: Vec<Changed>,
     /// What the person had before using a setup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<Arrangement>,
@@ -223,8 +262,10 @@ impl Default for Settings {
             theme: ThemeId::default(),
             wallpaper: String::new(),
             wallpaper_on_battery: true,
-            taskbar: TaskbarLook::default(),
+            taskbar: TaskbarMode::default(),
             bar_effect: Effect::default(),
+            setup_bar: SetupBar::default(),
+            gaming: false,
             notch: true,
             notch_form: Form::default(),
             notch_paint: Paint::default(),
@@ -242,9 +283,12 @@ impl Default for Settings {
             effect: Effect::default(),
             welcomed: false,
             own: Own::default(),
+            dock: dock::Options::default(),
+            verse: verse::Options::default(),
             widgets: [Widget::Today, Widget::Clock, Widget::Calendar, Widget::System, Widget::Mochi]
                 .map(Placed::new)
                 .into(),
+            windows_changed: Vec::new(),
             before: None,
         }
     }
@@ -265,6 +309,8 @@ impl Settings {
             Self::default()
         });
         settings.own.tame();
+        settings.dock.items.truncate(dock::MOST);
+        settings.verse.tame();
         // Each widget exists once.
         let mut seen = Vec::new();
         settings.widgets.retain(|w| {
@@ -299,6 +345,7 @@ pub fn file() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::Switch;
 
     #[test]
     fn settings_survive_a_round_trip_and_a_broken_file_is_kept() {
@@ -306,8 +353,19 @@ mod tests {
         let file = folder.join("desktop.toml");
         let settings = Settings {
             theme: ThemeId::Noir,
-            taskbar: TaskbarLook::Dock,
+            taskbar: TaskbarMode::WithDock,
             bar_effect: Effect::Glass,
+            setup_bar: SetupBar::Enhance,
+            dock: dock::Options {
+                place: dock::Place::Custom,
+                at: Some((-300, 12)),
+                items: vec![r"C:\Tools\it's odd.lnk".into()],
+                ..Default::default()
+            },
+            windows_changed: vec![
+                Changed { switch: Switch::Centred, before: None, now: 0 },
+                Changed { switch: Switch::Dark, before: Some(1), now: 0 },
+            ],
             notch_form: Form::Island,
             notch_paint: Paint::Vivid,
             notch_colors: Gradient::Aurora,
@@ -350,6 +408,16 @@ mod tests {
             (old.skin, old.before.map(|b| (b.theme, b.effect))),
             (Skin::Neon, Some((ThemeId::Noir, Effect::Auto)))
         );
+        // Versions 0.2 to 0.4 cut the taskbar. Their looks become the panel behind it.
+        for (look, mode) in [
+            ("islands", TaskbarMode::Enhanced),
+            ("dock", TaskbarMode::Enhanced),
+            ("bar", TaskbarMode::Enhanced),
+            ("windows", TaskbarMode::Native),
+        ] {
+            std::fs::write(&file, format!("taskbar = \"{look}\"")).expect("writes");
+            assert_eq!(Settings::load(&file).taskbar, mode, "{look}");
+        }
         let odd = "[own]\nevent_day = [2027, 13, 1]\ncities = [\"Atlantis\", \"Tokyo\"]";
         std::fs::write(&file, odd).expect("writes");
         let own = Settings::load(&file).own;
@@ -373,6 +441,13 @@ mod tests {
     #[test]
     fn nothing_is_asked_online_until_someone_agrees() {
         assert!(Settings::default().own.city.is_empty());
+    }
+
+    #[test]
+    fn the_dock_is_off_and_the_taskbar_untouched_until_someone_wants_it() {
+        let fresh = Settings::default();
+        assert_eq!((fresh.taskbar, fresh.setup_bar), (TaskbarMode::Native, SetupBar::Keep));
+        assert!(!fresh.gaming && fresh.windows_changed.is_empty());
     }
 
     #[test]

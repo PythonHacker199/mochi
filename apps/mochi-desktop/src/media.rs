@@ -12,6 +12,7 @@ use mochi_music::{Found, Lyrics, Track};
 use windows::Foundation::{TypedEventHandler, Uri};
 use windows::Graphics::Imaging::*;
 use windows::Media::Control::*;
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Web::Http::HttpClient;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -30,6 +31,9 @@ pub struct Playing {
     pub track: Track,
     pub playing: bool,
     pub can_seek: bool,
+    /// In any order, and whether songs come again. `None` if the player has no such switch.
+    pub shuffle: Option<bool>,
+    pub repeat: Option<Repeat>,
     pub art: Option<Arc<Pixels>>,
     position: f64,
     measured: Instant,
@@ -37,7 +41,16 @@ pub struct Playing {
 
 impl Playing {
     pub fn new(track: Track, playing: bool, position: f64) -> Self {
-        Self { track, playing, can_seek: true, art: None, position, measured: Instant::now() }
+        Self {
+            track,
+            playing,
+            can_seek: true,
+            shuffle: None,
+            repeat: None,
+            art: None,
+            position,
+            measured: Instant::now(),
+        }
     }
 
     /// Seconds into the song, right now.
@@ -45,6 +58,23 @@ impl Playing {
         let moved = if self.playing { self.measured.elapsed().as_secs_f64() } else { 0.0 };
         let position = self.position + moved;
         if self.track.duration > 0.0 { position.min(self.track.duration) } else { position }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    Off,
+    One,
+    All,
+}
+
+impl Repeat {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
     }
 }
 
@@ -66,6 +96,8 @@ pub enum Command {
     Next,
     Previous,
     Seek(f64),
+    Shuffle(bool),
+    Repeat(Repeat),
 }
 
 enum Signal {
@@ -268,8 +300,21 @@ fn read(session: &Session) -> Result<Playing> {
         album: names.AlbumTitle()?.to_string_lossy(),
         duration: timeline.EndTime()?.duration as f64 / TICKS,
     };
-    let can_seek = info.Controls()?.IsPlaybackPositionEnabled()?;
-    Ok(Playing { can_seek, ..Playing::new(track, playing, position) })
+    let controls = info.Controls()?;
+    let can_seek = controls.IsPlaybackPositionEnabled()?;
+    // Many players do not say; then there is no button for it.
+    let shuffle = info.IsShuffleActive().and_then(|on| on.Value()).ok();
+    let repeat = info.AutoRepeatMode().and_then(|mode| mode.Value()).ok().map(|mode| match mode {
+        MediaPlaybackAutoRepeatMode::Track => Repeat::One,
+        MediaPlaybackAutoRepeatMode::List => Repeat::All,
+        _ => Repeat::Off,
+    });
+    Ok(Playing {
+        can_seek,
+        shuffle: shuffle.filter(|_| controls.IsShuffleEnabled().unwrap_or(false)),
+        repeat: repeat.filter(|_| controls.IsRepeatEnabled().unwrap_or(false)),
+        ..Playing::new(track, playing, position)
+    })
 }
 
 /// Seconds since a Windows time stamp, which counts from 1601.
@@ -284,6 +329,12 @@ fn carry_out(session: &Session, command: Command) -> Result<bool> {
         Command::PlayPause => session.TryTogglePlayPauseAsync()?,
         Command::Next => session.TrySkipNextAsync()?,
         Command::Previous => session.TrySkipPreviousAsync()?,
+        Command::Shuffle(on) => session.TryChangeShuffleActiveAsync(on)?,
+        Command::Repeat(how) => session.TryChangeAutoRepeatModeAsync(match how {
+            Repeat::Off => MediaPlaybackAutoRepeatMode::None,
+            Repeat::One => MediaPlaybackAutoRepeatMode::Track,
+            Repeat::All => MediaPlaybackAutoRepeatMode::List,
+        })?,
         Command::Seek(to) => session.TryChangePlaybackPositionAsync((to * TICKS) as i64)?,
     }
     .join()
@@ -318,14 +369,20 @@ fn cover(session: &Session) -> Result<Pixels> {
     Ok(Pixels { width, height, data })
 }
 
-/// A person's own `Artist - Title.lrc`. It comes first and needs no connection.
-fn own_lyrics(folder: &Path, track: &Track) -> Option<Lyrics> {
+/// Where a person's own lyrics for a song are: `Artist - Title.lrc`.
+pub fn lyrics_file(folder: &Path, track: &Track) -> PathBuf {
     // Names come from outside, so nothing in them may lead to another folder.
     let name: String = format!("{} - {}.lrc", track.artist, track.title)
         .chars()
         .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
         .collect();
-    let lyrics = Lyrics::parse(&std::fs::read_to_string(folder.join(name)).ok()?, track.duration);
+    folder.join(name)
+}
+
+/// They come first and need no connection.
+fn own_lyrics(folder: &Path, track: &Track) -> Option<Lyrics> {
+    let text = std::fs::read_to_string(lyrics_file(folder, track)).ok()?;
+    let lyrics = Lyrics::parse(&text, track.duration);
     (!lyrics.lines.is_empty()).then_some(lyrics)
 }
 

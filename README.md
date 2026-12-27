@@ -2,7 +2,7 @@
 
 Make your desktop feel like yours.
 
-MOCHI is a small desktop companion for Windows 11, written in Rust. It brings **live wallpapers** behind your icons, **42 widgets** in **six looks** and **four materials**, a **notch** with music, moving lyrics, sound, a file shelf and a timer, and another shape for the **real Windows taskbar**. There is no second dock and no second desktop.
+MOCHI is a small desktop companion for Windows 11, written in Rust. It brings **live wallpapers** behind your icons, **42 widgets** in **six looks** and **four materials**, a **notch** with music, moving lyrics, sound, a file shelf and a timer, and **MusicVerse**: a player and large lyrics on the desktop. The **Windows taskbar stays exactly as it is**; a panel behind it or a small dock above it are extras you can switch on.
 
 ![MOCHI on the desktop](docs/images/desktop-cloud-light.png)
 
@@ -18,7 +18,7 @@ Windows may warn that it does not know the app, because the file has no paid sig
 
 ![The gallery with nine setups](docs/images/gallery-setups.png)
 
-A setup changes wallpaper, widgets, look, theme and taskbar with one click. Your notes, lists and other content stay. **Back to my own setup** returns to what you had made yourself.
+A setup changes wallpaper, widgets, look and theme with one click. It leaves the taskbar alone unless you allow more on the **Taskbar** page. Your notes, lists and other content stay. **Back to my own setup** returns to what you had made yourself.
 
 | Setup | What you get |
 |---|---|
@@ -69,18 +69,36 @@ Ten scenes drawn by MOCHI, or your own film (`mp4`, `m4v`, `mov`, `wmv`, `avi`, 
 
 It works with whatever Windows says is playing: the Spotify app, YouTube Music in a browser, and most other players. There is no login.
 
+### MusicVerse
+
+![The fifteen themes of MusicVerse](docs/images/music-themes.jpg)
+
+A player and large lyrics on the desktop. It is off at first: choose a theme on the **MusicVerse** page of the gallery or in the menu of the cloud. It comes when a song starts and leaves when the music stops.
+
+![Twenty looks of the lyrics](docs/images/music-lyrics.jpg)
+
+- **Seven players**, from a glass card to a single quiet line, and one that **fills the screen** (Escape closes it).
+- **Twenty looks of the lyrics** that move in different ways, and **ten shapes that move with the sound**.
+- Combine everything freely: place, colours, font, material, size, movement. Save it as your own theme, or give the file to a friend.
+- **Ctrl + Alt + M** hides it at once and brings it back.
+- Lyrics too early or too late? Move them by 0.1 seconds, take a file of your own, edit them, or tap along with the song to set the time of each line.
+- It never covers the taskbar, the notch or your widgets, never takes the keyboard, lets clicks through the lyrics, and is gone in full-screen games and films.
+
+![The MusicVerse page of the gallery](docs/images/gallery-music.png)
+
+More about it: [MusicVerse](docs/MUSICVERSE.md)
+
 ### Taskbar
 
-| Look | What you see |
+![The Taskbar page of the gallery](docs/images/gallery-taskbar.png)
+
+| Choice | What MOCHI adds |
 |---|---|
-| Islands | Weather, apps and tray on separate floating panels |
-| Dock | Only the apps and the tray |
-| Floating bar | One rounded bar |
-| Windows default | No change |
+| **Native taskbar only** (at first) | Nothing |
+| **Native taskbar, enhanced** | A panel of colour behind it: Clear, Glass, Acrylic or Opaque |
+| **Native taskbar + MOCHI dock** | A small dock for your own apps, folders and files, beside the taskbar and never on it |
 
-The panels can be **Clear**, **Glass**, **Acrylic** or **Opaque**.
-
-All buttons, previews and menus stay the ones from Windows. Your Windows settings are not changed, and the normal shape comes back when MOCHI quits. If MOCHI was ended by force in Task Manager, start and quit it again, or run `MOCHI.exe --reset`.
+MOCHI does not change, cut or cover the taskbar in any of them, so nothing has to be repaired if MOCHI is ended by force. The page also has five switches of Windows itself, such as **Hide automatically**. They change Windows only when you click them, and MOCHI remembers how they were: **Put back what MOCHI changed** restores them, and so does `MOCHI.exe --reset`.
 
 ### Widgets
 
@@ -114,17 +132,17 @@ No account, no ads, no tracking. MOCHI goes online for two things, and only afte
 
 The **Copied** page of the notch remembers nothing until you turn it on. Then it keeps the last texts in memory only, leaves out what password managers mark as private, and forgets everything when you turn it off or quit.
 
-Dancing bars listen to what the speakers play, only while they are visible. The sound is turned into bar heights at once and never saved or sent.
+Dancing bars listen to what the speakers play, only while they are visible. MusicVerse does so only after you switch on **Move with the real sound**. The sound is turned into bar heights at once and never saved or sent.
 
 ### Limits
 
 - Web pages, animated GIFs and shader files do not work as wallpapers, and Rainmeter skin files cannot be opened. MOCHI's scenes, widgets and looks are its own.
 - Use films up to 4K. Graphics cards cannot decode larger `mp4` films, so the processor has to: a film of 4500 x 3000 needed a whole core and 1.8 GB of memory.
-- Wallpapers are made for several screens, but this has only been tested with one.
-- The taskbar is changed from outside. Loading code into Explorer would allow more, such as larger icons, but it can crash Explorer, so MOCHI does not do it.
-- Programs that also change the taskbar, such as TranslucentTB, can run at the same time. They change its colour, MOCHI changes its shape.
-- Without such a program, Windows lays its own tint over the panels behind the taskbar, so Clear and Glass look less clear there than on widgets.
-- Only a taskbar at the bottom of the main screen is shaped. The notch and widgets are on the main screen too.
+- MOCHI is made for several screens, but this has only been tested with one.
+- The shapes **Islands**, **Dock** and **Floating bar** of version 0.4 are gone. They cut the window of the taskbar, which could stay cut after a crash. Other icons or spacing inside the taskbar would need code inside Explorer, so MOCHI does not offer them.
+- How much of the panel behind the taskbar you see depends on the tint of Windows. With **Transparency effects** off, little or nothing of it shows. Programs such as TranslucentTB can run at the same time.
+- The panel lies only behind the taskbar of the main screen. The notch and widgets are on the main screen too.
+- Shuffle, repeat and moving within a song are only there if the music app offers them to Windows.
 - Most lyrics only say when a line starts. MOCHI estimates the timing of the words inside it.
 - Glass and Acrylic show the blurred wallpaper, not other windows or desktop icons. Behind a moving wallpaper they show one moment of it, because blurring every frame would cost too much.
 - The sound page needs speakers or headphones. Apps that use a device of their own, such as some music programs, are not in its list.
@@ -172,7 +190,7 @@ After changing the mascot, export it again:
 cargo run --release -p mochi-gallery -- --export-mascot assets/mascot
 ```
 
-To draw the gallery, wallpapers, widgets, notch, taskbar panels and icons into PNG files without touching your desktop:
+To draw the gallery, wallpapers, widgets, notch, MusicVerse, taskbar panels and icons into PNG files without touching your desktop:
 
 ```powershell
 cargo run -p mochi-desktop -- --preview review
@@ -198,6 +216,8 @@ target-dir = "C:/path/outside/onedrive/mochi"
 ```
 
 ## Measured
+
+MusicVerse was measured on its own: see [its page](docs/MUSICVERSE.md#speed). The numbers below are from version 0.4.
 
 Release builds, 20 December 2026, one Windows 11 PC with Intel graphics at 125% scaling.
 
@@ -238,7 +258,9 @@ Measured with 0.3 and not again since:
 
 ## Documentation
 
-[MOCHI Design](docs/DESIGN_SYSTEM.md)
+- [MOCHI Design](docs/DESIGN_SYSTEM.md)
+- [MusicVerse](docs/MUSICVERSE.md)
+- [MOCHI 2.0: audit and roadmap](docs/MOCHI_2_PLAN.md)
 
 ## Licence
 

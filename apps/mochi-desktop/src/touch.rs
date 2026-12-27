@@ -6,6 +6,7 @@ use mochi_paint::Rect;
 use crate::menu::Choice;
 use crate::notch::Tab;
 use crate::studio::Page;
+use crate::studio::music::Part;
 use crate::widgets::{Group, Widget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,9 @@ pub enum Action {
     Previous,
     PlayPause,
     Next,
+    /// Play in any order, and again.
+    Shuffle,
+    Repeat,
     NextStyle,
     /// Switch between one line and the whole list of lyrics.
     Taller,
@@ -44,10 +48,15 @@ pub enum Action {
     /// Open one of the shortcuts.
     Open(usize),
     NextPhoto,
+    /// Open something in the dock, or put something in it.
+    Dock(usize),
+    DockAdd,
     /// Type or choose what a widget shows.
     Edit(Widget),
     /// Another page of the gallery.
     Page(Page),
+    /// Another part of the page about music.
+    Part(Part),
     /// Other widgets in the gallery.
     Group(Group),
     /// Something that is also in the menu.

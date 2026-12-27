@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effects::Effect;
 use crate::scenes::Scene;
-use crate::settings::{Placed, Settings, TaskbarLook};
+use crate::settings::{Placed, Settings, TaskbarMode};
 use crate::skins::Skin;
 use crate::widgets::Widget;
 
@@ -26,7 +26,9 @@ pub enum Setup {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Arrangement {
     pub theme: ThemeId,
-    pub taskbar: TaskbarLook,
+    /// Missing if the setup left the taskbar alone, and then going back does too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taskbar: Option<TaskbarMode>,
     pub wallpaper: String,
     pub skin: Skin,
     /// Not known before version 0.4.
@@ -41,7 +43,7 @@ impl Arrangement {
     pub fn of(settings: &Settings) -> Self {
         Self {
             theme: settings.theme,
-            taskbar: settings.taskbar,
+            taskbar: Some(settings.taskbar),
             wallpaper: settings.wallpaper.clone(),
             skin: settings.skin,
             effect: settings.effect,
@@ -52,17 +54,20 @@ impl Arrangement {
 
     fn apply(self, settings: &mut Settings) {
         settings.theme = self.theme;
-        settings.taskbar = self.taskbar;
+        // The taskbar is only touched if the person allows it.
+        if let Some(mode) = self.taskbar {
+            (settings.taskbar, settings.bar_effect) = (mode, self.bar_effect);
+        }
         settings.wallpaper = self.wallpaper;
         settings.skin = self.skin;
-        (settings.effect, settings.bar_effect) = (self.effect, self.bar_effect);
+        settings.effect = self.effect;
         settings.widgets = self.widgets;
     }
 
-    /// The same, apart from where the widgets are.
+    /// The same, apart from where the widgets are and what is at the taskbar.
     fn resembles(&self, other: &Self) -> bool {
         let widgets = |a: &Self| a.widgets.iter().map(|w| (w.kind, w.skin, w.effect)).collect::<Vec<_>>();
-        let look = |a: &Self| (a.theme, a.taskbar, a.skin, a.effect, a.bar_effect);
+        let look = |a: &Self| (a.theme, a.skin, a.effect);
         look(self) == look(other) && self.wallpaper == other.wallpaper && widgets(self) == widgets(other)
     }
 }
@@ -110,56 +115,44 @@ impl Setup {
 
     pub fn arrangement(self) -> Arrangement {
         use Widget::*;
-        let (theme, taskbar, scene, skin, widgets): (_, _, _, _, &[Widget]) = match self {
+        let (theme, scene, skin, widgets): (_, _, _, &[Widget]) = match self {
             Self::Mochi => (
                 ThemeId::CloudLight,
-                TaskbarLook::Islands,
                 Scene::Clouds,
                 Skin::Card,
                 &[Today, Clock, Calendar, Weather, Music, Mochi],
             ),
-            Self::Calm => (ThemeId::CottonCandy, TaskbarLook::Dock, Scene::Waves, Skin::Bare, &[Words, Kind]),
+            Self::Calm => (ThemeId::CottonCandy, Scene::Waves, Skin::Bare, &[Words, Kind]),
             Self::Neon => (
                 ThemeId::CloudDark,
-                TaskbarLook::Islands,
                 Scene::Rain,
                 Skin::Neon,
                 &[Today, Music, Sound, System, Network, Battery, Clock],
             ),
             Self::Study => (
                 ThemeId::CottonCandy,
-                TaskbarLook::Islands,
                 Scene::Petals,
                 Skin::Paper,
                 &[Tasks, Focus, Calendar, Note, Kind, Shortcuts],
             ),
             Self::Control => (
                 ThemeId::Noir,
-                TaskbarLook::Bar,
                 Scene::Code,
                 Skin::Terminal,
                 &[Today, ThisPc, Processor, Network, Drives, System, World],
             ),
             Self::Night => (
                 ThemeId::CloudDark,
-                TaskbarLook::Islands,
                 Scene::Aurora,
                 Skin::Glass,
                 &[Today, Moon, Countdown, Weather, Music, Progress],
             ),
-            Self::Glass => (
-                ThemeId::CloudLight,
-                TaskbarLook::Islands,
-                Scene::Waves,
-                Skin::Card,
-                &[Flip, Rings, Orbit, Week, Hive, Arch],
-            ),
-            Self::Poster => {
-                (ThemeId::Noir, TaskbarLook::Dock, Scene::Snow, Skin::Bare, &[Slim, Stack, BigDay, Links])
+            Self::Glass => {
+                (ThemeId::CloudLight, Scene::Waves, Skin::Card, &[Flip, Rings, Orbit, Week, Hive, Arch])
             }
+            Self::Poster => (ThemeId::Noir, Scene::Snow, Skin::Bare, &[Slim, Stack, BigDay, Links]),
             Self::Dream => (
                 ThemeId::CottonCandy,
-                TaskbarLook::Islands,
                 Scene::Fireflies,
                 Skin::Glass,
                 &[Colour, Album, YearDots, Sidebar, Ticks],
@@ -175,7 +168,7 @@ impl Setup {
             effect,
             bar_effect,
             theme,
-            taskbar,
+            taskbar: None,
             wallpaper: scene.slug().to_owned(),
             skin,
             widgets: widgets.iter().copied().map(Placed::new).collect(),
@@ -188,7 +181,14 @@ impl Setup {
         if !Self::ALL.iter().any(|setup| setup.arrangement().resembles(&now)) {
             settings.before = Some(now);
         }
-        self.arrangement().apply(settings);
+        let wanted = settings.setup_bar.mode();
+        if let Some(before) = &mut settings.before
+            && wanted.is_none()
+            && settings.taskbar == before.taskbar.unwrap_or(settings.taskbar)
+        {
+            before.taskbar = None;
+        }
+        Arrangement { taskbar: wanted, ..self.arrangement() }.apply(settings);
     }
 
     pub fn is_used(self, settings: &Settings) -> bool {
@@ -206,26 +206,45 @@ pub fn undo(settings: &mut Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::SetupBar;
     use crate::widgets::{free_spot, notch_area};
     use mochi_paint::Rect;
 
     #[test]
     fn going_back_returns_the_own_arrangement_even_after_several_setups() {
-        let mut settings = Settings::default();
-        settings.widgets[0].at = Some((7, 9));
-        settings.own.note = "mine".into();
-        let mine = settings.clone();
-        for setup in Setup::ALL {
-            setup.apply(&mut settings);
-            assert!(setup.is_used(&settings));
-            // Places are filled in when the widgets are shown.
-            settings.widgets.iter_mut().for_each(|w| w.at = Some((1, 2)));
+        for (bar, mode) in [
+            (SetupBar::Keep, TaskbarMode::Native),
+            (SetupBar::Enhance, TaskbarMode::Enhanced),
+            (SetupBar::Dock, TaskbarMode::WithDock),
+        ] {
+            let mut settings = Settings { setup_bar: bar, bar_effect: Effect::Opaque, ..Default::default() };
+            settings.widgets[0].at = Some((7, 9));
+            settings.own.note = "mine".into();
+            let mine = settings.clone();
+            for setup in Setup::ALL {
+                setup.apply(&mut settings);
+                assert!(setup.is_used(&settings));
+                assert_eq!(settings.taskbar, mode, "{bar:?}");
+                // Places are filled in when the widgets are shown.
+                settings.widgets.iter_mut().for_each(|w| w.at = Some((1, 2)));
+            }
+            assert_eq!(settings.own.note, "mine");
+            undo(&mut settings);
+            assert_eq!(settings, mine);
+            undo(&mut settings);
+            assert_eq!(settings, mine, "a second time changes nothing");
         }
-        assert_eq!(settings.own.note, "mine");
+    }
+
+    #[test]
+    fn a_setup_and_the_way_back_leave_the_taskbar_alone_unless_allowed() {
+        let mut settings = Settings { taskbar: TaskbarMode::WithDock, ..Default::default() };
+        Setup::Neon.apply(&mut settings);
+        assert_eq!(settings.taskbar, TaskbarMode::WithDock);
+        // Chosen by hand later, so going back must not undo it.
+        settings.taskbar = TaskbarMode::Enhanced;
         undo(&mut settings);
-        assert_eq!(settings, mine);
-        undo(&mut settings);
-        assert_eq!(settings, mine, "a second time changes nothing");
+        assert_eq!(settings.taskbar, TaskbarMode::Enhanced);
     }
 
     #[test]

@@ -40,6 +40,11 @@ pub enum Icon {
     Clock,
     Copy,
     Bolt,
+    Taskbar,
+    Shuffle,
+    Repeat,
+    /// Fill the screen.
+    Expand,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +70,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Shape {
 }
 
 impl Icon {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 35] = [
         Self::Cloud,
         Self::Palette,
         Self::Text,
@@ -97,6 +102,10 @@ impl Icon {
         Self::Clock,
         Self::Copy,
         Self::Bolt,
+        Self::Taskbar,
+        Self::Shuffle,
+        Self::Repeat,
+        Self::Expand,
     ];
 
     pub fn strokes(self) -> Vec<Stroke> {
@@ -269,6 +278,48 @@ impl Icon {
             Self::Previous => vec![
                 tinted(Shape::Path(Path::start(18.5, 6.4).to(9.5, 12.0).to(18.5, 17.6).close())),
                 line(Path::start(6.0, 6.0).to(6.0, 18.0)),
+            ],
+            Self::Shuffle => vec![
+                line(
+                    Path::start(4.0, 7.0)
+                        .to(7.4, 7.0)
+                        .curve((11.4, 7.0), (12.2, 17.0), (16.2, 17.0))
+                        .to(20.0, 17.0),
+                ),
+                line(
+                    Path::start(4.0, 17.0)
+                        .to(7.4, 17.0)
+                        .curve((11.4, 17.0), (12.2, 7.0), (16.2, 7.0))
+                        .to(20.0, 7.0),
+                ),
+                line(Path::start(17.4, 4.4).to(20.0, 7.0).to(17.4, 9.6)),
+                line(Path::start(17.4, 14.4).to(20.0, 17.0).to(17.4, 19.6)),
+            ],
+            Self::Repeat => vec![
+                line(
+                    Path::start(4.5, 12.0)
+                        .to(4.5, 10.0)
+                        .curve((4.5, 8.0), (5.8, 6.8), (7.8, 6.8))
+                        .to(19.5, 6.8),
+                ),
+                line(Path::start(17.0, 4.2).to(19.6, 6.8).to(17.0, 9.4)),
+                line(
+                    Path::start(19.5, 12.0)
+                        .to(19.5, 14.0)
+                        .curve((19.5, 16.0), (18.2, 17.2), (16.2, 17.2))
+                        .to(4.5, 17.2),
+                ),
+                line(Path::start(7.0, 14.6).to(4.4, 17.2).to(7.0, 19.8)),
+            ],
+            Self::Expand => vec![
+                line(Path::start(14.0, 4.5).to(19.5, 4.5).to(19.5, 10.0)),
+                line(Path::start(10.0, 19.5).to(4.5, 19.5).to(4.5, 14.0)),
+                line(Path::start(19.0, 5.0).to(13.8, 10.2)),
+                line(Path::start(5.0, 19.0).to(10.2, 13.8)),
+            ],
+            Self::Taskbar => vec![
+                Stroke { shape: rect(3.0, 4.5, 18.0, 15.0, 3.0), tint: false },
+                tinted(rect(6.0, 14.0, 12.0, 2.8, 1.2)),
             ],
             Self::Grid => vec![
                 tinted(rect(4.0, 4.0, 6.4, 6.4, 2.0)),

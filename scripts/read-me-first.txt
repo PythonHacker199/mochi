@@ -13,7 +13,10 @@ the gallery again.
 Everything is also in the small cloud near the clock. It starts among the
 hidden icons: click the arrow (^), then the cloud.
  - Live wallpaper: ten scenes, or your own film or picture
- - Taskbar: Islands, Dock, Floating bar, or Windows default
+ - Taskbar: it stays the one of Windows. You can add a panel of colour
+   behind it, or a small dock for your own apps.
+ - MusicVerse: a player and large lyrics on the desktop while music plays.
+   Choose a theme on its page. Ctrl + Alt + M hides it and brings it back.
  - Widgets: add, remove, resize, lock. Drag them anywhere on the desktop.
    Right-click one to change its look or what is in it.
    Choose Clear, Glass, Acrylic or Opaque for widgets and the taskbar.
@@ -23,13 +26,12 @@ hidden icons: click the arrow (^), then the cloud.
    Shape and colours are on the Notch page of the gallery.
 
 CLOSE
-Click the cloud and choose "Quit MOCHI". The taskbar and your wallpaper go
-back to normal.
-If it ever does not (for example after ending MOCHI in Task Manager), start
-MOCHI and quit it again.
+Click the cloud and choose "Quit MOCHI". Your wallpaper goes back to normal.
+The taskbar was never changed.
 
 REMOVE
-Turn off "Start with Windows" in the menu if you used it, quit, and delete
+If you used the Windows switches on the Taskbar page, put them back there
+first. Turn off "Start with Windows" in the menu if you used it, quit, and delete
 MOCHI.exe. Your settings are in %APPDATA%\MOCHI; delete that folder too.
 
 PRIVACY
@@ -41,5 +43,6 @@ two things, and only after you ask for them:
 The notch can remember the last texts you copied. This is off until you turn
 it on, stays in memory only and is gone when MOCHI quits.
 Bars that dance to music listen to what the speakers play while they are
-visible. The sound is never saved or sent.
+visible. MusicVerse does so only after you switch it on. The sound is never
+saved or sent.
 Weather data by Open-Meteo.com (CC BY 4.0).

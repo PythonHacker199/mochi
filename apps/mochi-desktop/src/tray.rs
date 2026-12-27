@@ -37,6 +37,26 @@ pub fn add(owner: HWND, message: u32) -> bool {
     }
 }
 
+/// Shows a short message of Windows beside the icon. Silent, and not while the
+/// person wants to be left alone.
+pub fn say(owner: HWND, title: &str, text: &str) {
+    let mut icon = data(owner);
+    icon.uFlags = NIF_INFO;
+    icon.dwInfoFlags = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    let fill = |to: &mut [u16], from: &str| {
+        // The last place stays empty, because Windows looks for a closing zero.
+        let room = to.len() - 1;
+        to[..room].iter_mut().zip(from.encode_utf16()).for_each(|(to, from)| *to = from);
+    };
+    // Packed fields cannot be borrowed on every system, so they are filled apart.
+    let (mut head, mut body) = ([0u16; 64], [0u16; 256]);
+    fill(&mut head, title);
+    fill(&mut body, text);
+    (icon.szInfoTitle, icon.szInfo) = (head, body);
+    // SAFETY: `icon` is valid for the call.
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon) };
+}
+
 pub fn remove(owner: HWND) {
     // SAFETY: removing an icon that is not there only fails.
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data(owner)) };

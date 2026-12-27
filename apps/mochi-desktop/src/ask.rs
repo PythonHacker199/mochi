@@ -238,26 +238,45 @@ extern "system" fn dialog(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> isi
 
 /// Lets the person choose a folder.
 pub fn folder(owner: HWND, title: &str) -> Option<String> {
-    choose(owner, title, FOS_PICKFOLDERS, None)
+    choose(owner, title, FOS_PICKFOLDERS, None, false)
 }
 
-/// Lets the person choose a file with one of these endings.
-pub fn file(owner: HWND, title: &str, kinds: &[&str]) -> Option<String> {
+/// Lets the person choose a program, or any other file. Shortcuts stay shortcuts,
+/// because they know with which options a program starts.
+pub fn app(owner: HWND) -> Option<String> {
+    choose(owner, "Add an app, a file or a shortcut", FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS, None, true)
+}
+
+/// Lets the person choose a file with one of these endings. `name` says what they are.
+pub fn file(owner: HWND, title: &str, name: &str, kinds: &[&str]) -> Option<String> {
     let endings = kinds.iter().map(|kind| format!("*.{kind}")).collect::<Vec<_>>().join(";");
-    choose(owner, title, FOS_FILEMUSTEXIST, Some(&endings))
+    choose(owner, title, FOS_FILEMUSTEXIST, Some((name, &endings)), false)
 }
 
-fn choose(owner: HWND, title: &str, option: FILEOPENDIALOGOPTIONS, endings: Option<&str>) -> Option<String> {
+fn choose(
+    owner: HWND,
+    title: &str,
+    option: FILEOPENDIALOGOPTIONS,
+    endings: Option<(&str, &str)>,
+    apps: bool,
+) -> Option<String> {
     // SAFETY: COM is ready on this thread; strings outlive the calls.
     unsafe {
         let chooser: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         chooser.SetOptions(chooser.GetOptions().ok()? | option | FOS_FORCEFILESYSTEM).ok()?;
         chooser.SetTitle(&HSTRING::from(title)).ok()?;
-        let endings = HSTRING::from(endings.unwrap_or_default());
-        if !endings.is_empty() {
+        if let Some((name, endings)) = endings {
+            let (name, endings) = (HSTRING::from(name), HSTRING::from(endings));
             let kinds =
-                [COMDLG_FILTERSPEC { pszName: w!("Films and pictures"), pszSpec: PCWSTR(endings.as_ptr()) }];
+                [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(endings.as_ptr()) }];
             chooser.SetFileTypes(&kinds).ok()?;
+        }
+        // The folder with the shortcuts of the Start menu is a good place to look for apps.
+        if apps
+            && let Ok(start) =
+                SHGetKnownFolderItem::<IShellItem>(&FOLDERID_CommonPrograms, KF_FLAG_DEFAULT, None)
+        {
+            let _ = chooser.SetFolder(&start);
         }
         chooser.Show(Some(owner)).ok()?;
         let name = chooser.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

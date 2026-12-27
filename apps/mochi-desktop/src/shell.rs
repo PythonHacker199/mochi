@@ -1,5 +1,5 @@
-//! The notch, the panels behind the taskbar and the widgets, and everything
-//! that happens to them.
+//! The notch, the dock, the panel behind the taskbar and the widgets, and
+//! everything that happens to them.
 //!
 //! All state is on one thread. It sleeps until Windows reports a change, and
 //! only draws in a loop while something is moving.
@@ -29,19 +29,22 @@ use windows::Win32::UI::Shell::DragAcceptFiles;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
-use crate::apps::{self, Cover};
+use crate::apps::{self, Cover, Front};
 use crate::backdrop::{Backdrop, Key};
+use crate::dock::{self, Dock};
 use crate::effects::Effect;
 use crate::facts::{self, Battery, Focus, Load, LoadMeter, Loudness, Now};
+use crate::layout::{self, Outside, Screen, nearest_free};
 use crate::media::{Bell, Media, Playing, Words};
 use crate::mixer::{Mixer, Volume};
+use crate::native;
 use crate::notch::{self, Mode, Notch, Notice, Tab};
 use crate::pc::{self, CityTime, Pc, PcMeter};
 use crate::photos::Photos;
 use crate::player::Next;
 use crate::pocket::Pocket;
 use crate::scenes::Scene;
-use crate::settings::{self, Placed, Settings, TaskbarLook};
+use crate::settings::{self, Placed, Settings, TaskbarMode};
 use crate::skins::Skin;
 use crate::sound::Sound;
 use crate::taskbar::{self, Taskbar};
@@ -53,6 +56,7 @@ use crate::widgets::{self, Keep, Widget};
 
 mod events;
 mod gallery;
+mod music;
 use events::{listen, set_timer, tick_clock, window_proc};
 
 const CLASS: PCWSTR = w!("MochiDesktop");
@@ -62,7 +66,6 @@ const TRAY: u32 = WM_APP + 1;
 const MEDIA: u32 = WM_APP + 2;
 const FRONT: u32 = WM_APP + 3;
 const BAR_MOVED: u32 = WM_APP + 4;
-const BAR_MEASURED: u32 = WM_APP + 5;
 const NO_WALLPAPER: u32 = WM_APP + 6;
 /// A forecast or a photo has arrived.
 const ARRIVED: u32 = WM_APP + 7;
@@ -72,6 +75,10 @@ const VOLUME: u32 = WM_APP + 9;
 const SPEAKERS: u32 = WM_APP + 10;
 /// The blurred wallpaper is ready.
 const BACKDROP: u32 = WM_APP + 11;
+/// The icons of the dock are ready.
+const ICONS: u32 = WM_APP + 12;
+/// Put everything of Windows back.
+const RESET: u32 = WM_APP + 13;
 
 /// Timers. All belong to the hidden main window.
 const WAKE_NOTCH: usize = 1;
@@ -83,13 +90,19 @@ const DWELL: usize = 8;
 const LEAVE: usize = 9;
 const LOAD: usize = 10;
 const REFRESH: usize = 11;
-const MEASURE: usize = 12;
 const FOCUS_DONE: usize = 13;
 const PHOTO: usize = 14;
 const WAKE_GALLERY: usize = 15;
 const NOTICE: usize = 16;
 const COPIED: usize = 17;
 const SETTLE: usize = 18;
+const DOCK_DWELL: usize = 19;
+const DOCK_LEAVE: usize = 20;
+const WAKE_PLAYER: usize = 21;
+const WAKE_WORDS: usize = 22;
+const WAKE_FULL: usize = 23;
+/// The music stopped a while ago.
+const VERSE_REST: usize = 24;
 /// One for each widget, in the order of [`Widget::ALL`].
 const WAKE_CARD: usize = 100;
 
@@ -101,8 +114,13 @@ const NOTICE_TIME: u32 = 1800;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Notch,
+    Dock,
     Widget(Widget),
     Gallery,
+    /// The player and the lyrics of MusicVerse, and both on the whole screen.
+    Player,
+    Words,
+    Full,
 }
 
 struct Pane {
@@ -180,6 +198,8 @@ struct Card {
     pane: Pane,
     /// Without the shadow, in pixels.
     rect: RECT,
+    /// There is room for it.
+    fits: bool,
     keep: Keep,
 }
 
@@ -196,6 +216,11 @@ struct Shell {
     dpi: f32,
     /// The main screen in pixels.
     screen: (i32, i32),
+    /// The part of it that is not for the taskbar.
+    free: Rect,
+    outside: Outside,
+    /// The windows of other apps, from front to back.
+    fronts: Vec<Front>,
     notch_pane: Pane,
     notch: Notch,
     /// The part of the notch's window that takes clicks, in pixels.
@@ -209,10 +234,19 @@ struct Shell {
     grip: (f32, f32),
     /// The last time a swipe changed the song.
     swiped: Option<Instant>,
-    /// The panels behind the taskbar.
+    dock_pane: Pane,
+    dock: Dock,
+    /// The parts of the dock's window that exist.
+    dock_reach: Vec<Rect>,
+    /// Where on the dock the pointer took hold, and whether it moves.
+    dock_grip: Option<((i32, i32), bool)>,
+    /// What had no room, so it is told only once.
+    told: Vec<String>,
+    /// The panel behind the taskbar.
     plate: Pane,
     taskbar: Taskbar,
     cards: Vec<Card>,
+    verse: music::Verse,
     gallery: Option<Box<gallery::Gallery>>,
     wallpaper: Option<Wallpaper>,
     backdrop: Backdrop,
@@ -263,11 +297,27 @@ pub fn running() -> Option<HWND> {
     unsafe { FindWindowW(CLASS, TITLE).ok() }
 }
 
-/// Asks the running MOCHI to show its gallery.
+/// Asks the running MOCHI for something. Returns false if there is none.
+fn ask_running(message: u32) -> bool {
+    // SAFETY: posting a message to another window is always allowed to fail.
+    running().is_some_and(|hwnd| unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_ok())
+}
+
 pub fn show_gallery() {
-    if let Some(hwnd) = running() {
-        // SAFETY: posting a message to another window is always allowed to fail.
-        let _ = unsafe { PostMessageW(Some(hwnd), GALLERY, WPARAM(0), LPARAM(0)) };
+    ask_running(GALLERY);
+}
+
+/// Puts the taskbar and the settings of Windows back, also without a running MOCHI.
+pub fn reset() {
+    taskbar::heal();
+    if !ask_running(RESET) {
+        let file = settings::file();
+        let mut settings = Settings::load(&file);
+        settings.taskbar = TaskbarMode::Native;
+        native::restore(&mut settings.windows_changed);
+        if let Err(error) = settings.save(&file) {
+            eprintln!("mochi-desktop: settings were not saved: {error}");
+        }
     }
 }
 
@@ -287,8 +337,8 @@ pub fn run() -> Result<()> {
         show_gallery();
         return Ok(());
     }
-    // A crash must not leave the taskbar in pieces.
-    taskbar::restore_after_a_crash();
+    // An older version may have left the taskbar cut.
+    taskbar::heal();
     // SAFETY: standard set-up on the main thread; pointers are to locals or statics.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -307,11 +357,15 @@ pub fn run() -> Result<()> {
         let main = window("MOCHI", WINDOW_EX_STYLE(0))?;
         let notch = window("MOCHI notch", WS_EX_TOPMOST)?;
         let plate = window("MOCHI taskbar", WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT)?;
+        let dock = window("MOCHI dock", WS_EX_TOPMOST)?;
+        let player = window("MOCHI music", WINDOW_EX_STYLE(0))?;
+        let words = window("MOCHI lyrics", WS_EX_LAYERED | WS_EX_TRANSPARENT)?;
         MAIN.set(main);
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
 
-        SHELL.set(Some(Shell::new(main, notch, plate)?));
+        SHELL.set(Some(Shell::new(main, [notch, plate, dock, player, words])?));
         DragAcceptFiles(notch, true);
+        DragAcceptFiles(dock, true);
         tray::add(main, TRAY);
         tick_clock();
         with(|s| {
@@ -367,7 +421,7 @@ fn frame() -> bool {
     match drawn {
         Some(Err(error)) => {
             eprintln!("mochi-desktop: drawing failed: {error}");
-            // SAFETY: ends our own message loop. `main` then restores the taskbar.
+            // SAFETY: ends our own message loop.
             unsafe { PostQuitMessage(1) };
             false
         }
@@ -411,13 +465,28 @@ fn desktop() -> Option<HWND> {
     }
 }
 
+/// Which parts of one of our own windows can be seen and clicked, in pixels.
+fn shape(hwnd: HWND, parts: &[Rect]) {
+    // SAFETY: our own window; the system owns the region once it is set.
+    unsafe {
+        let all = CreateRectRgn(0, 0, 0, 0);
+        for part in parts {
+            let [l, t, r, b] = [part.x, part.y, part.right(), part.bottom()].map(|v| v.round() as i32);
+            let one = CreateRectRgn(l, t, r, b);
+            CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
+            let _ = DeleteObject(one.into());
+        }
+        SetWindowRgn(hwnd, Some(all), false);
+    }
+}
+
 impl Shell {
-    fn new(main: HWND, notch: HWND, plate: HWND) -> Result<Self> {
+    fn new(main: HWND, [notch, plate, dock, player, words]: [HWND; 5]) -> Result<Self> {
         let file = settings::file();
         let settings = Settings::load(&file);
         let res = Resources::new()?;
         let design = Preferences { theme: settings.theme, ..Default::default() }.resolve(system_animations());
-        let mut taskbar = Taskbar::new(main, BAR_MEASURED);
+        let mut taskbar = Taskbar::default();
         BAR.set(taskbar.look_again().unwrap_or_default());
         let mixer = Mixer::new(Bell::new(main, VOLUME), Bell::new(main, SPEAKERS));
         Ok(Self {
@@ -428,6 +497,9 @@ impl Shell {
             dark: taskbar::windows_is_dark(),
             dpi: 96.0,
             screen: (1, 1),
+            free: Rect::new(0.0, 0.0, 1.0, 1.0),
+            outside: Outside::read(),
+            fronts: Vec::new(),
             notch_pane: Pane::new(notch),
             notch: Notch::default(),
             reach: RECT::default(),
@@ -437,9 +509,15 @@ impl Shell {
             pocket: Pocket::default(),
             grip: (0.0, 0.0),
             swiped: None,
+            dock_pane: Pane::new(dock),
+            dock: Dock::new(Bell::new(main, ICONS)),
+            dock_reach: Vec::new(),
+            dock_grip: None,
+            told: Vec::new(),
             plate: Pane::new(plate),
             taskbar,
             cards: Vec::new(),
+            verse: music::Verse::new(player, words),
             gallery: None,
             wallpaper: None,
             backdrop: Backdrop::new(Bell::new(main, BACKDROP)),
@@ -472,7 +550,11 @@ impl Shell {
     fn pane(&mut self, kind: Kind) -> Option<&mut Pane> {
         match kind {
             Kind::Notch => Some(&mut self.notch_pane),
+            Kind::Dock => Some(&mut self.dock_pane),
             Kind::Gallery => self.gallery.as_mut().map(|gallery| &mut gallery.pane),
+            Kind::Player => Some(&mut self.verse.player),
+            Kind::Words => Some(&mut self.verse.words),
+            Kind::Full => self.verse.full.as_mut(),
             Kind::Widget(kind) => self.cards.iter_mut().find(|c| c.kind == kind).map(|c| &mut c.pane),
         }
     }
@@ -481,14 +563,27 @@ impl Shell {
         if hwnd == self.notch_pane.hwnd {
             return Some(Kind::Notch);
         }
+        if hwnd == self.dock_pane.hwnd {
+            return Some(Kind::Dock);
+        }
         if self.gallery.as_ref().is_some_and(|gallery| gallery.pane.hwnd == hwnd) {
             return Some(Kind::Gallery);
+        }
+        if hwnd == self.verse.player.hwnd {
+            return Some(Kind::Player);
+        }
+        if hwnd == self.verse.words.hwnd {
+            return Some(Kind::Words);
+        }
+        if self.verse.full.as_ref().is_some_and(|full| full.hwnd == hwnd) {
+            return Some(Kind::Full);
         }
         self.cards.iter().find(|card| card.pane.hwnd == hwnd).map(|card| Kind::Widget(card.kind))
     }
 
     fn redraw_all(&mut self) {
-        (self.notch_pane.dirty, self.plate.dirty) = (true, true);
+        (self.notch_pane.dirty, self.plate.dirty, self.dock_pane.dirty) = (true, true, true);
+        self.verse.dirty();
         self.redraw_cards(|_| true);
     }
 
@@ -520,7 +615,7 @@ impl Shell {
             if !self.cards.iter().any(|card| card.kind == kind) {
                 let hwnd = window(&format!("MOCHI widget {}", kind.label()), WINDOW_EX_STYLE(0))?;
                 let (pane, keep) = (Pane::new(hwnd), Keep::default());
-                self.cards.push(Card { kind, pane, rect: RECT::default(), keep });
+                self.cards.push(Card { kind, pane, rect: RECT::default(), fits: true, keep });
             }
         }
         if self.measures() {
@@ -574,7 +669,7 @@ impl Shell {
 
     /// Nobody can see the desktop.
     fn hidden(&self) -> bool {
-        self.cover.desktop || self.cover.full || self.resting.0
+        self.cover.desktop || self.cover.full || self.resting.0 || self.verse.in_front
     }
 
     /// Listens to the sound of the PC only while something on the desktop moves with it.
@@ -582,12 +677,15 @@ impl Shell {
         let wallpaper = wallpaper::Source::read(&self.settings.wallpaper)
             == Some(wallpaper::Source::Scene(Scene::Sound))
             && !self.saving();
-        self.sound.want(!self.hidden() && (wallpaper || self.any(Widget::listens)));
+        let desktop = !self.hidden() && (wallpaper || self.any(Widget::listens));
+        self.sound.want(desktop || self.verse_listens());
     }
 
-    /// The wallpaper stands still to save energy.
+    /// The wallpaper stands still to save energy, or for a game.
     fn saving(&self) -> bool {
-        self.resting.1 || (!self.settings.wallpaper_on_battery && self.battery.is_some_and(|b| !b.charging))
+        self.settings.gaming
+            || self.resting.1
+            || (!self.settings.wallpaper_on_battery && self.battery.is_some_and(|b| !b.charging))
     }
 
     fn skin(&self, kind: Widget) -> Skin {
@@ -615,12 +713,23 @@ impl Shell {
         self.looks[index].clone()
     }
 
-    /// Puts the windows where they belong and shows them.
+    /// The notch is there, or comes back after a full-screen app.
+    fn has_notch(&self) -> bool {
+        self.settings.notch && !self.settings.gaming
+    }
+
+    /// The place of the closed notch, in pixels. Nothing else goes there.
+    fn notch_place(&self) -> Option<Rect> {
+        let area = widgets::notch_area((self.free.w, 0.0), 96.0 / self.dpi);
+        self.has_notch().then_some(Rect { x: self.free.x + area.x, y: self.free.y, ..area })
+    }
+
     /// Only the height ever changes, so what is shown stays where it is.
     fn place_notch(&mut self) -> Result<()> {
         let px = |v: f32| (v * self.dpi / 96.0) as i32;
         let size = (px(notch::SIZE.0), px(self.notch.room()));
-        self.notch_pane.put(&self.gpu, ((self.screen.0 - size.0) / 2, 0), size, None)
+        let x = self.free.x + (self.free.w - size.0 as f32) / 2.0;
+        self.notch_pane.put(&self.gpu, (x as i32, self.free.y as i32), size, None)
     }
 
     /// Some time after the last big change, gives back the memory that was only
@@ -647,73 +756,164 @@ impl Shell {
         }
     }
 
+    /// Puts all windows where they belong and shows them. The taskbar and its place
+    /// come first, then the notch, the dock and the widgets.
     fn place(&mut self) -> Result<()> {
-        // SAFETY: plain queries; out pointers are to locals.
-        unsafe {
-            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            let (mut x, mut y) = (96, 96);
-            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-            self.dpi = x.max(96) as f32;
-            self.screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        }
+        self.outside = Outside::read();
+        // Between two screens there is none for a moment. Windows tells when it is there.
+        let Some(main) = self.outside.screens.first() else { return Ok(()) };
+        self.dpi = main.scale * 96.0;
+        self.screen = (main.whole.w as i32, main.whole.h as i32);
+        self.free = main.free;
         self.notch_pane.dpi = self.dpi;
         self.place_notch()?;
-        self.place_cards()?;
+        let mut crowded = Vec::new();
+        if !self.place_dock()? {
+            crowded.push("the dock".to_owned());
+        }
+        crowded.extend(self.place_cards()?);
+        crowded.extend(self.place_verse()?);
+        self.tell_crowded(crowded);
         self.refresh_taskbar()?;
         self.redraw_all();
         Ok(())
     }
 
-    fn place_cards(&mut self) -> Result<()> {
+    /// Says once what had to be hidden because there is no room for it.
+    fn tell_crowded(&mut self, crowded: Vec<String>) {
+        if crowded.iter().any(|name| !self.told.contains(name)) {
+            let text = format!(
+                "Hidden for now: {}. It comes back when there is room, for example with smaller widgets.",
+                crowded.join(", ")
+            );
+            tray::say(MAIN.get(), "Not enough room", &text);
+        }
+        self.told = crowded;
+    }
+
+    fn dock_screen(&self) -> Option<&Screen> {
+        self.outside.screen(&self.settings.dock.screen)
+    }
+
+    /// Returns false if the dock should be there but has no room.
+    fn place_dock(&mut self) -> Result<bool> {
+        if self.settings.taskbar != TaskbarMode::WithDock || self.settings.gaming {
+            self.dock.rest();
+            self.dock_pane.show(false);
+            self.dock_pane.surface = None;
+            return Ok(true);
+        }
+        let Some(screen) = self.dock_screen() else { return Ok(true) };
+        let (scale, options) = (screen.scale, &self.settings.dock);
+        let notch = self.notch_place().filter(|_| screen.main);
+        let mut spot = dock::arrange(screen.free, notch, options, options.items.len() + 1, scale);
+        if let Some(spot) = &mut spot {
+            spot.mind(screen.hidden_bar);
+        }
+        self.dock.spot = spot;
+        if let Some(spot) = spot {
+            let r = spot.window(scale);
+            self.dock_pane.dpi = scale * 96.0;
+            self.dock_pane.put(&self.gpu, (r.x as i32, r.y as i32), (r.w as i32, r.h as i32), None)?;
+            self.dock_pane.dirty = true;
+            self.dock.read(&self.settings.dock.items);
+        }
+        self.refresh_dock();
+        Ok(spot.is_some())
+    }
+
+    /// Decides whether the dock is out, tucked away or gone.
+    fn refresh_dock(&mut self) {
+        let Some((spot, screen)) = self.dock.spot.zip(self.dock_screen()) else {
+            return self.dock_pane.show(false);
+        };
+        let full = self.verse.in_front || apps::cover(&self.fronts, screen.whole, screen.free.y, 0.0).full;
+        let covered = apps::covered(&self.fronts, spot.panel);
+        let used = self.dock.called || self.dock_grip.is_some() || self.dock_pane.touch.pointer.is_some();
+        // The pointer on the thin line does not count: it may only pass by.
+        let used = used && !(self.dock.tucked() && !self.dock.called);
+        let wanted = !full && (used || spot.rests_out(self.settings.dock.hiding, covered));
+        if self.dock.wanted != wanted {
+            (self.dock.wanted, self.dock_pane.dirty) = (wanted, true);
+        }
+        let visible = wanted || spot.has_lip || !self.dock.tucked();
+        self.dock_pane.show(!full && visible);
+    }
+
+    /// Returns the widgets that have no room.
+    fn place_cards(&mut self) -> Result<Vec<String>> {
         let dpi = self.dpi * self.settings.widget_size.scale();
         let scale = dpi / 96.0;
-        let px = |v: f32| (v * scale).round() as i32;
-        let screen = (self.screen.0 as f32 / scale, self.screen.1 as f32 / scale);
+        let px = |v: f32| (v * scale).round();
+        let free = self.free;
+        let dips = |r: Rect| Rect::new(r.x / scale, r.y / scale, r.w / scale, r.h / scale);
+        let mut taken: Vec<Rect> = self.notch_place().into_iter().chain(self.dock_place()).collect();
         // Those with a place first, so new ones go around them.
-        let mut taken = vec![widgets::notch_area(screen, self.settings.widget_size.scale())];
         let mut order: Vec<usize> = (0..self.settings.widgets.len()).collect();
         order.sort_by_key(|index| self.settings.widgets[*index].at.is_none());
+        let mut crowded = Vec::new();
         for index in order {
             let Placed { kind, at, .. } = self.settings.widgets[index];
             let (w, h) = kind.size();
-            let (width, height) = (px(w), px(h));
-            let (x, y) = at.unwrap_or_else(|| {
-                let spot = widgets::free_spot((w, h), &taken, screen);
-                (px(spot.0), px(spot.1))
-            });
-            // A saved place may be outside a screen that became smaller.
-            let x = x.clamp(0, (self.screen.0 - width).max(0));
-            let y = y.clamp(0, (self.screen.1 - height).max(0));
-            self.settings.widgets[index].at = Some((x, y));
-            taken.push(Rect::new(x as f32 / scale, y as f32 / scale, w, h));
-            let margin = px(widgets::MARGIN);
-            if let Some(card) = self.cards.iter_mut().find(|card| card.kind == kind) {
-                card.rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
-                card.pane.dpi = dpi;
-                let size = (width + margin * 2, height + margin * 2);
-                card.pane.put(&self.gpu, (x - margin, y - margin), size, None)?;
-            }
+            let card = Rect::new(0.0, 0.0, px(w), px(h));
+            let gap = px(widgets::GAP);
+            let spot = match at {
+                // A saved place may be taken by now, or outside a screen that became
+                // smaller. It stays saved, for when the old screen is back.
+                Some((x, y)) => nearest_free(Rect { x: x as f32, y: y as f32, ..card }, &taken, free, gap),
+                None => {
+                    let others: Vec<Rect> = taken.iter().map(|r| dips(*r)).collect();
+                    let spot = widgets::free_spot_in((w, h), &others, dips(free));
+                    let spot = spot.map(|(x, y)| (px(x), px(y))).or_else(|| {
+                        nearest_free(Rect { x: free.right(), y: free.y, ..card }, &taken, free, gap)
+                    });
+                    self.settings.widgets[index].at = spot.map(|(x, y)| (x as i32, y as i32));
+                    spot
+                }
+            };
+            let margin = px(widgets::MARGIN) as i32;
+            let Some(slot) = self.cards.iter_mut().find(|card| card.kind == kind) else { continue };
+            slot.fits = spot.is_some();
+            let Some((x, y)) = spot else {
+                crowded.push(kind.label().to_owned());
+                continue;
+            };
+            taken.push(Rect { x, y, ..card });
+            let (x, y, width, height) = (x as i32, y as i32, card.w as i32, card.h as i32);
+            slot.rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+            slot.pane.dpi = dpi;
+            let size = (width + margin * 2, height + margin * 2);
+            slot.pane.put(&self.gpu, (x - margin, y - margin), size, None)?;
         }
         self.sink();
-        Ok(())
+        Ok(crowded)
+    }
+
+    /// The place that belongs to the dock, also while it is tucked away.
+    fn dock_place(&self) -> Option<Rect> {
+        self.dock.spot.map(|spot| spot.panel)
     }
 
     /// Keeps the widgets directly in front of the desktop: behind all other
     /// windows, and still visible after Windows+D.
     fn sink(&self) {
         let Some(desktop) = desktop() else { return };
-        for card in &self.cards {
+        let mut own: Vec<HWND> = self.cards.iter().map(|card| card.pane.hwnd).collect();
+        if !self.settings.verse.front {
+            own.extend([self.verse.words.hwnd, self.verse.player.hwnd]);
+        }
+        for one in &own {
             // SAFETY: plain queries and a move of our own window.
             unsafe {
                 let mut above = GetWindow(desktop, GW_HWNDPREV).ok();
                 let mut placed = false;
-                while let Some(hwnd) = above.filter(|hwnd| self.cards.iter().any(|c| c.pane.hwnd == *hwnd)) {
-                    placed |= hwnd == card.pane.hwnd;
+                while let Some(hwnd) = above.filter(|hwnd| own.contains(hwnd)) {
+                    placed |= hwnd == *one;
                     above = GetWindow(hwnd, GW_HWNDPREV).ok();
                 }
                 if !placed {
                     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-                    let _ = SetWindowPos(card.pane.hwnd, Some(above.unwrap_or(HWND_TOP)), 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(*one, Some(above.unwrap_or(HWND_TOP)), 0, 0, 0, 0, flags);
                 }
             }
         }
@@ -721,22 +921,30 @@ impl Shell {
 
     /// Shows or hides each window. A full-screen app gets the whole screen.
     fn show(&mut self) {
-        self.notch_pane.show(self.settings.notch && !self.cover.full);
-        self.plate.show(!self.taskbar.panels.is_empty() && !self.cover.full);
-        self.cards.iter_mut().for_each(|card| card.pane.show(true));
+        let full = self.cover.full || self.verse.in_front;
+        self.notch_pane.show(self.has_notch() && !full);
+        let plate = self.settings.taskbar == TaskbarMode::Enhanced && self.outside.windows_11;
+        self.plate.show(plate && self.taskbar.shown && !full);
+        self.cards.iter_mut().for_each(|card| card.pane.show(card.fits));
+        self.refresh_dock();
+        self.show_verse();
     }
 
-    /// Shapes the taskbar and puts the panels behind it.
+    /// Puts the panel behind the taskbar. The taskbar itself is only looked at.
     fn refresh_taskbar(&mut self) -> Result<()> {
         let scale = self.dpi / 96.0;
-        let before = self.taskbar.panels.clone();
-        self.taskbar.shape(self.settings.taskbar, self.screen, scale);
-        self.plate.dirty |= before != self.taskbar.panels;
-        if let Some(hwnd) = self.taskbar.hwnd().filter(|_| !self.taskbar.panels.is_empty()) {
+        let whole = Rect::new(0.0, 0.0, self.screen.0 as f32, self.screen.1 as f32);
+        let moved = self.taskbar.follow(whole, scale);
+        let bar = self.taskbar.hwnd().filter(|_| self.taskbar.shown);
+        if self.settings.taskbar != TaskbarMode::Enhanced {
+            self.plate.show(false);
+            self.plate.surface = None;
+        } else if let Some(hwnd) = bar {
             let above = (taskbar::ABOVE * scale).round() as i32;
             let rect = self.taskbar.rect;
             let size = (rect.right - rect.left, rect.bottom - rect.top + above);
             self.plate.dpi = self.dpi;
+            self.plate.dirty |= moved;
             self.plate.put(&self.gpu, (rect.left, rect.top - above), size, Some(hwnd))?;
         }
         self.show();
@@ -746,7 +954,9 @@ impl Shell {
     /// The graphics device was lost: make everything on it again.
     fn rebuild(&mut self) -> Result<()> {
         self.notch.player.forget();
-        (self.notch_pane.surface, self.plate.surface) = (None, None);
+        (self.notch_pane.surface, self.plate.surface, self.dock_pane.surface) = (None, None, None);
+        self.dock.forget();
+        self.verse.forget();
         for card in &mut self.cards {
             card.keep.forget();
             card.pane.surface = None;
@@ -771,13 +981,35 @@ impl Shell {
         let (gpu, res) = (&self.gpu, &self.res);
         let mut more = false;
 
-        let (panels, scale, dark) = (&self.taskbar.panels, self.dpi / 96.0, self.dark);
+        let (scale, dark) = (self.dpi / 96.0, self.dark);
         let (effect, bar) = (self.bar_effect(), self.taskbar.rect);
-        let origin = (bar.left, bar.top - (taskbar::ABOVE * scale).round() as i32);
+        let above = (taskbar::ABOVE * scale).round();
+        let origin = (bar.left, bar.top - above as i32);
+        let bar = layout::rect(bar);
+        let bar = Rect::new(0.0, above / scale, bar.w / scale, bar.h / scale);
         let behind = self.backdrop.behind(self.around(origin, scale));
         self.plate.draw(gpu, res, &design, |canvas, _| {
-            taskbar::draw(canvas, &design, panels, scale, dark, effect, behind.as_ref());
+            taskbar::draw(canvas, &design, bar, dark, effect, behind.as_ref());
         })?;
+
+        if self.dock_pane.shown && self.dock_pane.dirty {
+            let sliding = self.dock.step(&design, self.settings.dock.pace, self.resting.1, elapsed);
+            let scale = self.dock_pane.dpi / 96.0;
+            let window = self.dock.spot.map_or(Rect::default(), |spot| spot.window(scale));
+            // Only the wallpaper of the main screen is known.
+            let main = self.dock_screen().is_some_and(|screen| screen.main);
+            let whole = self.around((window.x as i32, window.y as i32), scale);
+            let behind = self.backdrop.behind(whole).filter(|_| main);
+            let dock = &mut self.dock;
+            self.dock_pane.draw(gpu, res, &design, |canvas, touch| {
+                dock.draw(canvas, &design, effect, behind.as_ref(), scale, touch);
+            })?;
+            (self.dock_pane.dirty, more) = (sliding, sliding);
+            self.set_dock_reach();
+            if !sliding {
+                self.refresh_dock();
+            }
+        }
 
         if self.notch_pane.shown && self.notch_pane.dirty {
             self.place_notch()?;
@@ -821,6 +1053,7 @@ impl Shell {
             self.cards = cards;
             more |= drawn?;
         }
+        more |= self.draw_verse(elapsed)?;
         if let Some(mut gallery) = self.gallery.take() {
             let drawn = self.draw_gallery(&mut gallery);
             self.gallery = Some(gallery);
@@ -909,18 +1142,28 @@ impl Shell {
         };
         if self.reach != reach {
             self.reach = reach;
-            // SAFETY: the system owns the region once it is set.
-            unsafe {
-                let region = CreateRectRgn(reach.left, reach.top, reach.right, reach.bottom);
-                SetWindowRgn(self.notch_pane.hwnd, Some(region), false);
-            }
+            shape(self.notch_pane.hwnd, &[layout::rect(reach)]);
         }
     }
 
-    /// What the window in front covers.
+    /// Only the dock itself takes clicks, and nothing of it is ever on the taskbar.
+    fn set_dock_reach(&mut self) {
+        let Some((spot, screen)) = self.dock.spot.zip(self.dock_screen()) else { return };
+        let window = spot.window(screen.scale);
+        let parts = self.dock.reach(screen.free, screen.scale).into_iter();
+        let parts: Vec<_> =
+            parts.map(|part| Rect { x: part.x - window.x, y: part.y - window.y, ..part }).collect();
+        if self.dock_reach != parts {
+            shape(self.dock_pane.hwnd, &parts);
+            self.dock_reach = parts;
+        }
+    }
+
+    /// What the windows of other apps cover.
     fn refresh_cover(&mut self) {
-        let strip = (34.0 * self.dpi / 96.0) as i32;
-        let Some(cover) = apps::cover(self.screen, strip) else { return };
+        self.fronts = apps::windows();
+        let whole = Rect::new(0.0, 0.0, self.screen.0 as f32, self.screen.1 as f32);
+        let cover = apps::cover(&self.fronts, whole, self.free.y, 34.0 * self.dpi / 96.0);
         if cover != self.cover {
             self.cover = cover;
             self.show();
@@ -928,6 +1171,9 @@ impl Shell {
                 self.rest_notch();
             }
             self.refresh_wallpaper();
+        } else {
+            self.refresh_dock();
+            self.show_verse();
         }
     }
 
@@ -954,8 +1200,9 @@ impl Shell {
 
     /// Keeps the blurred wallpaper up to date, but only if a panel shows it.
     fn refresh_backdrop(&mut self) {
-        let bar = self.settings.taskbar != TaskbarLook::Windows && self.bar_effect().looks_through();
-        if bar || self.any(|kind| self.looks_through(kind)) {
+        let bar = self.settings.taskbar != TaskbarMode::Native && self.bar_effect().looks_through();
+        let verse = self.settings.verse.on;
+        if bar || verse || self.any(|kind| self.looks_through(kind)) {
             let source = wallpaper::Source::read(&self.settings.wallpaper);
             self.backdrop.follow(Key::of(source.as_ref(), &self.design), self.screen);
         } else {

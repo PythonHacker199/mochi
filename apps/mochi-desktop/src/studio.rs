@@ -14,25 +14,33 @@ use mochi_paint::{Align, Canvas, Picture, Rect, Resources};
 
 use crate::backdrop::{Behind, Ground};
 use crate::colors::{Gradient, stops};
+use crate::dock::{Hiding, Place};
 use crate::effects::Effect;
 use crate::facts::Focus;
-use crate::menu::Choice;
+use crate::layout::Outside;
+use crate::menu::{Choice, WindowsPage};
+use crate::native::Switch;
 use crate::notch::{self, Form, Mode, Notch, Paint, Tab};
 use crate::player::Next;
 use crate::pocket::Pocket;
 use crate::scenes::{Painter, Scene};
-use crate::settings::{Settings, TaskbarLook, WidgetSize};
+use crate::settings::{Settings, SetupBar, TaskbarMode, WidgetSize};
 use crate::setups::Setup;
 use crate::skins::Skin;
 use crate::touch::{Action, Touch};
 use crate::wallpaper::Source;
 use crate::widgets::{self, Group, Keep, Panel, View, Widget};
 
+pub mod music;
+use music::Sample;
+
 /// The inside of the window, in DIPs.
 pub const SIZE: (f32, f32) = (1000.0, 690.0);
 
 const SIDE: f32 = 196.0;
 const EDGE: f32 = 28.0;
+/// The darkest and the lightest colour of what samples lie on.
+const FIELD: (Color, Color) = (Color::rgb(86, 104, 168), Color::rgb(240, 190, 210));
 /// A moment at which every scene looks good.
 const STILL: f32 = 48.4;
 
@@ -43,16 +51,20 @@ pub enum Page {
     Wallpapers,
     Widgets,
     Look,
+    Taskbar,
     Notch,
+    Music,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, Icon); 5] = [
+    const ALL: [(Self, &'static str, Icon); 7] = [
         (Self::Setups, "Setups", Icon::Grid),
         (Self::Wallpapers, "Wallpapers", Icon::Image),
         (Self::Widgets, "Widgets", Icon::Controls),
         (Self::Look, "Look", Icon::Palette),
+        (Self::Taskbar, "Taskbar", Icon::Taskbar),
         (Self::Notch, "Notch", Icon::Cloud),
+        (Self::Music, "MusicVerse", Icon::Music),
     ];
 }
 
@@ -103,6 +115,7 @@ pub struct Studio {
     field: Option<Picture>,
     /// Closed and open.
     notches: [Notch; 2],
+    pub verse: Sample,
     started: Instant,
 }
 
@@ -124,6 +137,7 @@ impl Default for Studio {
             desktops: Default::default(),
             field: None,
             notches: [Mode::Closed, Mode::Open].map(|mode| Notch::settled(mode, Tab::Home)),
+            verse: Sample::default(),
             started: Instant::now(),
         }
     }
@@ -136,7 +150,9 @@ pub struct Stage<'a> {
     pub design: &'a Design,
     pub looks: &'a [Rc<Design>],
     pub settings: &'a Settings,
+    pub outside: &'a Outside,
     pub view: &'a View<'a>,
+    pub music: &'a crate::menu::Music,
 }
 
 impl Studio {
@@ -146,6 +162,7 @@ impl Studio {
         self.painter = Painter::default();
         self.field = None;
         self.notches.iter_mut().for_each(|notch| notch.player.forget());
+        self.verse.forget();
         self.refresh();
     }
 
@@ -181,9 +198,21 @@ impl Studio {
                 stage.title("Look", "One look for all widgets. Right-click a widget to give it its own.");
                 self.look(stage, area, touch);
             }
+            Page::Taskbar => {
+                stage
+                    .title("Taskbar", "It stays the one of Windows, with everything in it. MOCHI only adds.");
+                self.taskbar(stage, area, touch);
+            }
             Page::Notch => {
                 stage.title("Notch", "Point at it to open. Scroll on it for the volume, drop files on it.");
                 self.notch(stage, area, touch);
+            }
+            Page::Music => {
+                stage.title(
+                    "MusicVerse",
+                    "A player and large lyrics on your desktop, for the music of any app.",
+                );
+                moving = self.music(stage, area, touch);
             }
         }
         if let Some((rect, _)) = self.focus.and_then(|focus| touch.targets.get(focus)) {
@@ -298,11 +327,10 @@ impl Studio {
         }
     }
 
-    /// A widget in the middle of a small coloured field.
-    fn sample(&mut self, stage: &Stage, picture: Rect, kind: Widget, skin: Skin, effect: Effect) {
-        // Both light and dark panels stand out from this, and the shapes show what
-        // a panel does to the things behind it.
-        let (dark, light) = (Color::rgb(86, 104, 168), Color::rgb(240, 190, 210));
+    /// What samples lie on. Both light and dark panels stand out from this, and the
+    /// shapes show what a panel does to the things behind it.
+    fn fill_field(&mut self, stage: &Stage) {
+        let (dark, light) = FIELD;
         if self.field.is_none() {
             self.field = stage.canvas.snapshot((240.0, 134.0), |canvas| {
                 let all = Rect::new(0.0, 0.0, 240.0, 134.0);
@@ -314,6 +342,12 @@ impl Studio {
                 canvas.circle(150.0, 22.0, 17.0, Color::rgb(150, 214, 222));
             });
         }
+    }
+
+    /// A widget in the middle of a small coloured field.
+    fn sample(&mut self, stage: &Stage, picture: Rect, kind: Widget, skin: Skin, effect: Effect) {
+        self.fill_field(stage);
+        let (dark, light) = FIELD;
         let Some(field) = &self.field else { return };
         stage.canvas.picture(field, picture, 12.0, 1.0);
         let (w, h) = kind.size();
@@ -351,13 +385,6 @@ impl Studio {
         let effects =
             Effect::ALL.map(|effect| (effect.label(), effect == settings.effect, Choice::Effect(effect)));
         row(touch, &mut y, "Widgets are made of", effects.into());
-        let bars = TaskbarLook::ALL.map(|look| (look.label(), look == settings.taskbar, Choice::Look(look)));
-        row(touch, &mut y, "Taskbar", bars.into());
-        let effects = Effect::ALL.map(|effect| {
-            let label = if effect == Effect::Auto { "Standard" } else { effect.label() };
-            (label, effect == settings.bar_effect, Choice::BarEffect(effect))
-        });
-        row(touch, &mut y, "The taskbar is made of", effects.into());
         let themes = ThemeId::ALL.map(|theme| (theme.label(), theme == settings.theme, Choice::Theme(theme)));
         row(touch, &mut y, "Theme", themes.into());
         let sizes =
@@ -365,6 +392,110 @@ impl Studio {
         let x = row(touch, &mut y, "Widget size", sizes.into());
         let place = (x + 20.0, y - 41.0);
         stage.switch(touch, place, "Lock widgets in place", settings.widgets_locked, Choice::Lock);
+    }
+
+    /// What MOCHI adds to the taskbar, and the switches of Windows itself.
+    fn taskbar(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
+        let (canvas, settings, color) = (stage.canvas, stage.settings, &stage.design.theme.color);
+        let mut y = area.y;
+        let (w, h) = ((area.w - 32.0) / 3.0, 88.0);
+        let about =
+            ["Nothing is added", "A panel of colour lies behind it", "A small dock for your own apps"];
+        for (index, mode) in TaskbarMode::ALL.into_iter().enumerate() {
+            let tile = Rect::new(area.x + (w + 16.0) * index as f32, y, w, h + 46.0);
+            touch.target(tile, Action::Choose(Choice::Taskbar(mode)));
+            let lit = self.is_lit(touch, tile);
+            let picture = Rect { h, ..tile };
+            self.little_screen(stage, picture, mode);
+            stage.frame(picture, lit, mode == settings.taskbar);
+            let new = mode != TaskbarMode::Enhanced || stage.outside.windows_11;
+            stage.caption(tile, picture, mode.label(), if new { about[index] } else { "Needs Windows 11" });
+        }
+        y += h + 60.0;
+
+        stage.heading(area.x, &mut y, "Settings of Windows itself");
+        let known: Vec<_> = Switch::ALL.into_iter().zip(stage.outside.switches).collect();
+        for (index, (switch, on)) in known.iter().filter_map(|(s, on)| Some((s, (*on)?))).enumerate() {
+            let x = area.x + area.w / 3.0 * (index % 3) as f32;
+            let at = (x, y + 36.0 * (index / 3) as f32);
+            stage.switch(touch, at, switch.label(), on, Choice::Windows(*switch));
+        }
+        y += 78.0;
+        let mut x = area.x;
+        if !settings.windows_changed.is_empty() {
+            x += stage.chip(touch, (x, y), "Put back what MOCHI changed", false, Choice::WindowsBack) + 10.0;
+        }
+        let pages = [
+            ("Accent colour…", false, Choice::WindowsPage(WindowsPage::Colors)),
+            ("More in Windows…", false, Choice::WindowsPage(WindowsPage::Taskbar)),
+        ];
+        stage.chips(touch, (x, y), pages.into());
+        y += 50.0;
+
+        stage.heading(area.x, &mut y, "What MOCHI adds");
+        let row = |touch: &mut Touch, y: &mut f32, title: &str, chips: Vec<(&str, bool, Choice)>| {
+            let words = Rect::new(area.x, *y, 130.0, 34.0);
+            canvas.text(words, title, Text::Body, color.text_secondary, Align::Left);
+            let x = stage.chips(touch, (area.x + 130.0, *y), chips);
+            *y += 42.0;
+            x
+        };
+        let bars = SetupBar::ALL.map(|bar| (bar.label(), bar == settings.setup_bar, Choice::SetupBar(bar)));
+        row(touch, &mut y, "Setups may…", bars.into());
+        if settings.taskbar != TaskbarMode::Native {
+            let effects = Effect::ALL.map(|effect| {
+                let label = if effect == Effect::Auto { "Standard" } else { effect.label() };
+                (label, effect == settings.bar_effect, Choice::BarEffect(effect))
+            });
+            row(touch, &mut y, "Made of", effects.into());
+        }
+        if settings.taskbar == TaskbarMode::WithDock {
+            let dock = &settings.dock;
+            let places = Place::ALL.iter().map(|p| (p.label(), *p == dock.place, Choice::DockPlace(*p)));
+            row(touch, &mut y, "Place", places.collect());
+            let hidings = Hiding::ALL.iter().map(|h| (h.label(), *h == dock.hiding, Choice::DockHiding(*h)));
+            let x = row(touch, &mut y, "Goes away", hidings.collect());
+            stage.chip(touch, (x + 14.0, y - 42.0), "Add an app…", false, Choice::DockAdd);
+        }
+        stage.switch(
+            touch,
+            (area.x, y + 4.0),
+            "Gaming mode: no notch, no dock",
+            settings.gaming,
+            Choice::Gaming,
+        );
+    }
+
+    /// The lower part of a screen, with the taskbar as `mode` leaves it.
+    fn little_screen(&mut self, stage: &Stage, picture: Rect, mode: TaskbarMode) {
+        self.fill_field(stage);
+        let (canvas, design) = (stage.canvas, stage.design);
+        let Some(field) = &self.field else { return };
+        canvas.picture(field, picture, 12.0, 1.0);
+        canvas.masked(picture, 12.0, || {
+            let bar = Rect { y: picture.bottom() - 18.0, h: 18.0, ..picture };
+            let color = &design.theme.color;
+            if mode == TaskbarMode::Enhanced {
+                canvas.fill(bar, 0.0, design.accent_ink);
+            } else {
+                canvas.fill(bar, 0.0, Color::rgb(32, 34, 44).fade(0.82));
+            }
+            let ink = if mode == TaskbarMode::Enhanced { ink_on(design.accent_ink) } else { Color::WHITE };
+            for index in 0..6 {
+                let x = bar.x + bar.w / 2.0 - 39.0 + 14.0 * index as f32;
+                canvas.fill(Rect::new(x, bar.y + 5.0, 8.0, 8.0), 2.0, ink.fade(0.9));
+            }
+            canvas.fill(Rect::new(bar.right() - 34.0, bar.y + 7.0, 24.0, 4.0), 2.0, ink.fade(0.9));
+            if mode == TaskbarMode::WithDock {
+                let dock = Rect::new(bar.x + bar.w / 2.0 - 46.0, bar.y - 27.0, 92.0, 22.0);
+                canvas.fill(dock, 7.0, color.surface_raised);
+                canvas.outline(dock, 7.0, 1.0, color.border_strong);
+                for index in 0..5 {
+                    let tile = Rect::new(dock.x + 6.0 + 17.0 * index as f32, dock.y + 5.0, 12.0, 12.0);
+                    canvas.fill(tile, 3.5, design.accent_ink.fade(0.45 + 0.12 * index as f32));
+                }
+            }
+        });
     }
 
     /// The notch itself, closed and open, and everything that changes it.
