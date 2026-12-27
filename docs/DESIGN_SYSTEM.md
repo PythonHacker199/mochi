@@ -167,7 +167,7 @@ Windows draws the signs on the taskbar in white or black, whatever theme MOCHI h
 
 ### MusicVerse
 
-The twenty looks of the lyrics differ in how they move and where words are, not in their colour. Words without a ground are white with a dark shadow, or dark with a light one on light wallpapers. A look that needs darkness brings a soft shade that ends without an edge. [More](MUSICVERSE.md)
+The twelve looks of the lyrics are compositions of their own: they differ in where words stand, in which type, and what is around them. They share type sizes, a grid of 8, one accent colour and one set of movements (`verse/style.rs`). Words without a ground are white with a dark shadow, or dark with a light one on light wallpapers. Movement never decides when a line comes. [More](MUSICVERSE.md)
 
 ### Widgets
 

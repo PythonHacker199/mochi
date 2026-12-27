@@ -45,6 +45,11 @@ pub enum Icon {
     Repeat,
     /// Fill the screen.
     Expand,
+    Up,
+    Down,
+    Undo,
+    Redo,
+    Eye,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,7 +75,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Shape {
 }
 
 impl Icon {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 40] = [
         Self::Cloud,
         Self::Palette,
         Self::Text,
@@ -106,6 +111,11 @@ impl Icon {
         Self::Shuffle,
         Self::Repeat,
         Self::Expand,
+        Self::Up,
+        Self::Down,
+        Self::Undo,
+        Self::Redo,
+        Self::Eye,
     ];
 
     pub fn strokes(self) -> Vec<Stroke> {
@@ -278,6 +288,35 @@ impl Icon {
             Self::Previous => vec![
                 tinted(Shape::Path(Path::start(18.5, 6.4).to(9.5, 12.0).to(18.5, 17.6).close())),
                 line(Path::start(6.0, 6.0).to(6.0, 18.0)),
+            ],
+            Self::Up => vec![line(Path::start(6.0, 14.8).to(12.0, 9.0).to(18.0, 14.8))],
+            Self::Down => vec![line(Path::start(6.0, 9.2).to(12.0, 15.0).to(18.0, 9.2))],
+            Self::Undo => vec![
+                line(Path::start(8.6, 4.8).to(4.4, 9.0).to(8.6, 13.2)),
+                line(
+                    Path::start(4.8, 9.0)
+                        .to(14.4, 9.0)
+                        .curve((21.6, 9.0), (21.6, 19.0), (14.4, 19.0))
+                        .to(9.0, 19.0),
+                ),
+            ],
+            Self::Redo => vec![
+                line(Path::start(15.4, 4.8).to(19.6, 9.0).to(15.4, 13.2)),
+                line(
+                    Path::start(19.2, 9.0)
+                        .to(9.6, 9.0)
+                        .curve((2.4, 9.0), (2.4, 19.0), (9.6, 19.0))
+                        .to(15.0, 19.0),
+                ),
+            ],
+            Self::Eye => vec![
+                line(
+                    Path::start(2.8, 12.0)
+                        .curve((6.4, 5.6), (17.6, 5.6), (21.2, 12.0))
+                        .curve((17.6, 18.4), (6.4, 18.4), (2.8, 12.0))
+                        .close(),
+                ),
+                tinted(Shape::circle(12.0, 12.0, 3.0)),
             ],
             Self::Shuffle => vec![
                 line(

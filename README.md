@@ -75,13 +75,13 @@ It works with whatever Windows says is playing: the Spotify app, YouTube Music i
 
 A player and large lyrics on the desktop. It is off at first: choose a theme on the **MusicVerse** page of the gallery or in the menu of the cloud. It comes when a song starts and leaves when the music stops.
 
-![Twenty looks of the lyrics](docs/images/music-lyrics.jpg)
+![Twelve looks of the lyrics](docs/images/music-lyrics.jpg)
 
-- **Seven players**, from a glass card to a single quiet line, and one that **fills the screen** (Escape closes it).
-- **Twenty looks of the lyrics** that move in different ways, and **ten shapes that move with the sound**.
-- Combine everything freely: place, colours, font, material, size, movement. Save it as your own theme, or give the file to a friend.
+- **Lyrics in time.** One clock follows the song through pauses, jumps, loading and speed. If a file does not say when each word is sung, MOCHI does not pretend to know.
+- **Twelve looks of the lyrics**, each a composition of its own, from a film subtitle to a magazine page. **Seven players**, and one that **fills the screen** (Escape closes it).
+- Combine everything freely: place, colours, font, material, size, movement, layers. Save it as your own theme, or give the file to a friend.
 - **Ctrl + Alt + M** hides it at once and brings it back.
-- Lyrics too early or too late? Move them by 0.1 seconds, take a file of your own, edit them, or tap along with the song to set the time of each line.
+- Lyrics too early or too late? Correct them for the song or for all songs. The **timing editor** changes words and times, and gives each line its time while you tap along.
 - It never covers the taskbar, the notch or your widgets, never takes the keyboard, lets clicks through the lyrics, and is gone in full-screen games and films.
 
 ![The MusicVerse page of the gallery](docs/images/gallery-music.png)
@@ -143,7 +143,7 @@ Dancing bars listen to what the speakers play, only while they are visible. Musi
 - How much of the panel behind the taskbar you see depends on the tint of Windows. With **Transparency effects** off, little or nothing of it shows. Programs such as TranslucentTB can run at the same time.
 - The panel lies only behind the taskbar of the main screen. The notch and widgets are on the main screen too.
 - Shuffle, repeat and moving within a song are only there if the music app offers them to Windows.
-- Most lyrics only say when a line starts. MOCHI estimates the timing of the words inside it.
+- Most lyrics only say when a line starts. Then the line is shown as one. Whether the times in a file are right, MOCHI cannot know.
 - Glass and Acrylic show the blurred wallpaper, not other windows or desktop icons. Behind a moving wallpaper they show one moment of it, because blurring every frame would cost too much.
 - The sound page needs speakers or headphones. Apps that use a device of their own, such as some music programs, are not in its list.
 - Screen readers can read the menus, but not yet the notch, the widgets and the gallery. Every choice in the gallery is also in the menu.

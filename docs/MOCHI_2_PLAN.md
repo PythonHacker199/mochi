@@ -92,7 +92,7 @@ Each phase compiles, keeps what works, has its own tests and ends with updated d
 | 3. Dock and Bar | Dock styles that differ in use and not only in colour, folders, search, profiles; notch as a free bar | 1, 2 |
 | 4. Windows and workspaces | Zones, visual layout editor, saved workspaces, rules per app | 1, 2 |
 | 5. Scenes and Studio | Own scenes: create, copy, rename, import, export, schedule; editor with live preview | 2, 3 |
-| **6. MusicVerse** (0.5, first part done) | Done: 7 players and whole screen, 20 lyrics looks, 10 shapes for the sound, 15 themes, theme files, timing correction, tapping along. See [MusicVerse](MUSICVERSE.md). Open: order of layers, choice by time of day or music, editor inside MOCHI, more players per screen | 1 |
+| **6. MusicVerse** (0.5 and 0.6) | Done: one playback clock, honest sync modes, timing editor, 12 looks, 7 players and whole screen, 7 sound shapes, 15 themes, layers, theme files. See [MusicVerse](MUSICVERSE.md). Open: word times in the editor, choice by time of day or music, a player on each screen | 1 |
 | 7. Pulse | History, alerts, GPU, processes, MOCHI's own use, energy profiles | 2 |
 | 8. Smart | Rules that ask first, with a history and a way back | 4, 5, 7 |
 | 9. Library and assets | Everything saved in one place with search and preview; cursors and folder icons | 5 |

@@ -17,6 +17,7 @@ hidden icons: click the arrow (^), then the cloud.
    behind it, or a small dock for your own apps.
  - MusicVerse: a player and large lyrics on the desktop while music plays.
    Choose a theme on its page. Ctrl + Alt + M hides it and brings it back.
+   Lyrics too early or too late? Look at Timing on the same page.
  - Widgets: add, remove, resize, lock. Drag them anywhere on the desktop.
    Right-click one to change its look or what is in it.
    Choose Clear, Glass, Acrylic or Opaque for widgets and the taskbar.

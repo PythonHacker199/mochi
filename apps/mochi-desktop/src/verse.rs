@@ -18,12 +18,15 @@ use crate::effects::Effect;
 use crate::layout::nearest_free;
 use crate::media::Playing;
 use crate::mixer::Volume;
-use crate::player::Next;
+use crate::player::{Next, progress_wake};
 use crate::settings::WidgetSize;
 use crate::sound::Bands;
 use crate::touch::Touch;
+use style::{Moves, Palette};
 
+pub mod desk;
 pub mod players;
+pub mod style;
 pub mod visuals;
 pub mod words;
 
@@ -48,47 +51,57 @@ macro_rules! list {
 list! {
     /// The player.
     Form {
-        /// A card with everything on it.
+        /// Artwork, names, time and buttons on one card.
         #[default]
-        Glass "Glass card",
+        #[serde(rename = "glass")]
+        Card "Floating card",
         /// Small, and larger under the pointer.
         Capsule "Capsule",
-        /// The cover is the player.
-        Living "Living cover",
-        Console "Console",
-        /// Wide and low, for the lower part of the screen.
-        Cinema "Cinema shelf",
+        /// The artwork is the player.
+        #[serde(rename = "living")]
+        Album "Album cover",
+        /// One row of text on the wallpaper.
+        #[serde(rename = "quiet")]
+        Line "Minimal line",
+        /// Wide, with the title in large type.
+        Cinema "Cinematic",
+        #[serde(rename = "console")]
+        Receiver "Receiver",
         Side "Side panel",
-        /// Only names on the wallpaper.
-        Quiet "Quiet line",
+        /// Older themes without a player. [`Mix::show_player`] says that now.
         None "No player",
     }
 }
 
+impl Form {
+    /// The ones to choose from.
+    pub const SHOWN: &[Self] = Self::ALL.split_at(Self::ALL.len() - 1).0;
+}
+
 list! {
-    /// How the lyrics look and move.
+    /// How the lyrics look and move. The other names are looks of version 0.5.0 that
+    /// went, and lead to the one that comes closest.
     Look {
         #[default]
-        Cinema "Cinema",
-        Kinetic "Kinetic",
-        Floating "Floating",
-        Nerves "Neural links",
-        Orbit "Word orbit",
+        #[serde(rename = "cinema", alias = "spotlight", alias = "tunnel")]
+        Subtitle "Subtitle",
+        #[serde(alias = "rain")]
         Poetry "Poetry",
-        Waves "Waveform",
-        Dust "Particle dust",
-        Hologram "Hologram",
-        Rain "Rain on glass",
-        Tunnel "Tunnel",
-        Stars "Constellation",
-        Typewriter "Typewriter",
-        Spotlight "Spotlight",
-        Collage "Paper collage",
+        #[serde(rename = "kinetic", alias = "column", alias = "orbit", alias = "hologram")]
+        Performance "Performance",
+        Cover "Album art",
+        #[serde(alias = "waves")]
         Karaoke "Karaoke",
-        Column "Column",
-        Liquid "Liquid",
-        Terminal "Terminal",
+        #[serde(alias = "floating", alias = "dust")]
         Dream "Dream",
+        Magazine "Magazine",
+        #[serde(alias = "liquid")]
+        Pure "Pure type",
+        #[serde(rename = "nerves", alias = "stars")]
+        Linked "Linked words",
+        Typewriter "Typewriter",
+        Collage "Paper collage",
+        Terminal "Terminal",
     }
 }
 
@@ -126,8 +139,8 @@ impl Face {
         match self {
             Self::Own => None,
             Self::Theme => Some(mochi_design::prefs::DEFAULT_FONT),
-            Self::Serif => Some("Georgia"),
-            Self::Typed => Some("Consolas"),
+            Self::Serif => Some("Sitka Display"),
+            Self::Typed => Some("Cascadia Mono"),
             Self::Sign => Some("Bahnschrift"),
             Self::Hand => Some("Segoe Print"),
         }
@@ -148,18 +161,17 @@ list! {
 }
 
 list! {
-    /// How fast things move that are not tied to the song.
-    Pace { Slow "Slow", #[default] Normal "Normal", Quick "Quick" }
+    /// How much moves when something changes. It never decides when that is.
+    Motion { Subtle "Subtle", #[default] Balanced "Balanced", Expressive "Expressive" }
 }
 
-impl Pace {
-    pub const fn factor(self) -> f32 {
-        match self {
-            Self::Slow => 0.6,
-            Self::Normal => 1.0,
-            Self::Quick => 1.6,
-        }
-    }
+/// What version 0.5.0 had instead of [`Motion`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Pace {
+    Slow,
+    Normal,
+    Quick,
 }
 
 list! {
@@ -178,25 +190,19 @@ impl Room {
 }
 
 list! {
-    /// Small lights that drift around.
-    Motes { #[default] None "None", Few "A few", Many "Many" }
-}
-
-list! {
     /// What moves with the sound.
     Visual {
         #[default]
         None "None",
-        Bars "Bars",
+        Wave "Fine wave",
+        #[serde(alias = "bars", alias = "towers")]
         Mirror "Mirrored bars",
-        Towers "Equaliser",
-        Wave "Wave",
-        Ring "Ring of bars",
-        Loop "Round wave",
-        Pulse "Rings",
-        Field "Particles",
-        Lights "Coloured light",
-        Shapes "Shapes",
+        #[serde(alias = "loop", alias = "pulse")]
+        Ring "Round spectrum",
+        Field "Dot field",
+        Lights "Cover light",
+        Flow "Ridge lines",
+        Shapes "Squares",
     }
 }
 
@@ -206,12 +212,13 @@ list! {
 }
 
 impl Quality {
-    /// Seconds between two pictures. `None` for every picture the screen shows.
-    pub const fn wait(self) -> Option<f32> {
+    /// Seconds between two pictures of something that moves all the time. 0 for every
+    /// picture the screen shows. A line that comes in is always drawn smoothly.
+    pub const fn tick(self) -> f32 {
         match self {
-            Self::Low => Some(0.05),
-            Self::Balanced => Some(0.031),
-            Self::High | Self::Most => None,
+            Self::Low => 0.066,
+            Self::Balanced => 0.033,
+            Self::High | Self::Most => 0.0,
         }
     }
 
@@ -220,7 +227,7 @@ impl Quality {
             Self::Low => 0.5,
             Self::Balanced => 1.0,
             Self::High => 1.4,
-            Self::Most => 2.2,
+            Self::Most => 1.8,
         }
     }
 }
@@ -243,12 +250,15 @@ pub const SOLID: [u8; 4] = [100, 85, 70, 50];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Mix {
+    /// The layers. What is off keeps its choices.
+    pub show_player: bool,
+    pub lyrics: bool,
+    pub show_sound: bool,
+    pub cover: bool,
     pub player: Form,
     pub player_at: Spot,
     /// What the player is made of.
     pub made_of: Effect,
-    pub cover: bool,
-    pub lyrics: bool,
     pub look: Look,
     pub lyrics_at: Spot,
     pub size: WidgetSize,
@@ -257,20 +267,24 @@ pub struct Mix {
     pub ground: Ground,
     pub colors: Gradient,
     pub solid: u8,
-    pub pace: Pace,
-    pub motes: Motes,
+    pub motion: Motion,
     pub visual: Visual,
+    /// Only read, from older files.
+    #[serde(skip_serializing)]
+    pub pace: Option<Pace>,
 }
 
 impl Default for Mix {
     fn default() -> Self {
         Self {
-            player: Form::Glass,
+            show_player: true,
+            lyrics: true,
+            show_sound: true,
+            cover: true,
+            player: Form::Card,
             player_at: Spot::BottomLeft,
             made_of: Effect::Acrylic,
-            cover: true,
-            lyrics: true,
-            look: Look::Cinema,
+            look: Look::Subtitle,
             lyrics_at: Spot::Middle,
             size: WidgetSize::Medium,
             face: Face::Own,
@@ -278,9 +292,9 @@ impl Default for Mix {
             ground: Ground::Own,
             colors: Gradient::Cover,
             solid: 100,
-            pace: Pace::Normal,
-            motes: Motes::None,
+            motion: Motion::Balanced,
             visual: Visual::None,
+            pace: None,
         }
     }
 }
@@ -313,56 +327,49 @@ impl Preset {
         match self {
             Self::MidnightGlass => Mix { made_of: Effect::Glass, colors: Gradient::Moonlight, ..base },
             Self::AuroraDreams => Mix {
-                player: Form::Quiet,
+                player: Form::Line,
                 player_at: Spot::Bottom,
                 look: Look::Dream,
                 colors: Gradient::Aurora,
-                pace: Pace::Slow,
-                motes: Motes::Few,
-                visual: Visual::Lights,
                 ..base
             },
             Self::CyberpunkPulse => Mix {
-                player: Form::Console,
+                player: Form::Receiver,
                 player_at: Spot::BottomRight,
-                look: Look::Hologram,
+                look: Look::Performance,
                 colors: Gradient::Candy,
-                pace: Pace::Quick,
-                visual: Visual::Towers,
+                motion: Motion::Expressive,
                 ..base
             },
             Self::MinimalPoetry => Mix {
-                player: Form::Quiet,
+                player: Form::Line,
                 look: Look::Poetry,
                 lyrics_at: Spot::Left,
                 cover: false,
-                room: Room::Airy,
                 colors: Gradient::Moonlight,
+                motion: Motion::Subtle,
                 ..base
             },
             Self::VelvetCinema => Mix {
-                player: Form::Cinema,
+                player: Form::Line,
                 player_at: Spot::Bottom,
-                look: Look::Spotlight,
-                colors: Gradient::Ember,
-                pace: Pace::Slow,
+                look: Look::Cover,
+                colors: Gradient::Cover,
                 ..base
             },
             Self::NeonHorizon => Mix {
                 player: Form::Capsule,
                 player_at: Spot::Bottom,
-                look: Look::Nerves,
+                look: Look::Linked,
                 colors: Gradient::Ocean,
-                visual: Visual::Mirror,
+                visual: Visual::Wave,
                 ..base
             },
             Self::SoftPastel => Mix {
-                player: Form::Glass,
                 made_of: Effect::Opaque,
-                look: Look::Floating,
+                look: Look::Karaoke,
                 ground: Ground::Panel,
                 colors: Gradient::Candy,
-                motes: Motes::Few,
                 ..base
             },
             Self::DarkAcademia => Mix {
@@ -373,26 +380,22 @@ impl Preset {
                 ..base
             },
             Self::CosmicDrift => Mix {
-                player: Form::Living,
+                player: Form::Album,
                 player_at: Spot::Right,
-                look: Look::Stars,
-                colors: Gradient::Aurora,
-                motes: Motes::Many,
+                look: Look::Dream,
+                colors: Gradient::Cover,
                 visual: Visual::Field,
                 ..base
             },
-            Self::RetroWave => Mix {
-                player: Form::Console,
-                look: Look::Terminal,
-                colors: Gradient::Sunset,
-                visual: Visual::Bars,
-                ..base
-            },
+            Self::RetroWave => {
+                Mix { player: Form::Receiver, look: Look::Terminal, colors: Gradient::Sunset, ..base }
+            }
             Self::LiquidDreams => Mix {
-                player: Form::Living,
+                player: Form::Album,
                 player_at: Spot::Left,
-                look: Look::Liquid,
-                visual: Visual::Wave,
+                look: Look::Pure,
+                colors: Gradient::Cover,
+                visual: Visual::Flow,
                 ..base
             },
             Self::Monochrome => Mix {
@@ -400,38 +403,77 @@ impl Preset {
                 player_at: Spot::Bottom,
                 made_of: Effect::Opaque,
                 look: Look::Karaoke,
-                face: Face::Sign,
-                ground: Ground::Shade,
                 colors: Gradient::Moonlight,
                 ..base
             },
             Self::JapaneseZen => Mix {
-                player: Form::Quiet,
+                player: Form::Line,
                 player_at: Spot::BottomRight,
-                look: Look::Rain,
-                face: Face::Serif,
+                look: Look::Poetry,
+                lyrics_at: Spot::Right,
                 colors: Gradient::Theme,
-                pace: Pace::Slow,
+                motion: Motion::Subtle,
                 room: Room::Airy,
                 ..base
             },
             Self::ElectricBlue => Mix {
                 player: Form::Capsule,
                 player_at: Spot::Top,
-                look: Look::Kinetic,
+                look: Look::Performance,
                 colors: Gradient::Ocean,
-                pace: Pace::Quick,
+                motion: Motion::Expressive,
                 visual: Visual::Ring,
                 ..base
             },
-            Self::SunsetBoulevard => Mix {
-                player: Form::Glass,
-                look: Look::Waves,
-                colors: Gradient::Sunset,
-                visual: Visual::Pulse,
-                ..base
-            },
+            Self::SunsetBoulevard => Mix { look: Look::Magazine, colors: Gradient::Sunset, ..base },
         }
+    }
+}
+
+/// One row of settings, that can go back to how the theme has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Player,
+    MadeOf,
+    Size,
+    Solid,
+    Look,
+    Face,
+    Room,
+    Ground,
+    Colors,
+    Motion,
+    Visual,
+}
+
+impl Mix {
+    /// Whether a row is as in the other mix.
+    pub fn agrees(&self, other: &Self, part: Part) -> bool {
+        let mut changed = *self;
+        changed.take(other, part);
+        changed == *self
+    }
+
+    /// Takes over one row from the other mix.
+    pub fn take(&mut self, other: &Self, part: Part) {
+        match part {
+            Part::Player => (self.player, self.player_at) = (other.player, other.player_at),
+            Part::MadeOf => self.made_of = other.made_of,
+            Part::Size => self.size = other.size,
+            Part::Solid => self.solid = other.solid,
+            Part::Look => (self.look, self.lyrics_at) = (other.look, other.lyrics_at),
+            Part::Face => self.face = other.face,
+            Part::Room => self.room = other.room,
+            Part::Ground => self.ground = other.ground,
+            Part::Colors => self.colors = other.colors,
+            Part::Motion => self.motion = other.motion,
+            Part::Visual => self.visual = other.visual,
+        }
+    }
+
+    /// Whether something moves with the sound.
+    pub fn dances(&self) -> bool {
+        (self.show_sound && self.visual != Visual::None) || (self.show_player && self.player.dances())
     }
 }
 
@@ -456,7 +498,12 @@ pub struct Options {
     pub player_moved: Option<(i32, i32)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyrics_moved: Option<(i32, i32)>,
+    /// The theme that the mix began as.
+    pub from: Preset,
     pub mix: Mix,
+    /// How much later all lyrics should be, in milliseconds. Speakers and headphones
+    /// without a cable often play a little late.
+    pub delay: i32,
     /// How much later the lyrics of a song should be, in milliseconds.
     pub later: Vec<Later>,
 }
@@ -467,6 +514,8 @@ pub struct Later {
     pub by: i32,
 }
 
+/// The largest correction for all songs, in milliseconds.
+pub const MOST_DELAY: i32 = 2000;
 /// Corrections for more songs than this are forgotten, oldest first.
 const MOST_LATER: usize = 300;
 
@@ -483,7 +532,9 @@ impl Default for Options {
             screen: String::new(),
             player_moved: None,
             lyrics_moved: None,
-            mix: Mix::default(),
+            from: Preset::default(),
+            mix: Preset::default().mix(),
+            delay: 0,
             later: Vec::new(),
         }
     }
@@ -520,32 +571,77 @@ pub enum Change {
     Ground(Ground),
     Colors(Gradient),
     Solid(u8),
-    Pace(Pace),
-    Motes(Motes),
+    Motion(Motion),
     Visual(Visual),
+    /// The layers.
+    ShowPlayer,
+    ShowSound,
+    /// One row, or everything, as the theme has it.
+    Reset(Part),
+    ResetAll,
     Preset(Preset),
     /// One of the person's own mixes.
     Mine(usize),
+    Rename(usize),
+    /// The same once more, to try something else with it.
+    Copy(usize),
     Forget(usize),
     Save,
     /// A mix from a file.
     Bring,
+    /// The mix that is shown, into a file somewhere.
+    Export,
     /// The folder with the own mixes.
     Folder,
-    /// Lyrics of this song later (or sooner), in milliseconds.
-    Later(i32),
-    /// As the library has them.
-    InTime,
-    /// Lyrics from a file, for this song.
-    LyricsFile,
-    /// Open them in a text editor, and take over what was changed there.
-    LyricsEdit,
-    LyricsRead,
-    /// Tap along to give each line its time.
-    TapStart,
+    /// How much later the lyrics of this song come, in milliseconds. Less than 0 is sooner.
+    LaterTo(i32),
+    /// All lyrics later, for speakers that play late.
+    Delay(i32),
+    /// Turn lyrics without times.
+    Turn(i8),
+    /// Something in the timing editor.
+    Desk(Desk),
+}
+
+/// What can be done with the lyrics in the timing editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Desk {
+    /// Open the editor with the lyrics of the song, and leave it.
+    Open,
+    Close,
+    /// Take them from a file, or write a new page.
+    Import,
+    New,
+    Save,
+    /// As they were before they were saved the last time.
+    Restore,
+    /// As they were when the editor opened.
+    Discard,
+    Undo,
+    Redo,
+    /// The chosen row starts now.
     Tap,
-    TapBack,
-    TapStop,
+    /// Work on this row.
+    Row(usize),
+    /// Play from a little before this row.
+    Play(usize),
+    /// This row starts now.
+    Now(usize),
+    /// This row starts so many milliseconds later.
+    Nudge(usize, i32),
+    /// Nobody knows when this row starts.
+    Clear(usize),
+    Text(usize),
+    /// Type the time.
+    Time(usize),
+    Add(usize),
+    Remove(usize),
+    Up(usize),
+    Down(usize),
+    /// All rows, in milliseconds.
+    Shift(i32),
+    /// Up and down the page, in rows.
+    Scroll(i32),
 }
 
 impl Options {
@@ -560,7 +656,9 @@ impl Options {
             Change::Listen => self.listen = !self.listen,
             Change::Quality(quality) => self.quality = quality,
             Change::Keys(keys) => self.keys = keys,
-            Change::Player(form) => (mix.player, self.player_moved) = (form, None),
+            Change::Player(form) => {
+                (mix.player, mix.show_player, self.player_moved) = (form, true, None);
+            }
             Change::PlayerAt(spot) => (mix.player_at, self.player_moved) = (spot, None),
             Change::MadeOf(effect) => mix.made_of = effect,
             Change::Cover => mix.cover = !mix.cover,
@@ -573,28 +671,25 @@ impl Options {
             Change::Ground(ground) => mix.ground = ground,
             Change::Colors(colors) => mix.colors = colors,
             Change::Solid(solid) => mix.solid = solid.clamp(30, 100),
-            Change::Pace(pace) => mix.pace = pace,
-            Change::Motes(motes) => mix.motes = motes,
-            Change::Visual(visual) => mix.visual = visual,
-            Change::Preset(preset) => self.use_mix(preset.mix()),
-            Change::Hide
-            | Change::Full
-            | Change::Screen(_)
-            | Change::MoveLyrics
-            | Change::Mine(_)
-            | Change::Forget(_)
-            | Change::Save
-            | Change::Bring
-            | Change::Folder
-            | Change::Later(_)
-            | Change::InTime
-            | Change::LyricsFile
-            | Change::LyricsEdit
-            | Change::LyricsRead
-            | Change::TapStart
-            | Change::Tap
-            | Change::TapBack
-            | Change::TapStop => return false,
+            Change::Motion(motion) => mix.motion = motion,
+            Change::Visual(visual) => (mix.visual, mix.show_sound) = (visual, true),
+            Change::ShowPlayer => mix.show_player = !mix.show_player,
+            Change::ShowSound => mix.show_sound = !mix.show_sound,
+            Change::Reset(part) => {
+                mix.take(&self.from.mix(), part);
+                match part {
+                    Part::Player => self.player_moved = None,
+                    Part::Look => self.lyrics_moved = None,
+                    _ => {}
+                }
+            }
+            Change::ResetAll => self.use_mix(self.from.mix()),
+            Change::Preset(preset) => {
+                self.from = preset;
+                self.use_mix(preset.mix());
+            }
+            Change::Delay(by) => self.delay = by.clamp(-MOST_DELAY, MOST_DELAY),
+            _ => return false,
         }
         true
     }
@@ -608,6 +703,7 @@ impl Options {
     /// A file edited by hand can hold anything.
     pub fn tame(&mut self) {
         self.mix.tame();
+        self.delay = self.delay.clamp(-MOST_DELAY, MOST_DELAY);
         let extra = self.later.len().saturating_sub(MOST_LATER);
         self.later.drain(..extra);
         self.later.iter_mut().for_each(|l| l.by = l.by.clamp(-60_000, 60_000));
@@ -628,13 +724,21 @@ impl Options {
 
     /// Whether anything moves with the sound.
     pub fn dances(&self) -> bool {
-        self.on && self.listen && (self.mix.visual != Visual::None || self.mix.player.dances())
+        self.on && self.listen && self.mix.dances()
     }
 }
 
 impl Mix {
     fn tame(&mut self) {
         self.solid = self.solid.clamp(30, 100);
+        if self.player == Form::None {
+            (self.player, self.show_player) = (Form::Card, false);
+        }
+        match self.pace.take() {
+            Some(Pace::Slow) => self.motion = Motion::Subtle,
+            Some(Pace::Quick) => self.motion = Motion::Expressive,
+            _ => {}
+        }
         if self.made_of == Effect::Auto {
             self.made_of = Effect::Acrylic;
         }
@@ -642,21 +746,29 @@ impl Mix {
 }
 
 /// Everything that is needed to draw a mix.
+#[derive(Clone, Copy)]
 pub struct Show<'a> {
     pub res: &'a Resources,
     pub design: &'a Design,
     pub mix: &'a Mix,
     pub playing: Option<&'a Playing>,
     pub lyrics: Option<&'a Arc<Lyrics>>,
-    /// Where the song is, in seconds.
+    /// Where the lyrics are, in seconds. It comes from the song's clock and from nowhere
+    /// else.
     pub now: f64,
+    /// The first line of lyrics without times, and the keys that turn them.
+    pub page: usize,
+    pub keys: &'a str,
     /// Seconds for what moves by itself.
     pub time: f32,
     pub volume: Option<Volume>,
+    /// The sound, or [`visuals::SILENCE`].
     pub bands: &'a Bands,
+    /// Whether MOCHI hears the sound at the moment.
+    pub listens: bool,
     /// Nothing may move, only change.
     pub still: bool,
-    pub detail: f32,
+    pub quality: Quality,
     /// Milliseconds since the last picture.
     pub elapsed: f32,
 }
@@ -664,10 +776,6 @@ pub struct Show<'a> {
 impl Show<'_> {
     fn trio(&self, keep: &players::Keep) -> Trio {
         self.mix.colors.trio(self.design, keep.player.colors())
-    }
-
-    fn moves(&self) -> bool {
-        !self.still && self.playing.is_some_and(|p| p.playing)
     }
 
     fn stage<'b>(
@@ -688,8 +796,6 @@ impl Show<'_> {
             playing: self.playing,
             volume: self.volume,
             bands: self.bands,
-            time: self.time * self.mix.pace.factor(),
-            detail: self.detail,
             elapsed: self.elapsed,
             still: self.still,
             upwards: false,
@@ -711,7 +817,20 @@ impl Show<'_> {
         let mut next = Next::Never;
         let all = area.inset(-40.0);
         canvas.faded(all, f32::from(self.mix.solid) / 100.0, || next = keep.draw(&stage, touch));
-        next
+        if self.mix.player.dances() { next.sooner(self.hears()) } else { next }
+    }
+
+    /// The next picture of something that follows the sound.
+    fn hears(&self) -> Next {
+        let runs = self.playing.is_some_and(Playing::runs);
+        match (self.listens && runs, self.bands.iter().any(|band| *band > 0.0)) {
+            (false, _) => Next::Never,
+            // Quiet: only look again from time to time.
+            (true, false) => Next::After(0.12),
+            (true, true) if self.still => Next::After(0.25),
+            (true, true) if self.quality.tick() > 0.0 => Next::After(self.quality.tick()),
+            (true, true) => Next::Frame,
+        }
     }
 
     /// What moves with the sound, and the lyrics in front of it.
@@ -727,7 +846,7 @@ impl Show<'_> {
         let trio = self.trio(keep);
         let mut next = Next::Never;
         canvas.faded(area, f32::from(self.mix.solid) / 100.0, || {
-            next = self.visuals(canvas, area, trio);
+            next = self.visuals(canvas, behind, area, trio);
             if let Some(lyrics) = self.lyrics.filter(|_| self.mix.lyrics) {
                 let stage = words::Stage {
                     canvas,
@@ -738,11 +857,13 @@ impl Show<'_> {
                     lyrics,
                     mix: self.mix,
                     trio,
+                    playing: self.playing,
+                    player: &keep.player,
                     now: self.now,
-                    time: self.time * self.mix.pace.factor(),
-                    playing: self.playing.is_some_and(|p| p.playing),
-                    still: self.still,
-                    detail: self.detail,
+                    page: self.page,
+                    keys: self.keys,
+                    time: self.time,
+                    moves: Moves::of(self.mix.motion, self.still),
                 };
                 next = next.sooner(words.draw(&stage));
             }
@@ -750,19 +871,20 @@ impl Show<'_> {
         next
     }
 
-    fn visuals(&self, canvas: &Canvas, area: Rect, trio: Trio) -> Next {
-        let (visual, motes) = (self.mix.visual, self.mix.motes);
-        if visual == Visual::None && motes == Motes::None {
+    fn visuals(&self, canvas: &Canvas, behind: Option<&Behind>, area: Rect, trio: Trio) -> Next {
+        let words = self.lyrics.is_some() && self.mix.lyrics;
+        // A look with a surface of its own hides what lies behind it.
+        if !self.mix.show_sound || self.mix.visual == Visual::None || (words && self.mix.look.covers()) {
             return Next::Never;
         }
+        let light = Effect::Clear.design(self.design, behind, area).theme.color.text.luminance() < 0.5;
+        let palette = Palette::on_picture(trio, light);
         // In front of it people want to read.
-        let alpha = if self.lyrics.is_some() && self.mix.lyrics { 0.5 } else { 0.95 };
-        let time = self.time * self.mix.pace.factor();
-        let scene =
-            visuals::Scene { canvas, area, bands: self.bands, trio, time, detail: self.detail, alpha };
-        scene.draw(visual);
-        scene.motes(motes);
-        if self.moves() { Next::Frame } else { Next::Never }
+        let ink = palette.accent.fade(if words { 0.42 } else { 0.95 });
+        let trio = trio.map(|color| color.fade(if words { 0.6 } else { 1.0 }));
+        let detail = self.quality.detail();
+        visuals::Scene { canvas, area, bands: self.bands, ink, trio, detail }.draw(self.mix.visual);
+        self.hears()
     }
 
     /// Player, sound and lyrics on the whole screen.
@@ -777,43 +899,27 @@ impl Show<'_> {
         keep.player.take_cover(canvas, self.playing);
         let trio = self.trio(keep);
         let room = self.stage(canvas, None, area, trio).full(&mut keep.player, touch);
-        if self.playing.is_none() {
-            return Next::Never;
-        }
-        // It is dark here, whatever the wallpaper is like.
-        let ground = match self.mix.ground {
-            Ground::Bare => Ground::Shade,
-            Ground::Own if self.mix.look.ground() == Ground::Bare => Ground::Shade,
-            other => other,
-        };
-        let mix = Mix { ground, solid: 100, ..*self.mix };
+        let Some(playing) = self.playing else { return Next::Never };
+        let mix = Mix { solid: 100, ..*self.mix };
         let show = Show { mix: &mix, ..*self };
-        let next = show.visuals(canvas, room, trio);
+        let next = progress_wake(playing);
         if show.lyrics.is_none() || !mix.lyrics {
-            if mix.visual == Visual::None {
-                let text = "No lyrics in time with this song";
-                let white = mochi_design::Color::WHITE.fade(0.75);
-                canvas.text(
-                    room,
-                    text,
-                    mochi_design::tokens::Text::Heading,
-                    white,
-                    mochi_paint::Align::Center,
-                );
+            if mix.visual == Visual::None || !mix.show_sound {
+                let white = mochi_design::Color::WHITE.fade(0.7);
+                let text = "No lyrics for this song";
+                let style = mochi_design::tokens::Text::Heading;
+                canvas.text(room, text, style, white, mochi_paint::Align::Center);
             }
-            return if show.moves() { Next::Frame } else { next };
+            return next.sooner(show.visuals(canvas, None, room, trio));
         }
-        let quiet = Mix { visual: Visual::None, motes: Motes::None, ..mix };
-        let show = Show { mix: &quiet, ..show };
         let (w, h) = mix.look.size();
-        let scale = (room.w * 0.92 / w).min(room.h / h).min(2.2);
+        let scale = (room.w * 0.86 / w).min(room.h / h).clamp(0.05, 2.4);
         let at = (room.x + (room.w - w * scale) / 2.0, room.y + (room.h - h * scale) / 2.0);
         let mut words_next = Next::Never;
         canvas.placed(at.0, at.1, scale, || {
             words_next = show.words(canvas, None, Rect::new(0.0, 0.0, w, h), keep, words);
         });
-        let next = next.sooner(words_next);
-        if show.moves() { Next::Frame } else { next }
+        next.sooner(words_next)
     }
 
     /// The whole mix on a small screen, for the gallery. It cannot be clicked.
@@ -825,10 +931,11 @@ impl Show<'_> {
         taken: &[Rect],
         keep: &mut players::Keep,
         words: &mut words::Words,
-    ) {
+    ) -> Next {
         let mut taken = taken.to_vec();
+        let mut next = Next::Never;
         let scale = self.mix.size.scale();
-        if self.mix.player != Form::None
+        if self.mix.show_player
             && let Some((rect, scale)) =
                 arrange(self.mix.player.size(), self.mix.player_at, None, &taken, free, scale)
         {
@@ -836,17 +943,19 @@ impl Show<'_> {
             let (area, behind) = lay(rect, scale, behind);
             canvas.placed(rect.x, rect.y, scale, || {
                 let upwards = rect.y + rect.h / 2.0 > free.y + free.h / 2.0;
-                self.player(canvas, behind.as_ref(), area, upwards, keep, &mut Touch::default());
+                next = self.player(canvas, behind.as_ref(), area, upwards, keep, &mut Touch::default());
             });
         }
-        if let Some((rect, scale)) =
-            arrange(self.mix.look.size(), self.mix.lyrics_at, None, &taken, free, scale)
+        if (self.mix.lyrics || has_visuals(self.mix))
+            && let Some((rect, scale)) =
+                arrange(self.mix.look.size(), self.mix.lyrics_at, None, &taken, free, scale)
         {
             let (area, behind) = lay(rect, scale, behind);
             canvas.placed(rect.x, rect.y, scale, || {
-                self.words(canvas, behind.as_ref(), area, keep, words);
+                next = next.sooner(self.words(canvas, behind.as_ref(), area, keep, words));
             });
         }
+        next
     }
 }
 
@@ -861,7 +970,7 @@ fn lay<'a>(rect: Rect, scale: f32, behind: Option<&Behind<'a>>) -> (Rect, Option
 
 /// Whether something of it stays in the background when nothing is sung.
 pub fn has_visuals(mix: &Mix) -> bool {
-    mix.visual != Visual::None || mix.motes != Motes::None
+    mix.show_sound && mix.visual != Visual::None
 }
 
 /// What a song is called in the settings.
@@ -962,10 +1071,13 @@ pub fn arrange(
 /// Between the edge of the screen and a player.
 const EDGE: f32 = 20.0;
 
-/// Written for MOCHI, to show themes when nothing is playing.
+/// Written for MOCHI, to show themes when nothing is playing. Two of the lines have times
+/// for their words, as some files do.
 const SAMPLE: &str = "[00:00.00]Morning light on quiet screens\n[00:04.00]Little clouds in blue and cream\n\
-    [00:08.00]Stay a while, the day is new\n[00:12.00]I saved a patch of sky for you\n\
-    [00:16.00]Soft and slow we drift along\n[00:20.00]Humming half a sleepy song";
+    [00:08.00]<00:08.00>Stay <00:08.45>a <00:08.70>while, <00:09.60>the <00:09.90>day <00:10.40>is <00:10.70>new\n\
+    [00:12.00]I saved a patch of sky for you\n\
+    [00:16.00]<00:16.00>Soft <00:16.60>and <00:16.90>slow <00:17.60>we <00:17.90>drift <00:18.40>along\n\
+    [00:20.00]Humming half a sleepy song";
 /// The sample starts again after this many seconds.
 pub const SAMPLE_LENGTH: f64 = 24.0;
 
@@ -993,6 +1105,30 @@ mod tests {
             assert_eq!(Saved::read(&file), Ok(saved));
         }
         assert_eq!(mine(&folder).len(), Preset::ALL.len());
+        // A theme of version 0.5.0, with looks and choices that are gone.
+        let old = folder.join("old.toml");
+        let text = "name = \"Old\"\nplayer = \"none\"\nlook = \"hologram\"\nvisual = \"towers\"\n\
+                    motes = \"many\"\npace = \"quick\"\nsolid = 85";
+        std::fs::write(&old, text).expect("writes");
+        let mix = Saved::read(&old).expect("still reads").mix;
+        assert_eq!((mix.show_player, mix.look, mix.visual), (false, Look::Performance, Visual::Mirror));
+        assert_eq!((mix.motion, mix.solid), (Motion::Expressive, 85));
+        for name in ["glass", "capsule", "living", "console", "cinema", "side", "quiet"] {
+            std::fs::write(&old, format!("name = \"x\"\nplayer = \"{name}\"")).expect("writes");
+            assert!(Saved::read(&old).is_ok_and(|saved| saved.mix.show_player), "{name}");
+        }
+        for name in "cinema kinetic floating nerves orbit poetry waves dust hologram rain tunnel stars \
+                     typewriter spotlight collage karaoke column liquid terminal dream"
+            .split(' ')
+        {
+            std::fs::write(&old, format!("name = \"x\"\nlook = \"{name}\"")).expect("writes");
+            assert!(Saved::read(&old).is_ok(), "{name}");
+        }
+        for name in "none bars mirror towers wave ring loop pulse field lights shapes".split(' ') {
+            std::fs::write(&old, format!("name = \"x\"\nvisual = \"{name}\"")).expect("writes");
+            assert!(Saved::read(&old).is_ok(), "{name}");
+        }
+        std::fs::remove_file(old).expect("cleans up");
         let odd = folder.join("odd.toml");
         for text in ["", "name = \"\"", "name = \"x\"\nlook = \"nothing like it\"", "\u{0}\u{1}", "[["] {
             std::fs::write(&odd, text).expect("writes");
@@ -1016,7 +1152,7 @@ mod tests {
                 let free = Rect::new(left, 0.0, w, h);
                 let notch = Rect::new(left + w / 2.0 - 120.0, 0.0, 240.0, 40.0);
                 let card = Rect::new(left + w - 440.0, 270.0, 410.0, 195.0);
-                for form in Form::ALL.iter().filter(|form| **form != Form::None) {
+                for form in Form::SHOWN {
                     for (index, spot) in Spot::ALL.iter().enumerate() {
                         let moved = [None, Some((-9000, 5000)), Some((left as i32 + 700, 60))][index % 3];
                         let mut taken = vec![notch, card];
@@ -1035,7 +1171,8 @@ mod tests {
                 }
             }
         }
-        assert!(found > 5000, "{found} of 7560 had room");
+        let all = 6 * Form::SHOWN.len() * Spot::ALL.len() * Look::ALL.len();
+        assert!(found * 10 > all * 9, "{found} of {all} had room");
         let tiny = Rect::new(0.0, 0.0, 200.0, 60.0);
         assert_eq!(arrange((400.0, 200.0), Spot::Middle, None, &[], tiny, 1.0), None);
     }
@@ -1047,10 +1184,29 @@ mod tests {
         for preset in Preset::ALL {
             assert!(options.apply(Change::Preset(*preset)));
             assert!(options.on && !options.listen && !options.dances(), "{preset:?}");
+            assert_eq!((options.from, options.mix), (*preset, preset.mix()));
         }
         options.apply(Change::Listen);
+        options.apply(Change::Visual(Visual::Wave));
         assert!(options.dances());
         assert!(!options.apply(Change::Hide) && !options.apply(Change::Save));
+    }
+
+    #[test]
+    fn a_row_can_go_back_to_the_theme_and_layers_keep_their_choices() {
+        let mut options = Options::default();
+        options.apply(Change::Preset(Preset::DarkAcademia));
+        let theme = Preset::DarkAcademia.mix();
+        options.apply(Change::Player(Form::Capsule));
+        options.apply(Change::PlayerAt(Spot::Top));
+        options.apply(Change::Colors(Gradient::Ocean));
+        assert!(!options.mix.agrees(&theme, Part::Player) && !options.mix.agrees(&theme, Part::Colors));
+        options.apply(Change::Reset(Part::Player));
+        assert!(options.mix.agrees(&theme, Part::Player) && !options.mix.agrees(&theme, Part::Colors));
+        options.apply(Change::ShowPlayer);
+        assert!(!options.mix.show_player && options.mix.player == theme.player);
+        options.apply(Change::ResetAll);
+        assert_eq!(options.mix, theme);
     }
 
     #[test]

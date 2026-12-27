@@ -26,6 +26,12 @@ pub enum Action {
     Scrub,
     /// Jump to a line of the lyrics.
     Line(usize),
+    /// Lyrics without times go on, or back, by so many lines.
+    Turn(i8),
+    /// The correction of this song's lyrics, and the one for all songs. The pointer says
+    /// how much.
+    Later,
+    Delay,
     FocusToggle,
     FocusReset,
     /// Another length, in minutes.
@@ -68,7 +74,7 @@ pub enum Action {
 impl Action {
     /// Whether it follows the pointer while the button is held.
     pub const fn slides(self) -> bool {
-        matches!(self, Self::Volume | Self::AppVolume(_))
+        matches!(self, Self::Volume | Self::AppVolume(_) | Self::Later | Self::Delay)
     }
 }
 

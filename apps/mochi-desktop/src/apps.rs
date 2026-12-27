@@ -186,16 +186,6 @@ pub fn open(source: &str) -> bool {
     result.0 as isize > 32
 }
 
-/// Opens a file with one certain program.
-pub fn open_with(program: &str, file: &std::path::Path) -> bool {
-    // The quotes keep a path with spaces together; a path cannot have quotes itself.
-    let file = HSTRING::from(format!("\"{}\"", file.display()));
-    // SAFETY: the strings outlive the call.
-    let result =
-        unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(program), &file, None, SW_SHOWNORMAL) };
-    result.0 as isize > 32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

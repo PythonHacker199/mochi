@@ -2,7 +2,7 @@
 //! screen readers work in it.
 
 use mochi_design::ThemeId;
-use mochi_music::Style;
+use mochi_music::{Style, Sync};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result};
@@ -18,7 +18,7 @@ use crate::scenes::Scene;
 use crate::settings::{Settings, SetupBar, TaskbarMode, WidgetSize};
 use crate::setups::Setup;
 use crate::skins::Skin;
-use crate::verse::{self, Change, Form as PlayerForm, Look, Mix, Preset, Spot, Visual};
+use crate::verse::{self, Change, Desk, Form as PlayerForm, Look, Mix, Motion, Preset, Spot, Visual};
 use crate::wallpaper::Source;
 use crate::widgets::{Group, Widget};
 
@@ -243,12 +243,16 @@ pub struct Now<'a> {
 
 /// What the menus of MusicVerse show besides the settings.
 pub struct Music {
-    /// Whether the song has lyrics, and by how much they are corrected.
-    pub song: Option<(bool, i32)>,
+    /// What is known about the times of the song's lyrics, if it has any, and by how much
+    /// they are corrected.
+    pub song: Option<(Option<Sync>, i32)>,
     /// The person's own mixes.
     pub mine: Vec<(String, Mix)>,
     pub away: bool,
 }
+
+/// Corrections to choose from, in milliseconds. Less is sooner.
+pub const STEPS: [i32; 7] = [-500, -250, -100, 0, 100, 250, 500];
 
 /// A submenu with one tick.
 fn pick<T: Copy + PartialEq>(
@@ -298,36 +302,50 @@ fn music_options(
     }
     themes.line()?;
     themes.item(list, "Save this one…", false, Choice::Music(Change::Save))?;
-    themes.item(list, "Bring one from a file…", false, Choice::Music(Change::Bring))?;
+    themes.item(list, "Import a theme…", false, Choice::Music(Change::Bring))?;
+    themes.item(list, "Export this one…", false, Choice::Music(Change::Export))?;
     themes.item(list, "Folder with your themes…", false, Choice::Music(Change::Folder))?;
     menu.group("Theme", themes)?;
-    pick(list, &menu, "Player", PlayerForm::ALL, mix.player, PlayerForm::label, Change::Player)?;
+    let layers = Menu::new()?;
+    for (label, on, change) in [
+        ("Player", mix.show_player, Change::ShowPlayer),
+        ("Lyrics", mix.lyrics, Change::Lyrics),
+        ("Artwork", mix.cover, Change::Cover),
+        ("Sound shape", mix.show_sound, Change::ShowSound),
+    ] {
+        layers.item(list, label, on, Choice::Music(change))?;
+    }
+    menu.group("Layers", layers)?;
+    pick(list, &menu, "Player", PlayerForm::SHOWN, mix.player, PlayerForm::label, Change::Player)?;
     pick(list, &menu, "Place of the player", Spot::ALL, mix.player_at, Spot::label, Change::PlayerAt)?;
     pick(list, &menu, "Look of the lyrics", Look::ALL, mix.look, Look::label, Change::Look)?;
     pick(list, &menu, "Place of the lyrics", Spot::ALL, mix.lyrics_at, Spot::label, Change::LyricsAt)?;
-    pick(list, &menu, "Moves with the sound", Visual::ALL, mix.visual, Visual::label, Change::Visual)?;
-    menu.item(list, "Show the lyrics", mix.lyrics, Choice::Music(Change::Lyrics))?;
+    pick(list, &menu, "Shape for the sound", Visual::ALL, mix.visual, Visual::label, Change::Visual)?;
+    pick(list, &menu, "Movement", Motion::ALL, mix.motion, Motion::label, Change::Motion)?;
     if options.on {
         menu.item(list, "Move the lyrics", false, Choice::Music(Change::MoveLyrics))?;
     }
     menu.line()?;
-    if let Some((found, by)) = now.song {
+    if let Some((sync, by)) = now.song {
         let song = Menu::new()?;
-        if found {
-            song.item(list, "Half a second sooner", false, Choice::Music(Change::Later(-500)))?;
-            song.item(list, "A little sooner", false, Choice::Music(Change::Later(-100)))?;
-            song.item(list, "A little later", false, Choice::Music(Change::Later(100)))?;
-            song.item(list, "Half a second later", false, Choice::Music(Change::Later(500)))?;
-            if by != 0 {
-                let label = format!("Take back the correction ({:+.1} s)", f64::from(by) / 1000.0);
-                song.item(list, &label, false, Choice::Music(Change::InTime))?;
+        if sync.is_some_and(|sync| sync != Sync::None) {
+            for step in STEPS {
+                let label = match step {
+                    0 => "In time (0)".to_owned(),
+                    step if step < 0 => format!("{} ms sooner", -step),
+                    step => format!("{step} ms later"),
+                };
+                song.item(list, &label, step == by, Choice::Music(Change::LaterTo(step)))?;
             }
-            song.item(list, "Tap along to set the times…", false, Choice::Music(Change::TapStart))?;
+            song.line()?;
+        } else if sync.is_some() {
+            song.item(list, "Next line", false, Choice::Music(Change::Turn(1)))?;
+            song.item(list, "Previous line", false, Choice::Music(Change::Turn(-1)))?;
             song.line()?;
         }
-        song.item(list, "Take them from a file…", false, Choice::Music(Change::LyricsFile))?;
-        song.item(list, "Edit them…", false, Choice::Music(Change::LyricsEdit))?;
-        song.item(list, "Read them again after editing", false, Choice::Music(Change::LyricsRead))?;
+        song.item(list, "Edit words and times…", false, Choice::Music(Change::Desk(Desk::Open)))?;
+        song.item(list, "Take them from a file…", false, Choice::Music(Change::Desk(Desk::Import)))?;
+        song.item(list, "Write them…", false, Choice::Music(Change::Desk(Desk::New)))?;
         menu.group("Lyrics of this song", song)?;
     }
     menu.item(list, "In front of other windows", options.front, Choice::Music(Change::Front))?;

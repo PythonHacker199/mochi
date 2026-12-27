@@ -44,6 +44,9 @@ impl Pose {
 
 /// How long a piece takes to arrive, and a line to leave, in seconds.
 const ARRIVE: f64 = 0.42;
+/// A line that is only known as a whole runs through its pieces this quickly. That is
+/// how it enters, and says nothing about when a word is sung.
+const ENTER: f64 = 0.22;
 const LEAVE: f64 = 0.28;
 
 impl Style {
@@ -102,9 +105,20 @@ impl Style {
         pose
     }
 
+    /// When a piece starts to move: with its word if that is known, and otherwise with
+    /// its line. `part` is its place in the line, from 0 to 1.
+    pub fn starts(self, line: &Line, word: f64, part: f64) -> f64 {
+        match self {
+            _ if line.timed => word,
+            Self::Flow | Self::Glow | Self::Pop => line.start,
+            Self::Wave | Self::Type | Self::Float => line.start + ENTER * part,
+        }
+    }
+
     /// True while something in `line` moves, so the player can sleep otherwise.
     pub fn busy(self, line: &Line, now: f64) -> bool {
-        let sung = line.words.last().map_or(line.start, |w| w.end);
+        let sung =
+            if line.timed { line.words.last().map_or(line.start, |w| w.end) } else { line.start + ENTER };
         now < sung + ARRIVE
             || (self != Self::Flow && now >= line.leave() - LEAVE && now <= line.leave() + 0.05)
     }
@@ -162,20 +176,31 @@ mod tests {
 
     #[test]
     fn busy_covers_all_movement() {
-        let line = Lyrics::parse("[00:01.00]one two three\n[00:09.00]next", 20.0).lines.remove(0);
-        for style in Style::ALL {
-            let mut now = line.start;
-            while now < line.end {
-                let moving = line.words.iter().any(|w| {
-                    style.pose(now, w.start, line.leave()) != style.pose(now + 0.016, w.start, line.leave())
-                });
-                assert!(
-                    !moving || style.busy(&line, now) || style.busy(&line, now + 0.016),
-                    "{style:?} {now}"
-                );
-                now += 0.016;
+        for text in ["one two three", "<00:01.00>one <00:01.80>two <00:02.50>three<00:03.00>"] {
+            let line = Lyrics::parse(&format!("[00:01.00]{text}\n[00:09.00]next"), 20.0).lines.remove(0);
+            for style in Style::ALL {
+                let starts: Vec<_> =
+                    (0..3).map(|i| style.starts(&line, line.words[i].start, i as f64 / 2.0)).collect();
+                let mut now = line.start;
+                while now < line.end {
+                    let pose = |now, start: &f64| style.pose(now, *start, line.leave());
+                    let moving = starts.iter().any(|start| pose(now, start) != pose(now + 0.016, start));
+                    let busy = style.busy(&line, now) || style.busy(&line, now + 0.016);
+                    assert!(!moving || busy, "{style:?} {now}");
+                    now += 0.016;
+                }
+                assert!(!style.busy(&line, 4.8), "{style:?} should rest");
             }
-            assert!(!style.busy(&line, 6.0), "{style:?} should rest");
+        }
+    }
+
+    #[test]
+    fn a_line_without_word_times_moves_as_one() {
+        let line = Lyrics::parse("[00:10.00]one two three four\n[00:20.00]next", 30.0).lines.remove(0);
+        for style in Style::ALL {
+            // Everything is on its way at once, however long the line is sung.
+            let last = style.starts(&line, line.words[3].start, 1.0);
+            assert!((10.0..=10.0 + ENTER).contains(&last), "{style:?}");
         }
     }
 

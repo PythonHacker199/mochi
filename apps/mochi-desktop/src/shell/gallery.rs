@@ -113,6 +113,9 @@ pub(super) fn close() {
 pub(super) fn key(code: u16) -> bool {
     // SAFETY: plain query.
     let back = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
+    if super::music::desk_key(VIRTUAL_KEY(code)) {
+        return true;
+    }
     let key = match VIRTUAL_KEY(code) {
         VK_ESCAPE => {
             close();
@@ -202,6 +205,7 @@ impl Shell {
                 outside: &self.outside,
                 view: &view,
                 music: &music,
+                desk: self.verse.desk.as_ref(),
             };
             next = studio.draw(&stage, touch);
         })?;

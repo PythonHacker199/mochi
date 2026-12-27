@@ -32,6 +32,7 @@ use crate::wallpaper::Source;
 use crate::widgets::{self, Group, Keep, Panel, View, Widget};
 
 pub mod music;
+mod timing;
 use music::Sample;
 
 /// The inside of the window, in DIPs.
@@ -153,6 +154,8 @@ pub struct Stage<'a> {
     pub outside: &'a Outside,
     pub view: &'a View<'a>,
     pub music: &'a crate::menu::Music,
+    /// The lyrics that somebody works on.
+    pub desk: Option<&'a crate::verse::desk::Desk>,
 }
 
 impl Studio {
@@ -177,7 +180,7 @@ impl Studio {
         canvas.clear(color.background);
         stage.side(self.page, touch);
         let area = Rect::new(SIDE + EDGE, 84.0, SIZE.0 - SIDE - EDGE * 2.0, SIZE.1 - 84.0 - 20.0);
-        let mut moving = false;
+        let (mut moving, mut soon) = (false, Next::Never);
         match self.page {
             Page::Setups => {
                 stage.title("Setups", "One click changes everything. Your notes and lists stay.");
@@ -212,13 +215,17 @@ impl Studio {
                     "MusicVerse",
                     "A player and large lyrics on your desktop, for the music of any app.",
                 );
-                moving = self.music(stage, area, touch);
+                soon = self.music(stage, area, touch);
             }
         }
         if let Some((rect, _)) = self.focus.and_then(|focus| touch.targets.get(focus)) {
             canvas.outline(rect.inset(-4.0), 16.0, 2.5, color.focus);
         }
-        if moving && stage.design.animation > 0.0 { Next::After(0.033) } else { Next::Never }
+        if moving && stage.design.animation > 0.0 {
+            soon = soon.sooner(Next::After(0.033));
+        }
+        // The window is drawn by a timer, so every picture means a short wait.
+        if soon == Next::Frame { Next::After(0.016) } else { soon }
     }
 
     /// Whether a target should show that it can be used now.

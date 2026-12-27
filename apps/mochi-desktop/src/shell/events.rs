@@ -150,19 +150,19 @@ impl Shell {
                 format!("{} · {}", track.title, track.artist)
             };
             let Words::Found(lyrics) = &self.words else { return name };
-            if !playing.playing {
+            if !playing.runs() {
                 return name;
             }
-            let now = playing.position();
+            let now = playing.sung();
             let current =
                 lyrics.line_at(now).map(|index| &lyrics.lines[index]).filter(|line| now < line.leave());
             let next = lyrics.lines.iter().map(|line| line.start).find(|start| *start > now);
             let change =
                 current.map(|line| line.leave()).into_iter().chain(next).fold(f64::INFINITY, f64::min);
-            if change.is_finite() {
-                set_timer(NEXT_LINE, ((change - now) * 1000.0).ceil() as u32 + 10);
+            if let Some(wait) = playing.until(change) {
+                set_timer(NEXT_LINE, (wait * 1000.0).ceil() as u32 + 1);
             }
-            current.map_or(name, mochi_music::Line::text)
+            current.map_or(name, mochi_music::Line::row)
         });
         if song != self.song {
             (self.song, self.notch_pane.dirty) = (song, true);
@@ -225,6 +225,7 @@ impl Shell {
             }
             Action::Tab(tab) => self.turn_notch(tab),
             Action::Volume => self.set_volume((x - rect.x) / rect.w),
+            Action::Later | Action::Delay => self.slide_words(action, (x - rect.x) / rect.w),
             Action::AppVolume(index) => {
                 self.mixer.set_app(index, (x - rect.x) / rect.w);
                 self.notch_pane.dirty = true;
@@ -276,12 +277,18 @@ impl Shell {
                 self.media.command(Command::Seek(length * part));
             }
             Action::Line(index) => {
+                let later = self.playing.as_ref().map_or(0.0, |playing| playing.later);
                 if let Words::Found(lyrics) = &self.words
                     && let Some(line) = lyrics.lines.get(index)
                 {
-                    self.media.command(Command::Seek(line.start));
+                    if lyrics.sync == mochi_music::Sync::None {
+                        self.turn_to(index);
+                    } else {
+                        self.media.command(Command::Seek((line.start + later).max(0.0)));
+                    }
                 }
             }
+            Action::Turn(by) => self.turn(by.into()),
         }
         None
     }
@@ -306,11 +313,19 @@ impl Shell {
 
     /// The wheel over the notch: up and down for the volume, sideways for the song.
     fn wheel(&mut self, kind: Kind, amount: i16, sideways: bool) {
+        let turns = f32::from(amount) / 120.0;
+        if kind == Kind::Gallery {
+            return self.scroll_desk(-(turns * 3.0) as isize);
+        }
         if !matches!(kind, Kind::Notch | Kind::Player | Kind::Full) {
             return;
         }
-        let turns = f32::from(amount) / 120.0;
-        if !sideways {
+        let on = self.pane(kind).and_then(|pane| pane.touch.hit()).map(|(_, action)| action);
+        if self.is_untimed() && matches!(on, Some(Action::Line(_) | Action::Turn(_))) {
+            if amount != 0 {
+                self.turn(if amount > 0 { -1 } else { 1 });
+            }
+        } else if !sideways {
             if let Some(volume) = self.volume {
                 // A quiet song that was off starts quietly again.
                 let from = if volume.muted { 0.0 } else { volume.level };
@@ -1177,7 +1192,7 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
         }
         WM_KEYDOWN if with(|s| s.kind(hwnd)) == Some(Some(Kind::Gallery)) && gallery::key(w.0 as u16) => {}
         WM_KEYDOWN if with(|s| s.kind(hwnd)) == Some(Some(Kind::Full)) && music::key(w.0 as u16) => {}
-        WM_HOTKEY if is_main => music::chosen(Change::Hide),
+        WM_HOTKEY if is_main => music::hotkey(w.0 as i32),
         // The player on the whole screen is in front now, or something else is.
         WM_ACTIVATE => {
             with(|s| {

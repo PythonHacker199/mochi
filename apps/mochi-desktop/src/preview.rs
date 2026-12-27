@@ -10,7 +10,7 @@ use mochi_design::mascot::Expression;
 use mochi_design::prefs::{Design, IconStyle};
 use mochi_design::tokens::Text;
 use mochi_design::{Color, Preferences, ThemeId};
-use mochi_music::{Lyrics, Style, Track};
+use mochi_music::{Lyrics, Style, Sync, Track};
 use mochi_paint::{Align, Canvas, PngWriter, Rect, Resources};
 use windows::core::Result;
 
@@ -38,7 +38,7 @@ use crate::taskbar;
 use crate::touch::Touch;
 use crate::verse::players::Keep as Player;
 use crate::verse::words::Words as Lines;
-use crate::verse::{self, Form as PlayerForm, Look, Mix, Preset, Show, Visual};
+use crate::verse::{self, Form as PlayerForm, Look, Mix, Preset, Visual, desk};
 use crate::weather::{Day, Forecast, Report, Sky};
 use crate::widgets::{self, Keep, Panel, Widget};
 
@@ -174,7 +174,7 @@ impl Sample {
         Self {
             now,
             focus: Focus::default(),
-            playing: song(16.0, true),
+            playing: song(16.3, true),
             words,
             own,
             nothing: Own::default(),
@@ -394,90 +394,198 @@ fn write_effects(folder: &Path, png: &PngWriter, res: &Resources, sample: &Sampl
     })
 }
 
+/// One picture on a sheet of MusicVerse.
+struct Cell {
+    mix: Mix,
+    lyrics: Arc<Lyrics>,
+    now: f64,
+    scene: Wallpaper,
+    art: bool,
+    /// The pointer lies on the player.
+    over: bool,
+}
+
+/// How a cell is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Show {
+    Player,
+    Small,
+    Full,
+}
+
+/// Lyrics that are hard to set, for looking at.
+fn hard_lyrics() -> [(&'static str, Arc<Lyrics>); 6] {
+    let read = |text: &str| Arc::new(Lyrics::parse(text, 30.0));
+    let around = |line: &str| read(&format!("[00:00.00]Before\n[00:08.00]{line}\n[00:16.00]After it"));
+    [
+        (
+            "long",
+            around(
+                "And every single one of the seventeen lanterns that we hung above the harbour is still burning tonight, though nobody remembers who was asked to light them or why",
+            ),
+        ),
+        ("short", around("Oh")),
+        (
+            "unicode",
+            around(
+                "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947} \u{926}\u{941}\u{928}\u{93f}\u{92f}\u{93e} \u{645}\u{631}\u{62d}\u{628}\u{627} \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c} \u{1f319}",
+            ),
+        ),
+        ("two voices", around("Quédate un rato, el día es nuevo\n[00:08.00]Stay a while, the day is new")),
+        ("one word", around("Unbelievably-long-hyphenated-interconnectedness")),
+        (
+            "untimed",
+            read(
+                "Morning light on quiet screens\nLittle clouds in blue and cream\nStay a while, the day is new\nI saved a patch of sky for you\nSoft and slow we drift along",
+            ),
+        ),
+    ]
+}
+
+fn draw_cell(canvas: &Canvas, res: &Resources, design: &Design, cell: &Cell, (w, h): (f32, f32), how: Show) {
+    let mut playing = verse::sample_song(cell.now);
+    playing.art = cell.art.then(cover);
+    playing.page = 1;
+    let bands = bands();
+    let show = verse::Show {
+        res,
+        design,
+        mix: &cell.mix,
+        playing: Some(&playing),
+        lyrics: Some(&cell.lyrics),
+        now: cell.now,
+        page: 1,
+        keys: "Ctrl + Alt + Page Down",
+        time: 7.3,
+        volume: Some(Volume { level: 0.62, muted: false }),
+        bands: &bands,
+        listens: true,
+        still: false,
+        quality: verse::Quality::Balanced,
+        elapsed: 16.0,
+    };
+    let (mut keep, mut lines) = (Player::default(), Lines::default());
+    let screen = Rect::new(0.0, 0.0, w, h);
+    if how == Show::Full {
+        show.full(canvas, screen, &mut keep, &mut lines, &mut Touch::default());
+        return;
+    }
+    let shown = Shown::sample(canvas, cell.scene, design, (w, h));
+    let behind = shown.as_ref().map(|shown| shown.behind(screen));
+    Painter::default().draw(cell.scene, canvas, res, design, (w, h), 48.4, &bands);
+    if how == Show::Small {
+        show.small(canvas, behind.as_ref(), screen, &[], &mut keep, &mut lines);
+        return;
+    }
+    let (pw, ph) = cell.mix.player.size();
+    let area = Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph);
+    let mut touch = Touch { pointer: cell.over.then_some((w / 2.0, h / 2.0)), ..Default::default() };
+    for _ in 0..90 {
+        if !keep.opens(cell.mix.player, cell.over) {
+            break;
+        }
+        let hidden = Rect { x: area.x - 4000.0, ..area };
+        show.player(canvas, None, hidden, false, &mut keep, &mut touch);
+    }
+    show.player(canvas, behind.as_ref(), area, false, &mut keep, &mut touch);
+}
+
 /// The players, looks, visuals and themes of MusicVerse.
 fn write_music(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
-    let design = Preferences { theme: ThemeId::CloudDark, ..Default::default() }.resolve(true);
-    let lyrics = Arc::new(verse::sample());
-    // In the middle of a line, so that every look shows how it moves.
-    let now = 9.9;
-    let mut playing = verse::sample_song(now);
-    playing.art = Some(cover());
-    let bands = bands();
-    let sheet = |name: &str, (w, h): (f32, f32), columns: usize, all: &[Mix], full: bool, alone: bool| {
+    let design = |theme| Preferences { theme, ..Default::default() }.resolve(true);
+    let (dark, light) = (design(ThemeId::CloudDark), design(ThemeId::CloudLight));
+    let sample = Arc::new(verse::sample());
+    let sheet = |name: &str, design: &Design, (w, h): (f32, f32), columns: usize, all: &[Cell], how: Show| {
         let rows = all.len().div_ceil(columns);
         let size = ((w * columns as f32) as u32, (h * rows as f32) as u32);
         png.write(res, size, 1.0, &folder.join(name), |target| {
-            let canvas = Canvas::begin(target, res, &design)?;
-            for (index, mix) in all.iter().enumerate() {
-                let scene = [Wallpaper::Aurora, Wallpaper::Waves, Wallpaper::Petals][index % 3];
-                let shown = Shown::sample(&canvas, scene, &design, (w, h));
-                let show = Show {
-                    res,
-                    design: &design,
-                    mix,
-                    playing: Some(&playing),
-                    lyrics: Some(&lyrics),
-                    now,
-                    time: 7.3,
-                    volume: Some(Volume { level: 0.62, muted: false }),
-                    bands: &bands,
-                    still: false,
-                    detail: 1.0,
-                    elapsed: 16.0,
-                };
-                let (mut keep, mut lines) = (Player::default(), Lines::default());
-                let screen = Rect::new(0.0, 0.0, w, h);
-                let behind = shown.as_ref().map(|shown| shown.behind(screen));
+            let canvas = Canvas::begin(target, res, design)?;
+            for (index, cell) in all.iter().enumerate() {
                 let at = ((index % columns) as f32 * w, (index / columns) as f32 * h);
                 canvas.posed(0.0, 0.0, 1.0, at, || {
-                    canvas.clipped(screen, || {
-                        if full {
-                            show.full(&canvas, screen, &mut keep, &mut lines, &mut Touch::default());
-                            return;
-                        }
-                        Painter::default().draw(scene, &canvas, res, &design, (w, h), 48.4, &bands);
-                        if alone {
-                            let (pw, ph) = mix.player.size();
-                            let area = Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph);
-                            let mut touch = Touch::default();
-                            // Some only show their buttons under the pointer.
-                            if index >= PlayerForm::ALL.len() - 1 {
-                                touch.pointer = Some((w / 2.0, h / 2.0));
-                            }
-                            for _ in 0..90 {
-                                if !keep.opens(mix.player, touch.pointer.is_some()) {
-                                    break;
-                                }
-                                let hidden = Rect { x: area.x - 4000.0, ..area };
-                                show.player(&canvas, None, hidden, false, &mut keep, &mut touch);
-                            }
-                            show.player(&canvas, behind.as_ref(), area, false, &mut keep, &mut touch);
-                        } else {
-                            show.small(&canvas, behind.as_ref(), screen, &[], &mut keep, &mut lines);
-                        }
+                    canvas.clipped(Rect::new(0.0, 0.0, w, h), || {
+                        draw_cell(&canvas, res, design, cell, (w, h), how);
                     });
                 });
             }
             canvas.finish()
         })
     };
+    let scenes = [Wallpaper::Aurora, Wallpaper::Waves, Wallpaper::Petals];
+    let cell = |mix: Mix, index: usize| Cell {
+        mix,
+        lyrics: sample.clone(),
+        // In a line without word times.
+        now: 5.0,
+        scene: scenes[index % 3],
+        art: true,
+        over: false,
+    };
     let base = Mix::default();
-    let forms = PlayerForm::ALL.iter().filter(|form| **form != PlayerForm::None);
-    let forms = forms.chain(&[PlayerForm::Capsule, PlayerForm::Living, PlayerForm::Quiet]);
-    let forms: Vec<_> = forms.map(|form| Mix { player: *form, ..base }).collect();
-    sheet("music-players.png", (820.0, 510.0), 3, &forms, false, true)?;
-    let words = Mix { player: PlayerForm::None, ..base };
-    let looks: Vec<_> = Look::ALL.iter().map(|look| Mix { look: *look, ..words }).collect();
-    sheet("music-lyrics.png", (940.0, 480.0), 4, &looks, false, false)?;
+    let mut players: Vec<Cell> = PlayerForm::SHOWN
+        .iter()
+        .enumerate()
+        .map(|(i, form)| cell(Mix { player: *form, ..base }, i))
+        .collect();
+    for form in [PlayerForm::Capsule, PlayerForm::Album, PlayerForm::Line] {
+        players.push(Cell { over: true, ..cell(Mix { player: form, ..base }, players.len()) });
+    }
+    for form in [PlayerForm::Card, PlayerForm::Album] {
+        players.push(Cell { art: false, ..cell(Mix { player: form, ..base }, players.len()) });
+    }
+    sheet("music-players.png", &dark, (820.0, 510.0), 3, &players, Show::Player)?;
+    sheet("music-players-light.png", &light, (820.0, 510.0), 3, &players, Show::Player)?;
+
+    let alone = Mix { show_player: false, ..base };
+    let looks = |now: f64, lyrics: &Arc<Lyrics>, scene: Option<Wallpaper>, art: bool| -> Vec<Cell> {
+        let looks = Look::ALL.iter().enumerate();
+        let made = looks.map(|(i, look)| Cell {
+            now,
+            lyrics: lyrics.clone(),
+            scene: scene.unwrap_or(scenes[i % 3]),
+            art,
+            ..cell(Mix { look: *look, ..alone }, i)
+        });
+        made.collect()
+    };
+    let size = (1000.0, 460.0);
+    sheet("music-lyrics.png", &dark, size, 3, &looks(5.0, &sample, None, true), Show::Small)?;
+    // In the middle of a line with word times.
+    sheet("music-words.png", &dark, size, 3, &looks(9.95, &sample, None, true), Show::Small)?;
+    let bright = looks(5.0, &sample, Some(Wallpaper::Petals), false);
+    sheet("music-lyrics-light.png", &light, size, 3, &bright, Show::Small)?;
+    for (name, lyrics) in hard_lyrics() {
+        let name = format!("music-hard-{}.png", name.replace(' ', "-"));
+        sheet(&name, &dark, size, 3, &looks(9.0, &lyrics, None, true), Show::Small)?;
+    }
+    // How each line comes, from shortly before its time until it has arrived.
+    let mut coming = Vec::new();
+    for (index, look) in Look::ALL.iter().enumerate() {
+        for now in [3.9, 4.0, 4.06, 4.3] {
+            coming.push(Cell { now, ..cell(Mix { look: *look, ..alone }, index) });
+        }
+    }
+    sheet("music-coming.png", &dark, size, 4, &coming, Show::Small)?;
+
     let visuals = Visual::ALL.iter().filter(|visual| **visual != Visual::None);
-    let visuals: Vec<_> = visuals.map(|visual| Mix { visual: *visual, lyrics: false, ..words }).collect();
-    sheet("music-sound.png", (940.0, 300.0), 3, &visuals, false, false)?;
-    let themes: Vec<_> = Preset::ALL.iter().map(|preset| preset.mix()).collect();
-    sheet("music-themes.png", (1536.0, 864.0), 3, &themes, false, false)?;
-    let full: Vec<_> = [Preset::MidnightGlass, Preset::CosmicDrift, Preset::RetroWave, Preset::DarkAcademia]
-        .map(Preset::mix)
-        .into();
-    sheet("music-full.png", (1536.0, 960.0), 2, &full, true, false)
+    let visuals: Vec<_> =
+        visuals.enumerate().map(|(i, v)| cell(Mix { visual: *v, lyrics: false, ..alone }, i)).collect();
+    sheet("music-sound.png", &dark, (1000.0, 300.0), 3, &visuals, Show::Small)?;
+    let themes: Vec<_> = Preset::ALL.iter().enumerate().map(|(i, preset)| cell(preset.mix(), i)).collect();
+    sheet("music-themes.png", &dark, (1536.0, 864.0), 3, &themes, Show::Small)?;
+    let full = |count: usize| -> Vec<Cell> {
+        Look::ALL
+            .iter()
+            .take(count)
+            .enumerate()
+            .map(|(i, look)| cell(Mix { look: *look, ..base }, i))
+            .collect()
+    };
+    sheet("music-full.png", &dark, (1536.0, 960.0), 3, &full(12), Show::Full)?;
+    // Other screens: upright, very wide, and small.
+    sheet("music-full-upright.png", &dark, (1080.0, 1920.0), 4, &full(8), Show::Full)?;
+    sheet("music-full-wide.png", &dark, (2560.0, 1080.0), 2, &full(8), Show::Full)?;
+    sheet("music-full-small.png", &dark, (800.0, 600.0), 4, &full(12), Show::Full)
 }
 
 /// A plain icon: a round tile with a soft change of colour.
@@ -696,7 +804,8 @@ pub fn write(folder: &Path) -> Result<()> {
 
     // The pages of the gallery, in a light and in a dark theme.
     let first = [Page::Setups, Page::Wallpapers, Page::Widgets, Page::Look, Page::Taskbar, Page::Notch];
-    let pages: Vec<_> = first.into_iter().chain(Part::ALL.map(|_| Page::Music)).collect();
+    let parts = Part::ALL.map(|(part, _)| part).into_iter().chain([Part::Timing]).collect::<Vec<_>>();
+    let pages: Vec<_> = first.into_iter().chain(parts.iter().map(|_| Page::Music)).collect();
     for (index, page) in pages.into_iter().enumerate() {
         let theme = ThemeId::ALL[index % 2];
         let design = Preferences { theme, ..Default::default() }.resolve(true);
@@ -715,12 +824,18 @@ pub fn write(folder: &Path) -> Result<()> {
         };
         let view = sample.view(true);
         let mut studio = Studio::default();
-        if let Some((part, _)) = index.checked_sub(first.len()).map(|index| Part::ALL[index]) {
+        if let Some(part) = index.checked_sub(first.len()).map(|index| parts[index]) {
             studio.verse.part = part;
             settings.verse.use_mix(Preset::ALL[index].mix());
         }
         let mine = vec![("My evening".to_owned(), Preset::CosmicDrift.mix())];
-        let music = Music { song: Some((true, 300)), mine, away: false };
+        let music = Music { song: Some((Some(Sync::Lines), 100)), mine, away: false };
+        let track = song(16.3, false).track;
+        let mut work = desk::Desk::open("none.lrc".into(), track, SONG, 0.0);
+        work.sheet.set_time(4, None);
+        work.sheet.choose(3);
+        // The timing page twice: with the correction, and with the editor.
+        let editing = index == first.len() + Part::ALL.len();
         (studio.page, studio.focus) = (page, Some(6));
         let size = (studio::SIZE.0 as u32, studio::SIZE.1 as u32);
         png.write(&res, size, 1.5, &folder.join(format!("gallery-{index}.png")), |target| {
@@ -734,6 +849,7 @@ pub fn write(folder: &Path) -> Result<()> {
                 outside: &outside,
                 view: &view,
                 music: &music,
+                desk: editing.then_some(&work),
             };
             studio.draw(&stage, &mut Touch::default());
             canvas.finish()
@@ -797,9 +913,8 @@ mod tests {
         ];
         let mut songs: Vec<_> = texts.iter().map(|text| Lyrics::parse(text, 12.0)).collect();
         songs.push(verse::sample());
-        songs.push(verse::sample().shifted(-7.0));
-        songs.push(verse::sample().shifted(60.0));
-        songs.push(Lyrics { lines: Vec::new() });
+        songs.push(Lyrics::parse("no times\nat all", 12.0));
+        songs.push(Lyrics::default());
         songs.into_iter().map(Arc::new).collect()
     }
 
@@ -890,24 +1005,28 @@ mod tests {
                     let player = PlayerForm::ALL[index % PlayerForm::ALL.len()];
                     let visual = Visual::ALL[index % Visual::ALL.len()];
                     let room = verse::Room::ALL[index % verse::Room::ALL.len()];
-                    let mix = Mix { look: *look, player, visual, room, ..Mix::default() };
+                    let motion = verse::Motion::ALL[(index + number) % 3];
+                    let mix = Mix { look: *look, player, visual, room, motion, ..Mix::default() };
                     let (mut keep, mut lines) = (Player::default(), Lines::default());
                     for step in 0..14 {
                         let now =
                             [-1.0, 0.0, 1.0, 2.0, 3.0, 3.005, 4.1, 6.5, 8.9, 9.05, 9.5, 11.9, 14.0, 4e3]
                                 [step];
-                        let show = Show {
+                        let show = verse::Show {
                             res,
                             design,
                             mix: &mix,
                             playing: Some(&playing),
                             lyrics: Some(lyrics),
                             now,
+                            page: step * 9,
+                            keys: "",
                             time: now as f32,
                             volume: None,
                             bands: &bands,
+                            listens: step % 2 == 0,
                             still: step == 7,
-                            detail: [0.5, 1.0, 2.2][step % 3],
+                            quality: verse::Quality::ALL[step % 4],
                             elapsed: 16.0,
                         };
                         let (w, h) = look.size();

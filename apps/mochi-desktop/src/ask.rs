@@ -21,6 +21,8 @@ use windows::core::{HSTRING, PCWSTR, w};
 pub enum Field {
     Line(String),
     Lines(String),
+    /// A whole page, as for lyrics.
+    Page(String),
     /// Year, month, day.
     Date((u16, u16, u16)),
 }
@@ -36,6 +38,8 @@ struct Form<'a, 'b> {
 
 /// Longer texts would not fit on a widget anyway.
 const MOST: usize = 2000;
+/// The longest page.
+const LONGEST: usize = 40_000;
 
 /// Shows the window and waits. Returns false if it was cancelled.
 pub fn form(owner: HWND, title: &str, fields: &mut [(&str, Field)], note: &str) -> bool {
@@ -130,12 +134,13 @@ impl Form<'_, '_> {
                         y += 38;
                         made
                     }
-                    Field::Lines(text) => {
+                    Field::Lines(text) | Field::Page(text) => {
+                        let tall = if matches!(field, Field::Page(_)) { 340 } else { 150 };
                         let style = WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32);
                         let style = style | WS_TABSTOP | WS_VSCROLL;
                         let text = text.replace('\n', "\r\n");
-                        let made = add(w!("EDIT"), &text, style, WS_EX_CLIENTEDGE, y, left, width, 150, id);
-                        y += 162;
+                        let made = add(w!("EDIT"), &text, style, WS_EX_CLIENTEDGE, y, left, width, tall, id);
+                        y += tall + 12;
                         made
                     }
                     Field::Date((year, month, day)) => {
@@ -153,7 +158,8 @@ impl Form<'_, '_> {
                         made
                     }
                 };
-                SendMessageW(input, EM_LIMITTEXT, Some(WPARAM(MOST)), None);
+                let most = if matches!(field, Field::Page(_)) { LONGEST } else { MOST };
+                SendMessageW(input, EM_LIMITTEXT, Some(WPARAM(most)), None);
                 self.inputs.push(input);
             }
             if !self.note.is_empty() {
@@ -190,8 +196,8 @@ impl Form<'_, '_> {
             // SAFETY: the controls are live; buffers are locals of the given size.
             unsafe {
                 match field {
-                    Field::Line(text) | Field::Lines(text) => {
-                        let mut buffer = vec![0u16; MOST + 1];
+                    Field::Line(text) | Field::Lines(text) | Field::Page(text) => {
+                        let mut buffer = vec![0u16; LONGEST + 1];
                         let length = GetWindowTextW(*input, &mut buffer).max(0) as usize;
                         *text = String::from_utf16_lossy(&buffer[..length]).replace("\r\n", "\n");
                     }
@@ -245,6 +251,28 @@ pub fn folder(owner: HWND, title: &str) -> Option<String> {
 /// because they know with which options a program starts.
 pub fn app(owner: HWND) -> Option<String> {
     choose(owner, "Add an app, a file or a shortcut", FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS, None, true)
+}
+
+/// Asks where to put a file. `name` is only a proposal.
+pub fn place(owner: HWND, title: &str, name: &str, kind: (&str, &str)) -> Option<String> {
+    // SAFETY: COM is ready on this thread; strings outlive the calls.
+    unsafe {
+        let chooser: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        chooser.SetOptions(chooser.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT).ok()?;
+        chooser.SetTitle(&HSTRING::from(title)).ok()?;
+        let (about, ending) = (HSTRING::from(kind.0), HSTRING::from(kind.1));
+        let endings = HSTRING::from(format!("*.{}", kind.1));
+        let kinds =
+            [COMDLG_FILTERSPEC { pszName: PCWSTR(about.as_ptr()), pszSpec: PCWSTR(endings.as_ptr()) }];
+        chooser.SetFileTypes(&kinds).ok()?;
+        chooser.SetDefaultExtension(&ending).ok()?;
+        chooser.SetFileName(&HSTRING::from(name)).ok()?;
+        chooser.Show(Some(owner)).ok()?;
+        let name = chooser.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = name.to_string().ok();
+        CoTaskMemFree(Some(name.0.cast()));
+        text
+    }
 }
 
 /// Lets the person choose a file with one of these endings. `name` says what they are.

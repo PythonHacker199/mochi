@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use mochi_design::tokens::Text;
-use mochi_music::{Lyrics, Tapping, tapping};
+use mochi_music::{Lyrics, Sync, sheet};
 use mochi_paint::Align;
 
 use super::events::{asking, report, stop_timer};
@@ -15,16 +15,24 @@ use super::*;
 use crate::ask::{self, Field};
 use crate::media::{Command, lyrics_file};
 use crate::menu::{self, Choice};
+use crate::studio::Page;
+use crate::studio::music::Part as Tab;
 use crate::touch::Action;
+use crate::verse::desk;
 use crate::verse::players::Keep as Player;
-use crate::verse::visuals::calm;
+use crate::verse::visuals::SILENCE;
 use crate::verse::words::Words as Lines;
-use crate::verse::{self, Change, Form, Keys, Quality, Saved, Show};
+use crate::verse::{self, Change, Desk, Keys, MOST_DELAY, Quality, Saved, Show};
 
 /// How long a player stays after the music has stopped, in milliseconds.
 const REST_TIME: u32 = 20_000;
-/// The name of the shortcut, only used between us and Windows.
+/// The names of the shortcuts, only used between us and Windows: hide, and turn lyrics
+/// without times down and up.
 const HOTKEY: i32 = 1;
+const PAGE_DOWN: i32 = 2;
+const PAGE_UP: i32 = 3;
+/// What those are called.
+const PAGE_KEYS: &str = "Ctrl + Alt + Page Down";
 /// Longer files are not lyrics.
 const LARGEST: u64 = 512 * 1024;
 
@@ -49,11 +57,14 @@ pub(super) struct Verse {
     rested: bool,
     /// What is held, where the pointer is on it, and whether it moves.
     grip: Option<(Kind, (i32, i32), bool)>,
-    tapping: Option<(String, Tapping)>,
+    /// The lyrics that somebody works on.
+    pub desk: Option<desk::Desk>,
+    /// Whether the keys for turning lyrics are ours now.
+    pages: bool,
     /// The person's own mixes.
     pub mine: Vec<(PathBuf, Saved)>,
-    /// The lyrics as the library has them, and corrected by so many milliseconds.
-    later: Option<(Arc<Lyrics>, i32, Arc<Lyrics>)>,
+    /// The lyrics that are shown, and the page of those without times.
+    read: Option<(Arc<Lyrics>, usize)>,
     keys: Keys,
     started: Instant,
     /// The part of the player's window that exists.
@@ -76,9 +87,10 @@ impl Verse {
             moving: false,
             rested: true,
             grip: None,
-            tapping: None,
+            desk: None,
+            pages: false,
             mine: Vec::new(),
-            later: None,
+            read: None,
             keys: Keys::Off,
             started: Instant::now(),
             reach: Rect::default(),
@@ -99,10 +111,6 @@ impl Verse {
         if let Some(full) = &mut self.full {
             full.surface = None;
         }
-    }
-
-    pub fn is_tapping(&self) -> bool {
-        self.tapping.is_some()
     }
 }
 
@@ -128,13 +136,6 @@ fn let_clicks_through(hwnd: HWND, through: bool) {
     }
 }
 
-fn again(next: Next, wait: Option<f32>) -> Next {
-    match (next, wait) {
-        (Next::Frame, Some(wait)) => Next::After(wait),
-        (next, _) => next,
-    }
-}
-
 impl Shell {
     fn verse_screen(&self) -> Option<&Screen> {
         self.outside.screen(&self.settings.verse.screen)
@@ -156,7 +157,6 @@ impl Shell {
         let Some(screen) = screen.filter(|_| options.on && !self.settings.gaming) else {
             self.close_full();
             self.verse.moving = false;
-            self.verse.tapping = None;
             self.show_verse();
             self.verse.forget();
             return Ok(crowded);
@@ -167,7 +167,7 @@ impl Shell {
         let mut taken: Vec<Rect> =
             self.notch_place().into_iter().chain(self.dock_place()).chain(cards).collect();
         let verse = &mut self.verse;
-        if mix.player != Form::None {
+        if mix.show_player {
             let moved = options.player_moved;
             match verse::arrange(mix.player.size(), mix.player_at, moved, &taken, free, scale) {
                 Some((rect, scale)) => {
@@ -236,13 +236,17 @@ impl Shell {
             && !full_screen
             && self.verse.full.is_none();
         let sings = options.mix.lyrics && matches!(self.words, Words::Found(_));
-        let busy = self.verse.moving || self.verse.is_tapping();
+        let busy = self.verse.moving;
         let words = busy || (music && (sings || verse::has_visuals(&options.mix)));
-        let player = may && (music || !options.only_playing) && self.verse.player_at.is_some();
+        let player = may
+            && options.mix.show_player
+            && (music || !options.only_playing)
+            && self.verse.player_at.is_some();
         let words = may && words && self.verse.words_at.is_some();
         self.verse.player.show(player);
         self.verse.words.show(words);
         let_clicks_through(self.verse.words.hwnd, !busy);
+        self.follow_pages((words && sings) || self.verse.in_front);
         self.refresh_sound();
     }
 
@@ -250,7 +254,7 @@ impl Shell {
     pub(super) fn verse_listens(&self) -> bool {
         let seen = self.verse.player.shown || self.verse.words.shown;
         let seen = (seen && !self.verse_hidden()) || self.verse.in_front;
-        seen && self.settings.verse.dances() && self.playing.as_ref().is_some_and(|p| p.playing)
+        seen && self.settings.verse.dances() && self.playing.as_ref().is_some_and(Playing::runs)
     }
 
     /// The music has started, stopped or changed.
@@ -264,11 +268,6 @@ impl Shell {
         } else if before {
             set_timer(VERSE_REST, REST_TIME);
         }
-        let song = self.playing.as_ref().map(|p| verse::song_name(&p.track));
-        if self.verse.tapping.as_ref().is_some_and(|(of, _)| Some(of) != song.as_ref()) {
-            // Half of the lines would be worth nothing.
-            self.verse.tapping = None;
-        }
         self.verse.dirty();
         self.show_verse();
     }
@@ -279,21 +278,43 @@ impl Shell {
         set_timer(SETTLE, 3000);
     }
 
-    /// The lyrics with the person's correction for this song.
+    /// Tells the song how the person corrected its lyrics, and which page is open.
     pub(super) fn correct_words(&mut self) {
-        let Words::Found(found) = &self.words else { return };
-        let by = self.playing.as_ref().map_or(0, |p| self.settings.verse.later(&verse::song_name(&p.track)));
-        if by == 0 {
-            self.verse.later = None;
-            return;
+        let Some(playing) = &mut self.playing else { return };
+        let options = &self.settings.verse;
+        let by = options.later(&verse::song_name(&playing.track)) + options.delay;
+        playing.later = f64::from(by) / 1000.0;
+        // Other words start on their first page.
+        let now = if let Words::Found(lyrics) = &self.words { Some(lyrics.clone()) } else { None };
+        let same = match (&now, &self.verse.read) {
+            (Some(now), Some((old, _))) => Arc::ptr_eq(now, old),
+            _ => false,
+        };
+        if !same {
+            self.verse.read = now.map(|lyrics| (lyrics, 0));
         }
-        let known = self.verse.later.as_ref().filter(|(of, was, _)| *was == by && Arc::ptr_eq(of, found));
-        let corrected = known.map_or_else(
-            || Arc::new(found.shifted(f64::from(by) / 1000.0)),
-            |(_, _, corrected)| corrected.clone(),
-        );
-        self.verse.later = Some((found.clone(), by, corrected.clone()));
-        self.words = Words::Found(corrected);
+        playing.page = self.verse.read.as_ref().map_or(0, |(_, page)| *page);
+    }
+
+    /// Whether there are lyrics, but nobody knows when they are sung.
+    pub(super) fn is_untimed(&self) -> bool {
+        matches!(&self.words, Words::Found(lyrics) if lyrics.sync == Sync::None)
+    }
+
+    /// Turns lyrics without times by some lines.
+    pub(super) fn turn(&mut self, by: isize) {
+        let page = self.verse.read.as_ref().map_or(0, |(_, page)| *page);
+        self.turn_to(page.saturating_add_signed(by));
+    }
+
+    pub(super) fn turn_to(&mut self, line: usize) {
+        if let Some((lyrics, page)) = &mut self.verse.read {
+            *page = line.min(lyrics.lines.len().saturating_sub(1));
+            self.correct_words();
+            self.notch_pane.dirty = true;
+            self.redraw_cards(Widget::sings);
+            self.verse.dirty();
+        }
     }
 
     /// Draws the overlays. Returns true if another frame should follow at once.
@@ -310,10 +331,10 @@ impl Shell {
         let battery = options.calm && self.battery.is_some_and(|b| !b.charging);
         let quality = if battery { Quality::Low } else { options.quality };
         let still = self.design.animation == 0.0 || (options.calm && self.resting.1);
-        let playing = self.playing.as_ref().is_some_and(|p| p.playing);
         let time = self.verse.started.elapsed().as_secs_f32();
-        let bands =
-            if self.verse_listens() { self.sound.bands() } else { calm(if still { 3.0 } else { time }) };
+        // Without permission, or without sound, everything that follows it stands still.
+        let listens = self.verse_listens();
+        let bands = if listens { self.sound.bands() } else { SILENCE };
         let lyrics = if let Words::Found(lyrics) = &self.words { Some(lyrics) } else { None };
         let show = Show {
             res: &self.res,
@@ -321,12 +342,15 @@ impl Shell {
             mix: &options.mix,
             playing: self.playing.as_ref(),
             lyrics,
-            now: self.playing.as_ref().map_or(0.0, Playing::position),
+            now: self.playing.as_ref().map_or(0.0, Playing::sung),
+            page: self.playing.as_ref().map_or(0, |playing| playing.page),
+            keys: if self.verse.pages { PAGE_KEYS } else { "" },
             time,
             volume: self.volume,
             bands: &bands,
+            listens,
             still,
-            detail: quality.detail(),
+            quality,
             elapsed,
         };
         // Only the wallpaper of the main screen is known.
@@ -342,11 +366,12 @@ impl Shell {
         let (gpu, res, design) = (&self.gpu, &self.res, &self.design);
         let verse = &mut self.verse;
         let mut more = false;
-        let mut wake = |next: Next, pane: &mut Pane, timer: usize, wait: Option<f32>| match again(next, wait)
-        {
+        let mut wake = |next: Next, pane: &mut Pane, timer: usize| match next {
             Next::Frame => (pane.dirty, more) = (true, true),
-            Next::After(seconds) => set_timer(timer, (seconds * 1000.0).ceil() as u32),
-            Next::Never => {}
+            // Windows keeps such a time only to about 15 ms. A line starts to come a
+            // little before its time, so that does not make it late.
+            Next::After(seconds) => set_timer(timer, (seconds * 1000.0).floor().max(1.0) as u32),
+            Next::Never => stop_timer(timer),
         };
 
         if whole && let Some(full) = &mut verse.full {
@@ -361,7 +386,7 @@ impl Shell {
             full.draw(gpu, res, design, |canvas, touch| {
                 next = show.full(canvas, area, keep, lines, touch);
             })?;
-            wake(next, full, WAKE_FULL, quality.wait());
+            wake(next, full, WAKE_FULL);
         }
         if let Some(rect) = verse.player_at.filter(|_| desktop && verse.player.shown && verse.player.dirty) {
             let area = Rect::new(margin / scale, margin / scale, rect.w / scale, rect.h / scale);
@@ -372,8 +397,7 @@ impl Shell {
                 next = show.player(canvas, behind.as_ref(), area, upwards, keep, touch);
             })?;
             let form = options.mix.player;
-            let opens = verse.keep.opens(form, verse.player.touch.pointer.is_some());
-            wake(next, &mut verse.player, WAKE_PLAYER, quality.wait().filter(|_| !opens));
+            wake(next, &mut verse.player, WAKE_PLAYER);
             // Only what can be seen of the capsule takes clicks.
             let reach = verse.keep.reach(form, area, upwards).inset(-widgets::MARGIN);
             let reach = Rect::new(reach.x * scale, reach.y * scale, reach.w * scale, reach.h * scale);
@@ -386,22 +410,18 @@ impl Shell {
             let area = Rect::new(0.0, 0.0, rect.w / words_scale, rect.h / words_scale);
             let behind = self.backdrop.behind(words_whole).filter(|_| main);
             let (keep, lines) = (&mut verse.keep, &mut verse.lines);
-            let (tapping, moving) = (&verse.tapping, verse.moving);
+            let moving = verse.moving;
             let mut next = Next::Never;
             verse.words.draw(gpu, res, design, |canvas, touch| {
                 touch.targets.clear();
-                if let Some((_, tapping)) = tapping {
-                    draw_tapping(canvas, design, area, tapping, touch);
-                    return;
-                }
                 next = show.words(canvas, behind.as_ref(), area, keep, lines);
                 if moving {
                     draw_moving(canvas, design, area, touch);
                 }
             })?;
-            wake(next, &mut verse.words, WAKE_WORDS, quality.wait());
+            wake(next, &mut verse.words, WAKE_WORDS);
         }
-        Ok(more && (playing || self.verse.player.touch.pointer.is_some() || self.verse.player.dirty))
+        Ok(more)
     }
 
     /// Takes hold of the player, or of the lyrics if they may be moved.
@@ -496,11 +516,34 @@ impl Shell {
         }
     }
 
+    /// Keys that turn lyrics without times, but only while such lyrics are shown.
+    fn follow_pages(&mut self, seen: bool) {
+        let wanted = seen && self.is_untimed();
+        if wanted == self.verse.pages {
+            return;
+        }
+        let main = Some(MAIN.get());
+        let with = MOD_CONTROL | MOD_ALT;
+        // SAFETY: our own window, on its own thread.
+        self.verse.pages = unsafe {
+            if wanted {
+                RegisterHotKey(main, PAGE_DOWN, with, VK_NEXT.0.into()).is_ok()
+                    && RegisterHotKey(main, PAGE_UP, with, VK_PRIOR.0.into()).is_ok()
+            } else {
+                let _ = UnregisterHotKey(main, PAGE_DOWN);
+                let _ = UnregisterHotKey(main, PAGE_UP);
+                false
+            }
+        };
+        self.verse.dirty();
+    }
+
     /// What the menu and the gallery say about it besides the settings.
     pub(super) fn menu_music(&self) -> menu::Music {
         let song = self.playing.as_ref().map(|playing| {
             let by = self.settings.verse.later(&verse::song_name(&playing.track));
-            (matches!(self.words, Words::Found(_)), by)
+            let sync = if let Words::Found(lyrics) = &self.words { Some(lyrics.sync) } else { None };
+            (sync, by)
         });
         let mine = self.verse.mine.iter().map(|(_, saved)| (saved.name.clone(), saved.mix)).collect();
         menu::Music { song, mine, away: self.verse.away }
@@ -550,75 +593,138 @@ impl Shell {
                 self.refresh_backdrop();
                 self.place()?;
             }
-            Change::Later(by) => {
+            Change::LaterTo(by) => {
                 if let Some(song) = song {
-                    let by = self.settings.verse.later(&song) + by;
                     self.settings.verse.set_later(&song, by);
                 }
                 self.refresh_media();
             }
-            Change::InTime => {
-                if let Some(song) = song {
-                    self.settings.verse.set_later(&song, 0);
-                }
-                self.refresh_media();
-            }
-            Change::TapStart => {
-                if let (Some(song), Words::Found(lyrics)) = (song, &self.words) {
-                    self.verse.tapping = Some((song, Tapping::new(lyrics)));
-                    self.verse.away = false;
-                    if !self.settings.verse.on {
-                        self.settings.verse.on = true;
-                    }
-                    self.settings.verse.mix.lyrics = true;
-                    // From the start, so every line can be heard coming.
-                    self.media.command(Command::Seek(0.0));
-                    self.place()?;
-                }
-            }
-            Change::Tap => {
-                let now = self.playing.as_ref().map_or(0.0, Playing::position);
-                if let Some((_, tapping)) = &mut self.verse.tapping {
-                    tapping.tap(now);
-                    self.verse.words.dirty = true;
-                    if tapping.next().is_none() {
-                        self.finish_tapping();
-                    }
-                }
-            }
-            Change::TapBack => {
-                if let Some((_, tapping)) = &mut self.verse.tapping {
-                    tapping.back();
-                    self.verse.words.dirty = true;
-                }
-            }
-            Change::TapStop => {
-                self.verse.tapping = None;
-                self.show_verse();
-                self.verse.dirty();
-            }
+            Change::Turn(by) => self.turn(by.into()),
+            Change::Desk(work) => self.work(work),
             _ => {}
         }
         Ok(())
     }
 
-    /// Every line has its time now: keep it.
-    fn finish_tapping(&mut self) {
-        let done = self.verse.tapping.take().and_then(|(_, tapping)| tapping.finish());
-        if let Some((text, playing)) = done.zip(self.playing.as_ref()) {
-            let file = lyrics_file(&lyrics_folder(&self.file), &playing.track);
-            match keep_lyrics(&file, &text) {
-                Ok(()) => tray::say(MAIN.get(), "The lyrics are in time", "They are kept for this song."),
-                Err(error) => tray::say(MAIN.get(), "The lyrics could not be kept", &error.to_string()),
-            }
-            // Corrections were for the old times.
-            let song = verse::song_name(&playing.track);
-            self.settings.verse.set_later(&song, 0);
-            self.save();
-            self.media.retry();
+    /// The sliders for the correction, from 0 to 1.
+    pub(super) fn slide_words(&mut self, action: Action, part: f32) {
+        let by = ((part.clamp(0.0, 1.0) * 2.0 - 1.0) * MOST_DELAY as f32 / 10.0).round() as i32 * 10;
+        // The middle is easy to miss, and is what most people want.
+        let by = if by.abs() < 40 { 0 } else { by };
+        let change = if action == Action::Later { Change::LaterTo(by) } else { Change::Delay(by) };
+        if let Err(error) = self.change_music(change) {
+            eprintln!("mochi-desktop: the correction was not shown: {error}");
         }
-        self.show_verse();
-        self.verse.dirty();
+        self.refresh_media();
+        self.animate_gallery();
+        self.save();
+    }
+
+    /// Whether the song that plays is the one on the desk.
+    fn on_desk(&self) -> bool {
+        let track = self.playing.as_ref().map(|playing| &playing.track);
+        self.verse.desk.as_ref().zip(track).is_some_and(|(desk, track)| desk.is_for(track))
+    }
+
+    /// What somebody hears now, as a time in the lyrics.
+    fn heard(&self) -> f64 {
+        let delay = f64::from(self.settings.verse.delay) / 1000.0;
+        self.playing.as_ref().map_or(0.0, |playing| (playing.position() - delay).max(0.0))
+    }
+
+    /// Everything on the desk that needs no other window.
+    fn work(&mut self, work: Desk) {
+        let (now, here) = (self.heard(), self.on_desk());
+        let delay = f64::from(self.settings.verse.delay) / 1000.0;
+        let Some(desk) = &mut self.verse.desk else { return };
+        desk.note.clear();
+        let sheet = &mut desk.sheet;
+        match work {
+            Desk::Tap if here => {
+                sheet.tap(now);
+                desk.follow();
+            }
+            Desk::Now(index) if here => sheet.set_time(index, Some(now)),
+            Desk::Tap | Desk::Now(_) => {
+                desk.note = format!("Play \"{}\" first: another song has other times.", desk.track.title);
+            }
+            Desk::Row(index) => sheet.choose(index),
+            Desk::Nudge(index, by) => sheet.nudge(index, f64::from(by) / 1000.0),
+            Desk::Clear(index) => sheet.set_time(index, None),
+            Desk::Remove(index) => sheet.remove(index),
+            Desk::Up(index) => {
+                sheet.move_row(index, false);
+                desk.follow();
+            }
+            Desk::Down(index) => {
+                sheet.move_row(index, true);
+                desk.follow();
+            }
+            Desk::Shift(by) => sheet.shift(f64::from(by) / 1000.0),
+            Desk::Undo => {
+                sheet.undo();
+                desk.follow();
+            }
+            Desk::Redo => {
+                sheet.redo();
+                desk.follow();
+            }
+            Desk::Scroll(by) => desk.scroll(by as isize),
+            Desk::Discard => {
+                desk.discard();
+                desk.note = "Everything is as it was when you opened it.".to_owned();
+            }
+            Desk::Restore => {
+                desk.note = match desk.restore() {
+                    Ok(true) => "This is the version before. Save it to use it.".to_owned(),
+                    Ok(false) => "The version before has no words.".to_owned(),
+                    Err(error) => format!("The version before could not be read: {error}"),
+                };
+            }
+            Desk::Play(index) => {
+                let time = sheet.rows().get(index).and_then(|row| row.time);
+                sheet.choose(index);
+                if let Some(time) = time.filter(|_| here) {
+                    // A little before it, so that the line can be heard coming.
+                    self.media.command(Command::Seek((time + delay - 2.0).max(0.0)));
+                }
+            }
+            Desk::Save => match desk.save() {
+                Ok(()) => {
+                    desk.note = "Saved. The version before is kept beside it.".to_owned();
+                    let song = verse::song_name(&desk.track);
+                    // The correction is part of the times now.
+                    self.settings.verse.set_later(&song, 0);
+                    self.save();
+                    self.media.retry();
+                }
+                Err(error) => desk.note = format!("It could not be saved: {error}"),
+            },
+            Desk::Open
+            | Desk::Close
+            | Desk::Import
+            | Desk::New
+            | Desk::Text(_)
+            | Desk::Time(_)
+            | Desk::Add(_) => {}
+        }
+        self.animate_gallery();
+    }
+
+    pub(super) fn scroll_desk(&mut self, by: isize) {
+        if self.desk_is_open()
+            && let Some(desk) = &mut self.verse.desk
+        {
+            desk.scroll(by);
+            self.animate_gallery();
+        }
+    }
+
+    /// Whether the editor can be seen.
+    fn desk_is_open(&self) -> bool {
+        let studio = self.gallery.as_ref().map(|gallery| &gallery.studio);
+        self.verse.desk.is_some()
+            && studio.is_some_and(|studio| studio.page == Page::Music && studio.verse.part == Tab::Timing)
     }
 
     /// Closes the player that fills the screen.
@@ -643,27 +749,20 @@ impl Shell {
     }
 }
 
-/// Writes lyrics for a song. What was there before stays beside it.
-fn keep_lyrics(file: &std::path::Path, text: &str) -> std::io::Result<()> {
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    if file.exists() {
-        std::fs::copy(file, file.with_extension("lrc.before"))?;
-    }
-    std::fs::write(file, text)
-}
-
-fn read_lyrics(file: &std::path::Path, duration: f64) -> std::result::Result<String, String> {
+/// Reads a file with lyrics, of any kind.
+fn read_lyrics(file: &std::path::Path) -> std::result::Result<String, String> {
     let size = std::fs::metadata(file).map_err(|error| error.to_string())?.len();
     if size > LARGEST {
         return Err("The file is too large for lyrics.".into());
     }
     let bytes = std::fs::read(file).map_err(|error| error.to_string())?;
     // Old files are not always in today's encoding; a few wrong letters are better than none.
-    let text = String::from_utf8_lossy(&bytes);
-    tapping::to_lrc(text.trim_start_matches('\u{feff}'), duration)
-        .ok_or_else(|| "There are no words in it.".into())
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if Lyrics::parse(&text, 0.0).lines.is_empty() {
+        Err("There are no words in it.".into())
+    } else {
+        Ok(text)
+    }
 }
 
 /// Fills the screen with the music, or stops doing so.
@@ -731,9 +830,55 @@ pub(super) fn key(code: u16) -> bool {
         VK_SPACE => Command::PlayPause,
         VK_LEFT => Command::Previous,
         VK_RIGHT => Command::Next,
+        VK_UP | VK_DOWN => {
+            let by = if code == VK_UP.0 { -1 } else { 1 };
+            with(|s| s.turn(by));
+            return true;
+        }
         _ => return false,
     };
     with(|s| s.media.command(command));
+    true
+}
+
+pub(super) fn hotkey(id: i32) {
+    match id {
+        PAGE_DOWN | PAGE_UP => {
+            with(|s| s.turn(if id == PAGE_UP { -1 } else { 1 }));
+        }
+        _ => chosen(Change::Hide),
+    }
+}
+
+/// Keys for the timing editor. Returns false for those it does not know, and while it
+/// is not open.
+pub(super) fn desk_key(code: VIRTUAL_KEY) -> bool {
+    if with(|s| s.desk_is_open()) != Some(true) {
+        return false;
+    }
+    // SAFETY: plain query.
+    let held = unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0;
+    let at = with(|s| s.verse.desk.as_ref().map(|desk| desk.sheet.at())).flatten().unwrap_or(0);
+    let work = match (held, code) {
+        (false, VK_SPACE) => Desk::Tap,
+        (false, VK_UP) => Desk::Row(at.saturating_sub(1)),
+        (false, VK_DOWN) => Desk::Row(at + 1),
+        (false, VK_PRIOR) => Desk::Scroll(-(desk::ROWS as i32)),
+        (false, VK_NEXT) => Desk::Scroll(desk::ROWS as i32),
+        (false, VK_OEM_MINUS | VK_SUBTRACT) => Desk::Nudge(at, -50),
+        (false, VK_OEM_PLUS | VK_ADD) => Desk::Nudge(at, 50),
+        (false, VK_F2) => Desk::Text(at),
+        (true, VK_Z) => Desk::Undo,
+        (true, VK_Y) => Desk::Redo,
+        (true, VK_S) => Desk::Save,
+        _ => return false,
+    };
+    chosen(Change::Desk(work));
+    with(|s| {
+        if let Some(desk) = s.verse.desk.as_mut().filter(|_| matches!(work, Desk::Row(_))) {
+            desk.follow();
+        }
+    });
     true
 }
 
@@ -756,9 +901,23 @@ pub(super) fn chosen(change: Change) {
                 apps::open(&folder.to_string_lossy());
             }
         }
-        Change::LyricsFile => bring_lyrics(),
-        Change::LyricsEdit => edit_lyrics(),
-        Change::LyricsRead => read_again(),
+        Change::Rename(index) => rename_mix(index),
+        Change::Copy(index) => copy_mix(index),
+        Change::Export => export_mix(),
+        Change::Desk(Desk::Open) => open_desk(None),
+        Change::Desk(Desk::Close) => {
+            if may_replace(w!("The lyrics in the editor are not saved. Close it anyway?")) {
+                with(|s| {
+                    s.verse.desk = None;
+                    s.animate_gallery();
+                });
+            }
+        }
+        Change::Desk(Desk::Import) => import_lyrics(),
+        Change::Desk(Desk::New) => new_lyrics(),
+        Change::Desk(Desk::Text(index)) => type_text(index, false),
+        Change::Desk(Desk::Add(index)) => type_text(index, true),
+        Change::Desk(Desk::Time(index)) => type_time(index),
         _ => {
             report(with(|s| {
                 s.change_music(change)?;
@@ -770,26 +929,84 @@ pub(super) fn chosen(change: Change) {
     }
 }
 
-fn save_mix() {
-    let mut fields = [("Name of your theme", Field::Line("My theme".into()))];
-    let note = "It is kept as a small file that you can also give to somebody else.";
-    if asking(|owner| ask::form(owner, "Save this theme", &mut fields, note).then_some(())).is_none() {
-        return;
-    }
-    let [(_, Field::Line(name))] = fields else { return };
+/// Asks for one thing in one row. `None` if it was cancelled or is empty.
+fn ask_line(title: &str, name: &str, text: &str, note: &str) -> Option<String> {
+    let mut fields = [(name, Field::Line(text.to_owned()))];
+    asking(|owner| ask::form(owner, title, &mut fields, note).then_some(()))?;
+    let [(_, Field::Line(text))] = fields else { return None };
+    let text = text.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Writes a theme, and says so if that does not work.
+fn keep_mix(saved: &Saved) -> bool {
     let kept = with(|s| {
-        let name = name.trim().chars().filter(|c| !c.is_control()).take(40).collect::<String>();
-        if name.is_empty() {
-            return Err("It needs a name.".to_owned());
-        }
-        let saved = Saved { name, mix: s.settings.verse.mix };
         saved.write(&mixes(&s.file)).map_err(|error| error.to_string())?;
         s.refresh_mine();
         s.redraw_gallery();
-        Ok(())
+        Ok::<(), String>(())
     });
     if let Some(Err(error)) = kept {
         tell("The theme was not saved", &error);
+        return false;
+    }
+    true
+}
+
+/// A name that no other theme has yet.
+fn free_name(name: &str) -> String {
+    let taken = with(|s| s.verse.mine.iter().map(|(_, saved)| saved.name.clone()).collect::<Vec<_>>());
+    let taken = taken.unwrap_or_default();
+    let numbers = (2..).map(|number| format!("{name} {number}"));
+    std::iter::once(name.to_owned()).chain(numbers).find(|name| !taken.contains(name)).unwrap_or_default()
+}
+
+fn save_mix() {
+    let note = "It is kept as a small file that you can also give to somebody else.";
+    let name = ask_line("Save this theme", "Name of your theme", &free_name("My theme"), note);
+    if let Some((name, mix)) = name.zip(with(|s| s.settings.verse.mix)) {
+        keep_mix(&Saved { name: name.chars().take(40).collect(), mix });
+    }
+}
+
+fn rename_mix(index: usize) {
+    let Some((file, saved)) = with(|s| s.verse.mine.get(index).cloned()).flatten() else { return };
+    let Some(name) = ask_line("Rename this theme", "New name", &saved.name, "") else { return };
+    let name: String = name.chars().take(40).collect();
+    if name != saved.name && keep_mix(&Saved { name: free_name(&name), ..saved }) {
+        // Only when the new one is there.
+        let _ = std::fs::remove_file(file);
+        with(|s| {
+            s.refresh_mine();
+            s.redraw_gallery();
+        });
+    }
+}
+
+fn copy_mix(index: usize) {
+    if let Some((_, saved)) = with(|s| s.verse.mine.get(index).cloned()).flatten() {
+        keep_mix(&Saved { name: free_name(&saved.name), ..saved });
+    }
+}
+
+/// Writes the theme that is shown to a place of the person's choice.
+fn export_mix() {
+    let Some((mix, name)) = with(|s| {
+        let mix = s.settings.verse.mix;
+        let own =
+            s.verse.mine.iter().find(|(_, saved)| saved.mix == mix).map(|(_, saved)| saved.name.clone());
+        (mix, own.unwrap_or_else(|| "My theme".to_owned()))
+    }) else {
+        return;
+    };
+    let Some(file) = asking(|owner| ask::place(owner, "Export this theme", &name, ("Themes", "toml"))) else {
+        return;
+    };
+    let file = PathBuf::from(file);
+    let name = file.file_stem().map_or(name, |stem| stem.to_string_lossy().into_owned());
+    let text = toml::to_string(&Saved { name, mix }).map_err(std::io::Error::other);
+    if let Err(error) = text.and_then(|text| std::fs::write(&file, text)) {
+        tell("The theme was not exported", &error.to_string());
     }
 }
 
@@ -835,67 +1052,126 @@ fn forget_mix(index: usize) {
     }
 }
 
-/// The song that plays, and where its own lyrics are or would be.
-fn this_song() -> Option<(PathBuf, f64)> {
-    let song = with(|s| {
-        let track = &s.playing.as_ref()?.track;
-        Some((lyrics_file(&lyrics_folder(&s.file), track), track.duration))
+/// Opens the timing editor with the lyrics of the song, or with others.
+fn open_desk(source: Option<String>) {
+    let ready = with(|s| {
+        let Some(playing) = &s.playing else { return false };
+        // The same song: whatever was changed is still there.
+        if s.on_desk() && source.is_none() {
+            return true;
+        }
+        let track = playing.track.clone();
+        let file = lyrics_file(&lyrics_folder(&s.file), &track);
+        let known = if let Words::Found(lyrics) = &s.words { lyrics.source.clone() } else { String::new() };
+        let later = f64::from(s.settings.verse.later(&verse::song_name(&track))) / 1000.0;
+        let mut desk = desk::Desk::open(file, track, &known, later);
+        if let Some(source) = &source {
+            desk.replace(source);
+            desk.note = "Not saved yet.".to_owned();
+        }
+        s.verse.desk = Some(desk);
+        true
     });
-    let song = song.flatten();
-    if song.is_none() {
-        tell("No song", "Play the song first, so MOCHI knows which one the lyrics belong to.");
+    if ready != Some(true) {
+        return tell("No song", "Play the song first, so MOCHI knows which one the lyrics belong to.");
     }
-    song
+    gallery::open();
+    with(|s| {
+        s.turn_page(Page::Music);
+        if let Some(gallery) = &mut s.gallery {
+            gallery.studio.verse.part = Tab::Timing;
+        }
+    });
 }
 
-fn bring_lyrics() {
-    let Some((place, duration)) = this_song() else { return };
+/// Asked before lyrics on the desk are replaced.
+const REPLACE: PCWSTR = w!("The lyrics in the editor are not saved. Replace them?");
+
+/// Whether lyrics on the desk may be thrown away. `text` asks for it.
+fn may_replace(text: PCWSTR) -> bool {
+    let changed = with(|s| s.verse.desk.as_ref().is_some_and(|desk| desk.sheet.is_changed()));
+    if changed != Some(true) {
+        return true;
+    }
+    asking(|owner| {
+        let kind = MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2;
+        // SAFETY: the strings are static.
+        (unsafe { MessageBoxW(Some(owner), text, TITLE, kind) } == IDOK).then_some(())
+    })
+    .is_some()
+}
+
+fn import_lyrics() {
     let title = "Choose the lyrics of this song";
+    if !may_replace(REPLACE) {
+        return;
+    }
     let Some(file) = asking(|owner| ask::file(owner, title, "Lyrics", &["lrc", "txt"])) else { return };
-    let kept = read_lyrics(std::path::Path::new(&file), duration)
-        .and_then(|text| keep_lyrics(&place, &text).map_err(|error| error.to_string()));
-    match kept {
-        Ok(()) => {
-            with(|s| s.media.retry());
-        }
+    match read_lyrics(std::path::Path::new(&file)) {
+        Ok(text) => open_desk(Some(text)),
         Err(error) => tell("These lyrics could not be used", &error),
     }
 }
 
-/// Opens the lyrics of the song in the text editor of Windows.
-fn edit_lyrics() {
-    let Some((place, _)) = this_song() else { return };
-    if !place.exists() {
-        let text = with(|s| match &s.words {
-            Words::Found(lyrics) => lyrics.write(),
-            _ => "Write one line of the song on each line.\n".to_owned(),
-        });
-        if let Err(error) = keep_lyrics(&place, &text.unwrap_or_default()) {
-            return tell("The lyrics could not be opened", &error.to_string());
-        }
+fn new_lyrics() {
+    if !may_replace(REPLACE) {
+        return;
     }
-    if !apps::open_with("notepad.exe", &place) {
-        tell("The lyrics could not be opened", &place.to_string_lossy());
+    let mut fields = [("One line of the song in each row", Field::Page(String::new()))];
+    let note = "Paste or type the words. After that you give each line its time.";
+    if asking(|owner| ask::form(owner, "Write the lyrics", &mut fields, note).then_some(())).is_none() {
+        return;
     }
+    let [(_, Field::Page(text))] = fields else { return };
+    if text.trim().is_empty() {
+        return tell("No words", "There is nothing to put on the page.");
+    }
+    open_desk(Some(text));
 }
 
-/// Takes over what was changed in the text editor.
-fn read_again() {
-    let Some((place, duration)) = this_song() else { return };
-    if place.exists() {
-        match read_lyrics(&place, duration) {
-            Ok(text) => {
-                // Words without times get some now.
-                if std::fs::read_to_string(&place).is_ok_and(|old| old != text)
-                    && let Err(error) = std::fs::write(&place, text)
-                {
-                    return tell("The lyrics could not be kept", &error.to_string());
-                }
-            }
-            Err(error) => return tell("These lyrics could not be used", &error),
-        }
+/// Changes the words of a row, or adds rows behind it.
+fn type_text(index: usize, add: bool) {
+    let old = with(|s| {
+        let row = s.verse.desk.as_ref()?.sheet.rows().get(index)?;
+        Some(row.text.clone())
+    });
+    let old = old.flatten().unwrap_or_default();
+    let (title, text) = if add { ("Add a line", String::new()) } else { ("Change this line", old) };
+    let mut fields = [("Words", Field::Lines(text))];
+    let note = "Several rows become several lines.";
+    if asking(|owner| ask::form(owner, title, &mut fields, note).then_some(())).is_none() {
+        return;
     }
-    with(|s| s.media.retry());
+    let [(_, Field::Lines(text))] = fields else { return };
+    with(|s| {
+        if let Some(desk) = &mut s.verse.desk {
+            if add {
+                desk.sheet.insert(index, &text);
+            } else {
+                desk.sheet.set_text(index, &text);
+            }
+            desk.follow();
+        }
+        s.animate_gallery();
+    });
+}
+
+fn type_time(index: usize) {
+    let old = with(|s| s.verse.desk.as_ref()?.sheet.rows().get(index)?.time).flatten();
+    let old = old.map(sheet::stamp).unwrap_or_default();
+    let note = "Minutes and seconds, as 1:02.50. An empty time cannot be saved here.";
+    let Some(text) = ask_line("When this line starts", "Time", &old, note) else { return };
+    match sheet::read_stamp(&text) {
+        Some(time) => {
+            with(|s| {
+                if let Some(desk) = &mut s.verse.desk {
+                    desk.sheet.set_time(index, Some(time));
+                }
+                s.animate_gallery();
+            });
+        }
+        None => tell("This is not a time", "Write it as 1:02.50, or only in seconds."),
+    }
 }
 
 fn draw_moving(canvas: &Canvas, design: &Design, area: Rect, touch: &mut Touch) {
@@ -918,55 +1194,24 @@ fn chip(canvas: &Canvas, design: &Design, touch: &mut Touch, rect: Rect, label: 
     canvas.text(rect, label, Text::Label, design.on_accent, Align::Center);
 }
 
-/// The next lines and a large button to press when each of them starts.
-fn draw_tapping(canvas: &Canvas, design: &Design, area: Rect, tapping: &Tapping, touch: &mut Touch) {
-    let color = &design.theme.color;
-    canvas.fill(area, 22.0, color.surface_raised);
-    canvas.outline(area, 22.0, 1.0, color.border_strong);
-    let row = |y: f32, h: f32| Rect::new(area.x + 22.0, area.y + y, area.w - 44.0, h);
-    let about = format!("Press when this line starts ({} of {})", tapping.done() + 1, tapping.lines.len());
-    canvas.text(row(12.0, 20.0), &about, Text::Body, color.text_secondary, Align::Center);
-    canvas.text(row(38.0, 36.0), tapping.next().unwrap_or_default(), Text::Title, color.text, Align::Center);
-    let y = area.bottom() - 52.0;
-    let middle = area.x + area.w / 2.0;
-    let chips = [
-        (middle - 60.0, 120.0, "Now", Change::Tap),
-        (middle - 172.0, 100.0, "One back", Change::TapBack),
-        (middle + 72.0, 100.0, "Stop", Change::TapStop),
-    ];
-    for (x, w, label, change) in chips {
-        chip(canvas, design, touch, Rect::new(x, y, w, 38.0), label, Choice::Music(change));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn lyrics_from_files_are_checked_and_the_old_ones_stay() {
-        let folder = std::env::temp_dir().join(format!("mochi-lyrics-{}", std::process::id()));
-        let place = folder.join("song.lrc");
-        keep_lyrics(&place, "[00:01.00]first").expect("writes");
-        keep_lyrics(&place, "\u{feff}one line\nand another").expect("writes");
-        let before = std::fs::read_to_string(place.with_extension("lrc.before")).expect("is there");
-        assert_eq!(before, "[00:01.00]first");
-        let text = read_lyrics(&place, 60.0).expect("words");
-        assert_eq!(Lyrics::parse(&text, 60.0).lines.len(), 2);
+    fn lyrics_from_files_are_checked_and_nothing_is_invented() {
+        let folder = std::env::temp_dir().join(format!("mochi-lyrics-in-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("makes a folder");
+        let place = folder.join("song.txt");
+        std::fs::write(&place, "\u{feff}one line\nand another").expect("writes");
+        let lyrics = Lyrics::parse(&read_lyrics(&place).expect("words"), 60.0);
+        assert_eq!((lyrics.lines.len(), lyrics.sync), (2, Sync::None));
         std::fs::write(&place, " \n\n").expect("writes");
-        assert!(read_lyrics(&place, 60.0).is_err());
+        assert!(read_lyrics(&place).is_err());
         std::fs::write(&place, vec![b'a'; LARGEST as usize + 1]).expect("writes");
-        assert!(read_lyrics(&place, 60.0).is_err());
+        assert!(read_lyrics(&place).is_err());
         std::fs::write(&place, [0xff, 0xfe, b'h', b'i']).expect("writes");
-        assert!(read_lyrics(&place, 60.0).is_ok());
+        assert!(read_lyrics(&place).is_ok());
         let _ = std::fs::remove_dir_all(folder);
-    }
-
-    #[test]
-    fn a_quality_only_slows_down_what_would_run_freely() {
-        assert_eq!(again(Next::Frame, Some(0.05)), Next::After(0.05));
-        assert_eq!(again(Next::Frame, None), Next::Frame);
-        assert_eq!(again(Next::After(2.0), Some(0.05)), Next::After(2.0));
-        assert_eq!(again(Next::Never, Some(0.05)), Next::Never);
     }
 }

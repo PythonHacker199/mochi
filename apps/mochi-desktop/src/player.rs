@@ -7,7 +7,7 @@ use mochi_design::icons::Icon;
 use mochi_design::prefs::{Design, IconStyle};
 use mochi_design::tokens::{Motion, Radius, Text, approach};
 use mochi_music::motion::{Unit, letters_stand_alone};
-use mochi_music::{Line, Lyrics, Pose, Style};
+use mochi_music::{Line, Lyrics, Pose, Style, Sync};
 use mochi_paint::{Align, Block, Canvas, Picture, Rect, Resources};
 
 use crate::apps::Pixels;
@@ -266,16 +266,18 @@ impl Player {
             return Next::Never;
         }
         let playing = view.playing;
-        let now = playing.position();
+        let now = playing.sung();
         let still = design.animation == 0.0;
+        if lyrics.sync == Sync::None {
+            return self.untimed(canvas, res, design, view, touch, look, area, &lyrics, sizes);
+        }
         if view.style == Style::Flow && view.list {
-            let moving = self.flow(canvas, res, design, view, touch, look, area, &lyrics, now);
+            let current = lyrics.line_at(now);
+            let since = current.map_or(9.0, |index| (now - lyrics.lines[index].start) as f32);
+            let moving = self.flow(canvas, res, design, view, touch, look, area, &lyrics, current, since);
             let soon = lyrics.lines.iter().map(|l| l.start).find(|start| *start > now);
-            return match (playing.playing, moving) {
-                (_, true) => Next::Frame,
-                (true, false) => soon.map_or(Next::Never, |start| Next::After((start - now) as f32)),
-                _ => Next::Never,
-            };
+            let soon = soon.and_then(|start| playing.until(start)).map_or(Next::Never, Next::After);
+            return if moving { Next::Frame } else { soon };
         }
 
         if let Some(done) = lyrics.break_at(now) {
@@ -290,7 +292,7 @@ impl Player {
                     look.ink.fade(0.35 + 0.65 * filled),
                 );
             }
-            return if playing.playing { Next::After(0.05) } else { Next::Never };
+            return if playing.runs() { Next::After(0.05) } else { Next::Never };
         }
         let Some(index) = lyrics.line_at(now) else { return Next::Never };
         let line = &lyrics.lines[index];
@@ -300,7 +302,7 @@ impl Player {
         if let Some(stage) = &self.stage {
             stage.draw(canvas, look, area, style, line, now, still);
         }
-        if !playing.playing {
+        if !playing.runs() {
             return Next::Never;
         }
         let next_start = lyrics.lines.get(index + 1).map_or(f64::INFINITY, |l| l.start);
@@ -312,7 +314,7 @@ impl Player {
             } else {
                 next_start.min(line.leave() + 3.0)
             };
-            Next::After(((wake - now) as f32).max(0.03))
+            playing.until(wake).map_or(Next::Never, |wait| Next::After(wait.max(0.005)))
         }
     }
 
@@ -337,6 +339,46 @@ impl Player {
         self.stage = canvas.try_make(|| Stage::new(res, design, &lyrics.lines[index], key, area, sizes));
     }
 
+    /// Lyrics that nobody gave times: they stand still, and the person turns them.
+    #[allow(clippy::too_many_arguments)]
+    fn untimed(
+        &mut self,
+        canvas: &Canvas,
+        res: &Resources,
+        design: &Design,
+        view: &View,
+        touch: &mut Touch,
+        look: &Look,
+        area: Rect,
+        lyrics: &Arc<Lyrics>,
+        sizes: &[f32],
+    ) -> Next {
+        let page = view.playing.page.min(lyrics.lines.len() - 1);
+        let text = Rect { w: (area.w - 40.0).max(1.0), ..area };
+        let mut moving = false;
+        if view.list {
+            let note = Rect { h: 18.0, ..text };
+            canvas.text(note, "This song has no times", Text::Caption, look.ink.fade(0.7), Align::Left);
+            let rest = Rect { y: area.y + 26.0, h: (area.h - 26.0).max(1.0), ..text };
+            moving = self.flow(canvas, res, design, view, touch, look, rest, lyrics, Some(page), 9.0);
+        } else {
+            self.set_stage(canvas, res, design, lyrics, page, Style::Flow, text, sizes);
+            if let Some(stage) = &self.stage {
+                stage.draw(canvas, look, text, Style::Flow, &lyrics.lines[page], 0.0, true);
+            }
+        }
+        let middle = area.y + area.h / 2.0;
+        for (icon, by, y) in [(Icon::Up, -1, middle - 17.0), (Icon::Down, 1, middle + 17.0)] {
+            let free = if by < 0 { page > 0 } else { page + 1 < lyrics.lines.len() };
+            let button = Rect::new(area.right() - 32.0, y - 15.0, 30.0, 30.0);
+            let state = if free { touch.target(button, Action::Turn(by)) } else { Default::default() };
+            let ink = look.ink.fade(if free { 0.95 } else { 0.3 });
+            canvas.circle(button.x + 15.0, y, 15.0, look.ink.fade(0.08 + 0.1 * state.hover));
+            canvas.icon(icon, button.x + 15.0, y, 15.0, ink, ink, IconStyle::Line);
+        }
+        if moving { Next::Frame } else { Next::Never }
+    }
+
     /// The scrolling list. Returns true while it moves.
     #[allow(clippy::too_many_arguments)]
     fn flow(
@@ -349,7 +391,8 @@ impl Player {
         look: &Look,
         area: Rect,
         lyrics: &Arc<Lyrics>,
-        now: f64,
+        current: Option<usize>,
+        since: f32,
     ) -> bool {
         const SIZE: f32 = 25.0;
         const SPACE: f32 = 16.0;
@@ -368,7 +411,7 @@ impl Player {
             });
         }
         let Some(list) = &mut self.list else { return false };
-        let current = lyrics.line_at(now);
+        let untimed = lyrics.sync == Sync::None;
         let first = current.unwrap_or(0);
         let goal = list.tops[first] + list.blocks[first].height / 2.0 - area.h * 0.36;
         let duration = design.duration(Motion::Settle) * 2.2;
@@ -379,17 +422,16 @@ impl Player {
         let scroll = if near { goal } else { approach(from, goal, view.elapsed, duration) };
         list.scroll = Some(scroll);
 
-        let since = current.map_or(9.0, |index| (now - lyrics.lines[index].start) as f32);
         let t = if design.animation == 0.0 { 1.0 } else { (since / 0.35).clamp(0.0, 1.0) };
         let rise = t * t * (3.0 - 2.0 * t);
-        let can_seek = view.playing.can_seek;
+        let can_seek = view.playing.can_seek || untimed;
         canvas.clipped(area, || {
             for (index, (block, top)) in list.blocks.iter().zip(&list.tops).enumerate() {
                 let y = area.y + top - scroll;
                 if y > area.bottom() || y + block.height < area.y {
                     continue;
                 }
-                let light = match current {
+                let light = match current.filter(|_| !untimed) {
                     Some(now) if now == index => rise,
                     Some(now) if now == index + 1 => 1.0 - rise,
                     _ => 0.0,
@@ -398,8 +440,9 @@ impl Player {
                 let state =
                     if can_seek { touch.target(visible, Action::Line(index)) } else { Default::default() };
                 let edge = ((y + block.height - area.y).min(area.bottom() - y - 16.0) / 70.0).clamp(0.0, 1.0);
-                let alpha = (0.5 + 0.5 * light + 0.2 * state.hover).min(1.0) * edge;
-                let scale = 0.90 + 0.10 * light;
+                let rest = if untimed { 0.92 } else { 0.5 };
+                let alpha = (rest + 0.5 * light + 0.2 * state.hover).min(1.0) * edge;
+                let scale = if untimed { 0.95 } else { 0.90 + 0.10 * light };
                 canvas.posed(area.x, y + block.height / 2.0, scale, (0.0, 0.0), || {
                     canvas.block(block, area.x, y, look.ink.fade(alpha));
                 });
@@ -484,15 +527,22 @@ impl Stage {
         let top = area.y + (area.h - self.height) / 2.0;
         let quiet = look.ink.fade(0.45);
         let mut caret = None;
-        for piece in &self.pieces {
-            let pose = if still { Pose::REST } else { style.pose(now, piece.start, line.leave()) };
+        let last = self.pieces.len().saturating_sub(1).max(1) as f64;
+        for (index, piece) in self.pieces.iter().enumerate() {
+            let start = style.starts(line, piece.start, index as f64 / last);
+            let pose = if still { Pose::REST } else { style.pose(now, start, line.leave()) };
             let (x, y) = (area.x + piece.place.x, top + piece.place.y);
             let middle = (x + piece.place.w / 2.0, y + piece.place.h * 0.55);
             let shift = (pose.dx * self.size, pose.dy * self.size);
             canvas.posed(middle.0, middle.1, pose.scale, shift, || {
                 if style == Style::Glow && !still {
-                    let length = (piece.end - piece.start).max(0.05);
+                    // Without word times the light goes on for the whole line.
+                    let length = if line.timed { (piece.end - piece.start).max(0.05) } else { 0.18 };
                     let sung = ((now - piece.start) / length).clamp(0.0, 1.0) as f32;
+                    if !line.timed {
+                        canvas.block(&piece.block, x, y, quiet.mix(look.ink, sung).fade(pose.alpha));
+                        return;
+                    }
                     canvas.block(&piece.block, x, y, quiet.fade(pose.alpha));
                     if sung > 0.0 {
                         let part = Rect::new(x - 2.0, y, (piece.place.w + 4.0) * sung, piece.place.h);
@@ -503,7 +553,7 @@ impl Stage {
                     canvas.block(&piece.block, x, y, color.fade(pose.alpha));
                 }
             });
-            if now >= piece.start {
+            if now >= start {
                 caret = Some((x + piece.place.w + 3.0, y, pose.alpha));
             }
         }
@@ -546,7 +596,7 @@ fn notice(canvas: &Canvas, design: &Design, touch: &mut Touch, look: &Look, area
             text(middle + 10.0, &format!("Sends the title and artist to {LIBRARY}"), Text::Caption);
         }
         Words::Searching => text(middle - 12.0, "Looking for lyrics", Text::Body),
-        Words::Missing => text(middle - 12.0, "No timed lyrics for this song", Text::Body),
+        Words::Missing => text(middle - 12.0, "No lyrics found for this song", Text::Body),
         Words::Instrumental => text(middle - 12.0, "No words in this one. Enjoy!", Text::Body),
         Words::Offline => {
             if roomy {
@@ -560,14 +610,14 @@ fn notice(canvas: &Canvas, design: &Design, touch: &mut Touch, look: &Look, area
 
 /// The progress bar and clock change about once a second.
 pub fn progress_wake(playing: &Playing) -> Next {
-    if playing.playing && playing.track.duration > 0.0 {
-        Next::After(1.02 - playing.position().fract() as f32)
+    if playing.runs() && playing.track.duration > 0.0 {
+        Next::After((1.02 - playing.position().fract() as f32) / playing.clock.speed() as f32)
     } else {
         Next::Never
     }
 }
 
-fn clock(seconds: f64) -> String {
+pub fn clock(seconds: f64) -> String {
     let whole = seconds.max(0.0) as u64;
     format!("{}:{:02}", whole / 60, whole % 60)
 }

@@ -4,11 +4,11 @@
 //! or key. Two threads do the waiting; the window thread only reads results.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mochi_music::{Found, Lyrics, Track};
+use mochi_music::{Clock, Found, Lyrics, Report, Track};
 use windows::Foundation::{TypedEventHandler, Uri};
 use windows::Graphics::Imaging::*;
 use windows::Media::Control::*;
@@ -26,21 +26,44 @@ pub const LIBRARY: &str = "lrclib.net";
 /// Cover art is shown at most this large, in pixels.
 const ART_SIZE: u32 = 256;
 
+/// While music plays, MOCHI looks this often whether the player said something new.
+const LOOK: Duration = Duration::from_secs(2);
+/// The names are asked for only every so many looks, because that takes longer.
+const NAMES: u32 = 5;
+
+/// Seconds on a clock that never jumps. Everything about the song is counted on it.
+pub fn mono() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    // Not 0, so that a time that was never set can be told from the first one.
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() + 1000.0
+}
+
 #[derive(Clone)]
 pub struct Playing {
     pub track: Track,
+    /// Not paused. While it loads this stays true, but [`Playing::runs`] is false.
     pub playing: bool,
     pub can_seek: bool,
     /// In any order, and whether songs come again. `None` if the player has no such switch.
     pub shuffle: Option<bool>,
     pub repeat: Option<Repeat>,
     pub art: Option<Arc<Pixels>>,
-    position: f64,
-    measured: Instant,
+    pub clock: Clock,
+    /// How much later the person wants the lyrics, in seconds.
+    pub later: f64,
+    /// The first line that is shown of lyrics without times. The person turns them.
+    pub page: usize,
+    /// Counts the songs, so that late answers are not taken for this one.
+    pub song: u64,
 }
 
 impl Playing {
     pub fn new(track: Track, playing: bool, position: f64) -> Self {
+        let mut clock = Clock::default();
+        let now = mono();
+        let report =
+            Report { position, at: Some(now), mark: 0, playing, rate: 1.0, duration: track.duration };
+        clock.new_song(&report, now);
         Self {
             track,
             playing,
@@ -48,16 +71,32 @@ impl Playing {
             shuffle: None,
             repeat: None,
             art: None,
-            position,
-            measured: Instant::now(),
+            clock,
+            later: 0.0,
+            page: 0,
+            song: 0,
         }
     }
 
-    /// Seconds into the song, right now.
+    /// Seconds into the song, right now. The only place where this is worked out.
     pub fn position(&self) -> f64 {
-        let moved = if self.playing { self.measured.elapsed().as_secs_f64() } else { 0.0 };
-        let position = self.position + moved;
-        if self.track.duration > 0.0 { position.min(self.track.duration) } else { position }
+        self.clock.position(mono())
+    }
+
+    /// The time on which the lyrics are looked up.
+    pub fn sung(&self) -> f64 {
+        self.position() - self.later
+    }
+
+    /// Whether the song moves on by itself.
+    pub fn runs(&self) -> bool {
+        self.playing && self.clock.runs()
+    }
+
+    /// Real seconds until the lyrics reach `time`. `None` if they never do by themselves.
+    pub fn until(&self, time: f64) -> Option<f32> {
+        let left = time - self.sung();
+        (self.runs() && time.is_finite()).then(|| (left / self.clock.speed()).max(0.0) as f32)
     }
 }
 
@@ -102,6 +141,8 @@ pub enum Command {
 
 enum Signal {
     Changed,
+    /// Names or cover.
+    Names,
     Do(Command),
     Online(bool),
     Retry,
@@ -111,6 +152,19 @@ enum Signal {
 struct Shared {
     playing: Option<Playing>,
     words: Words,
+    /// The search whose answer is wanted. Older ones are thrown away.
+    search: u64,
+}
+
+impl Shared {
+    /// Takes an answer of the library, unless another song or search came meanwhile.
+    fn answer(&mut self, search: u64, words: Words) -> bool {
+        let wanted = search == self.search && matches!(self.words, Words::Searching);
+        if wanted {
+            self.words = words;
+        }
+        wanted
+    }
 }
 
 pub struct Media {
@@ -190,49 +244,94 @@ fn watch(
     let finder = start_finder(shared.clone(), bell);
     let mut followed: Option<Session> = None;
     let mut song = Track::default();
-    let _ = signal.send(Signal::Changed);
+    let (mut clock, mut count, mut looks) = (Clock::default(), 0u64, 0u32);
+    let _ = signal.send(Signal::Names);
 
-    while let Ok(first) = signals.recv() {
+    loop {
+        // Nothing to look for while nothing plays: then only an event wakes this thread.
+        let runs = clock.runs();
+        let first = if runs {
+            match signals.recv_timeout(LOOK) {
+                Ok(first) => Some(first),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match signals.recv() {
+                Ok(first) => Some(first),
+                Err(_) => break,
+            }
+        };
+        looks += 1;
         // Several events arrive for one change; handle them together.
-        let mut search = false;
-        for signal_now in std::iter::once(first).chain(signals.try_iter()) {
+        let (mut search, mut names, mut sought) = (false, looks % NAMES == 0, None);
+        let quiet = first.is_none();
+        for signal_now in first.into_iter().chain(signals.try_iter()) {
             match signal_now {
                 Signal::Changed => {}
-                Signal::Do(command) => {
-                    if let Some(Err(error)) = followed.as_ref().map(|s| carry_out(s, command)) {
-                        eprintln!("mochi-desktop: the player did not respond: {error}");
+                Signal::Names => names = true,
+                Signal::Do(command) => match followed.as_ref().map(|s| carry_out(s, command)) {
+                    Some(Ok(true)) => {
+                        if let Command::Seek(to) = command {
+                            sought = Some(to);
+                        }
                     }
-                }
+                    Some(Err(error)) => eprintln!("mochi-desktop: the player did not respond: {error}"),
+                    _ => {}
+                },
                 Signal::Online(on) => (online, search) = (on, true),
                 Signal::Retry => search = true,
             }
         }
         let current = manager.GetCurrentSession().ok();
-        if current != followed {
+        let other = current != followed;
+        if other {
             if let Some(session) = &current {
                 follow(session, signal)?;
             }
             // Dropping the old session also ends its events.
-            followed = current;
+            (followed, clock) = (current, Clock::default());
         }
         // A player can close between two calls; that is the same as nothing playing.
-        let mut playing = followed.as_ref().and_then(|s| read(s).ok()).filter(|p| !p.track.title.is_empty());
-        let track = playing.as_ref().map(|p| p.track.clone()).unwrap_or_default();
+        let known = (!names && !other && !song.title.is_empty()).then_some(&song);
+        let said = followed.as_ref().and_then(|s| read(s, known).ok());
+        let said = said.filter(|(playing, _)| !playing.track.title.is_empty());
+        let track = said.as_ref().map(|(playing, _)| playing.track.clone()).unwrap_or_default();
         let new_song = (&track.title, &track.artist) != (&song.title, &song.artist);
         // Browsers often report the length a moment after the title.
         let new_length = (track.duration - song.duration).abs() > 2.0;
+        let now = mono();
+        let before = clock;
+        let mut playing = said.map(|(mut playing, report)| {
+            if new_song || other {
+                count += u64::from(new_song);
+                clock.new_song(&report, now);
+            } else {
+                clock.report(&report, now);
+            }
+            // It goes there now, and the player says so a little later, or never.
+            if let Some(to) = sought.filter(|_| !new_song) {
+                clock.report(&Report { position: to, at: Some(now), mark: today(), ..report }, now);
+            }
+            (playing.clock, playing.song) = (clock, count);
+            playing
+        });
+        if playing.is_none() {
+            clock = Clock::default();
+        }
+        let mut changed = !quiet || new_song || new_length || other;
+        // Looking without news must not draw anything again.
+        changed |= before.runs() != clock.runs() || (before.position(now) - clock.position(now)).abs() > 0.02;
         {
             let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
             if let (Some(new), Some(old)) = (&mut playing, &shared.playing)
                 && !new_song
             {
-                // Small corrections would make the lyrics twitch.
-                if new.playing && old.playing && (new.position() - old.position()).abs() < 0.12 {
-                    (new.position, new.measured) = (old.position, old.measured);
-                }
+                changed |= (new.playing, new.shuffle, new.repeat) != (old.playing, old.shuffle, old.repeat);
                 new.art.clone_from(&old.art);
             }
             if new_song || new_length || search {
+                shared.search += 1;
                 let own = own_lyrics(folder, &track);
                 let look = own.is_none() && online && !track.title.is_empty();
                 shared.words = match own {
@@ -240,68 +339,90 @@ fn watch(
                     None if look => Words::Searching,
                     None => Words::Off,
                 };
-                let _ = finder.send(look.then(|| track.clone()));
+                let _ = finder.send(look.then(|| (shared.search, track.clone())));
             }
             shared.playing.clone_from(&playing);
         }
         song = track;
-        bell.ring();
+        if changed {
+            bell.ring();
+        }
 
-        // The cover takes longest, so it comes after the names are on screen.
+        // The cover takes longest, so it comes after the names are on screen. Players
+        // often send it after the names, so it is asked for again when they do.
         if let (Some(session), Some(now)) = (&followed, &playing)
-            && now.art.is_none()
-            && let Ok(art) = cover(session)
+            && (now.art.is_none() || (names && !quiet))
+            && let Ok((title, art)) = cover(session)
+            // It can be the cover of the next song already.
+            && title == song.title
         {
             let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(playing) = &mut shared.playing {
+            if let Some(playing) = &mut shared.playing
+                && playing.art.as_ref().is_none_or(|old| old.data != art.data)
+            {
                 playing.art = Some(Arc::new(art));
+                drop(shared);
+                bell.ring();
             }
-            drop(shared);
-            bell.ring();
         }
     }
     Ok(())
 }
 
 fn follow(session: &Session, signal: &Sender<Signal>) -> Result<()> {
-    let sender = || {
-        let signal = signal.clone();
-        move || {
-            let _ = signal.send(Signal::Changed);
-            Ok(())
-        }
-    };
-    let (a, b, c) = (sender(), sender(), sender());
-    session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?;
-    session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?;
-    session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| c()))?;
+    let (a, b, c) = (signal.clone(), signal.clone(), signal.clone());
+    session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = a.send(Signal::Names);
+        Ok(())
+    }))?;
+    session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = b.send(Signal::Changed);
+        Ok(())
+    }))?;
+    session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = c.send(Signal::Changed);
+        Ok(())
+    }))?;
     Ok(())
 }
 
 /// Windows counts time in steps of 100 nanoseconds.
 const TICKS: f64 = 10_000_000.0;
 
-fn read(session: &Session) -> Result<Playing> {
-    let names = session.TryGetMediaPropertiesAsync()?.join()?;
+/// What the player says now. The names are only asked for if they are not `known`.
+fn read(session: &Session, known: Option<&Track>) -> Result<(Playing, Report)> {
+    // The times first: asking for the names can take a while.
     let info = session.GetPlaybackInfo()?;
     let timeline = session.GetTimelineProperties()?;
+    let now = mono();
     let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let mut position = timeline.Position()?.duration as f64 / TICKS;
-    if playing {
-        // The position was true when the player last reported it.
-        let age = age(timeline.LastUpdatedTime()?.universal_time);
-        if (0.0..6.0 * 3600.0).contains(&age) {
-            position += age;
+    // While it loads, Chrome says "playing" with a speed of 0. Many do not say anything.
+    let rate = info.PlaybackRate().and_then(|rate| rate.Value()).unwrap_or(1.0);
+    let mark = timeline.LastUpdatedTime()?.universal_time;
+    let age = (today() - mark) as f64 / TICKS;
+    let start = timeline.StartTime()?.duration as f64 / TICKS;
+    let duration = (timeline.EndTime()?.duration as f64 / TICKS - start).max(0.0);
+    let report = Report {
+        position: (timeline.Position()?.duration as f64 / TICKS - start).max(0.0),
+        at: (0.0..30.0 * 86_400.0).contains(&age).then_some(now - age),
+        mark,
+        playing,
+        rate,
+        duration,
+    };
+    let track = match known {
+        Some(known) => Track { duration, ..known.clone() },
+        None => {
+            let names = session.TryGetMediaPropertiesAsync()?.join()?;
+            Track {
+                title: names.Title()?.to_string_lossy(),
+                artist: names.Artist()?.to_string_lossy(),
+                album: names.AlbumTitle()?.to_string_lossy(),
+                duration,
+            }
         }
-    }
-    let track = Track {
-        title: names.Title()?.to_string_lossy(),
-        artist: names.Artist()?.to_string_lossy(),
-        album: names.AlbumTitle()?.to_string_lossy(),
-        duration: timeline.EndTime()?.duration as f64 / TICKS,
     };
     let controls = info.Controls()?;
-    let can_seek = controls.IsPlaybackPositionEnabled()?;
     // Many players do not say; then there is no button for it.
     let shuffle = info.IsShuffleActive().and_then(|on| on.Value()).ok();
     let repeat = info.AutoRepeatMode().and_then(|mode| mode.Value()).ok().map(|mode| match mode {
@@ -309,19 +430,20 @@ fn read(session: &Session) -> Result<Playing> {
         MediaPlaybackAutoRepeatMode::List => Repeat::All,
         _ => Repeat::Off,
     });
-    Ok(Playing {
-        can_seek,
+    let playing = Playing {
+        can_seek: controls.IsPlaybackPositionEnabled()?,
         shuffle: shuffle.filter(|_| controls.IsShuffleEnabled().unwrap_or(false)),
         repeat: repeat.filter(|_| controls.IsRepeatEnabled().unwrap_or(false)),
-        ..Playing::new(track, playing, position)
-    })
+        ..Playing::new(track, playing, 0.0)
+    };
+    Ok((playing, report))
 }
 
-/// Seconds since a Windows time stamp, which counts from 1601.
-fn age(stamp: i64) -> f64 {
-    const FROM_1601_TO_1970: f64 = 11_644_473_600.0;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    now + FROM_1601_TO_1970 - stamp as f64 / TICKS
+/// Now, as Windows writes it into time stamps: in ticks since 1601.
+fn today() -> i64 {
+    const FROM_1601_TO_1970: i64 = 11_644_473_600 * 10_000_000;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 100);
+    i64::try_from(now).unwrap_or(0) + FROM_1601_TO_1970
 }
 
 fn carry_out(session: &Session, command: Command) -> Result<bool> {
@@ -340,9 +462,10 @@ fn carry_out(session: &Session, command: Command) -> Result<bool> {
     .join()
 }
 
-/// Loads the cover, scaled down.
-fn cover(session: &Session) -> Result<Pixels> {
-    let stream = session.TryGetMediaPropertiesAsync()?.join()?.Thumbnail()?.OpenReadAsync()?.join()?;
+/// Loads the cover, scaled down, and says to which title it belongs.
+fn cover(session: &Session) -> Result<(String, Pixels)> {
+    let names = session.TryGetMediaPropertiesAsync()?.join()?;
+    let stream = names.Thumbnail()?.OpenReadAsync()?.join()?;
     let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
     let (w, h) = (decoder.PixelWidth()?.max(1), decoder.PixelHeight()?.max(1));
     let scale = (f64::from(ART_SIZE) / f64::from(w.min(h))).min(1.0);
@@ -366,7 +489,7 @@ fn cover(session: &Session) -> Result<Pixels> {
     if data.len() != width as usize * height as usize * 4 {
         return Err(windows::core::Error::empty());
     }
-    Ok(Pixels { width, height, data })
+    Ok((names.Title()?.to_string_lossy(), Pixels { width, height, data }))
 }
 
 /// Where a person's own lyrics for a song are: `Artist - Title.lrc`.
@@ -387,25 +510,23 @@ fn own_lyrics(folder: &Path, track: &Track) -> Option<Lyrics> {
 }
 
 /// Looks lyrics up on its own thread, so a slow connection never blocks the buttons.
-fn start_finder(shared: Arc<Mutex<Shared>>, bell: Bell) -> Sender<Option<Track>> {
-    let (send, wanted) = channel::<Option<Track>>();
+fn start_finder(shared: Arc<Mutex<Shared>>, bell: Bell) -> Sender<Option<(u64, Track)>> {
+    let (send, wanted) = channel::<Option<(u64, Track)>>();
     std::thread::spawn(move || {
         // SAFETY: first COM call on this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        while let Ok(mut track) = wanted.recv() {
+        while let Ok(mut next) = wanted.recv() {
             // Skipping through songs: only the last one matters.
             while let Ok(newer) = wanted.try_recv() {
-                track = newer;
+                next = newer;
             }
-            let Some(track) = track else { continue };
+            let Some((search, track)) = next else { continue };
             let words = look_up(&track).unwrap_or_else(|error| {
                 eprintln!("mochi-desktop: lyrics library not reached: {error}");
                 Words::Offline
             });
             let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            let same = shared.playing.as_ref().is_some_and(|p| p.track.title == track.title);
-            if same && matches!(shared.words, Words::Searching) {
-                shared.words = words;
+            if shared.answer(search, words) {
                 drop(shared);
                 bell.ring();
             }
@@ -432,7 +553,7 @@ pub fn look_up(track: &Track) -> Result<Words> {
             if best.instrumental {
                 return Ok(Words::Instrumental);
             }
-            let lyrics = Lyrics::parse(best.synced_lyrics.as_deref().unwrap_or_default(), best.duration);
+            let lyrics = best.lyrics(track);
             if !lyrics.lines.is_empty() {
                 return Ok(Words::Found(Arc::new(lyrics)));
             }
@@ -495,25 +616,35 @@ mod tests {
         else {
             panic!("a very well known song was not found")
         };
-        println!(
-            "{} lines, {} words",
-            lyrics.lines.len(),
-            lyrics.lines.iter().map(|l| l.words.len()).sum::<usize>()
-        );
+        println!("{} lines, {:?}", lyrics.lines.len(), lyrics.sync);
         assert!(lyrics.lines.len() > 20);
         assert!(matches!(look("zzqx no such song 8841", "nobody at all", 100.0), Words::Missing));
     }
 
     #[test]
-    fn the_clock_runs_only_while_playing_and_stops_at_the_end() {
+    fn answers_for_another_song_are_thrown_away() {
+        let found = || Words::Found(Arc::new(Lyrics::parse("[00:01]old", 9.0)));
+        let mut shared = Shared { words: Words::Searching, search: 2, ..Default::default() };
+        // The song changed while the library was looking for the one before.
+        assert!(!shared.answer(1, found()) && matches!(shared.words, Words::Searching));
+        assert!(shared.answer(2, found()) && matches!(shared.words, Words::Found(_)));
+        // Lyrics from the person's own file came first.
+        assert!(!shared.answer(2, Words::Missing) && matches!(shared.words, Words::Found(_)));
+    }
+
+    #[test]
+    fn the_song_moves_only_while_it_plays_and_lyrics_follow_the_correction() {
         let track = Track { title: "Rain".into(), duration: 10.0, ..Default::default() };
-        let wait = std::time::Duration::from_millis(20);
-        let (paused, playing) =
-            (Playing::new(track.clone(), false, 4.0), Playing::new(track.clone(), true, 4.0));
+        let (paused, mut playing) =
+            (Playing::new(track.clone(), false, 4.0), Playing::new(track.clone(), true, 4.5));
         let ending = Playing::new(track, true, 9.999);
-        std::thread::sleep(wait);
-        assert_eq!(paused.position(), 4.0);
-        assert!(playing.position() >= 4.02);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((paused.sung(), paused.until(6.0)), (paused.position(), None));
+        assert!(playing.position() >= 4.52 && playing.position() < 5.5);
         assert_eq!(ending.position(), 10.0);
+        // Later means that a line comes after its time in the file.
+        playing.later = 0.5;
+        assert!((playing.position() - playing.sung() - 0.5).abs() < 0.01);
+        assert!(playing.until(6.0).is_some_and(|wait| wait > 1.4 && wait < 2.0));
     }
 }

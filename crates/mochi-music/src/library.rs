@@ -5,6 +5,8 @@
 
 use serde::Deserialize;
 
+use crate::lrc::{Lyrics, Sync};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
     pub title: String,
@@ -24,6 +26,22 @@ pub struct Found {
     pub instrumental: bool,
     pub plain_lyrics: Option<String>,
     pub synced_lyrics: Option<String>,
+}
+
+impl Found {
+    /// The words with the best times there are. Plain ones stay plain.
+    pub fn lyrics(&self, track: &Track) -> Lyrics {
+        let read = |text: &Option<String>| Lyrics::parse(text.as_deref().unwrap_or_default(), self.duration);
+        let mut lyrics = read(&self.synced_lyrics);
+        if lyrics.sync == Sync::None {
+            let plain = read(&self.plain_lyrics);
+            lyrics = if plain.lines.is_empty() { lyrics } else { plain };
+        }
+        if track.duration > 0.0 && self.duration > 0.0 {
+            lyrics.gap = (self.duration - track.duration) as f32;
+        }
+        lyrics
+    }
 }
 
 /// Words in brackets that describe the upload, not the song.
@@ -89,7 +107,8 @@ impl Track {
         let artist =
             if !ours.is_empty() && (theirs.contains(&ours) || ours.contains(&theirs)) { 20.0 } else { 0.0 };
         let gap = if self.duration > 0.0 { (found.duration - self.duration).abs() } else { 0.0 };
-        timed + artist - gap
+        // Another recording starts somewhere else, so a matching length counts a lot.
+        timed + artist - gap * 3.0
     }
 }
 
@@ -150,6 +169,24 @@ mod tests {
 
     fn pair(artist: &str, title: &str) -> (String, String) {
         (artist.into(), title.into())
+    }
+
+    #[test]
+    fn plain_words_are_used_when_there_are_no_times_and_the_gap_is_known() {
+        let song = Track { duration: 200.0, ..track("Queen", "Song") };
+        let found = |synced: Option<&str>| Found {
+            duration: 203.0,
+            synced_lyrics: synced.map(str::to_owned),
+            plain_lyrics: Some("One\nTwo".to_owned()),
+            ..Default::default()
+        };
+        let plain = found(None).lyrics(&song);
+        assert_eq!((plain.lines.len(), plain.sync, plain.gap), (2, Sync::None, 3.0));
+        assert_eq!(found(Some("[00:01]One")).lyrics(&song).sync, Sync::Lines);
+        // The recording with the same length wins over a slightly better kind of file.
+        let near = Found { track_name: "Song".into(), duration: 200.0, ..found(None) };
+        let far = Found { track_name: "Song".into(), duration: 204.0, ..found(Some("[00:01]One")) };
+        assert_eq!(song.choose(vec![far, near]).map(|f| f.duration), Some(200.0));
     }
 
     #[test]
