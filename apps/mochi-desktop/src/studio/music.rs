@@ -8,7 +8,11 @@ use mochi_music::Lyrics;
 use mochi_paint::{Align, Lettering, Rect};
 
 use super::*;
+use crate::backdrop::{Behind, Ground};
+use crate::colors::Gradient;
+use crate::effects::Effect;
 use crate::media::Words;
+use crate::settings::WidgetSize;
 use crate::verse::players::Keep as Player;
 use crate::verse::style::Palette;
 use crate::verse::visuals::SILENCE;
@@ -17,11 +21,15 @@ use crate::verse::{
     self, Change, Face, Form, Keys, Look, Mix, Motion, Part as Row, Preset, Quality, Room, SOLID, Show, Spot,
     Visual,
 };
+use crate::widgets;
 
 /// The parts of the page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Part {
+    /// Large compositions to choose from, and the canvas where they are made.
     #[default]
+    Stages,
+    Canvas,
     Themes,
     Player,
     Lyrics,
@@ -32,8 +40,10 @@ pub enum Part {
 }
 
 impl Part {
-    pub const ALL: [(Self, &'static str); 7] = [
-        (Self::Themes, "Themes"),
+    pub const ALL: [(Self, &'static str); 9] = [
+        (Self::Stages, "Compositions"),
+        (Self::Canvas, "Canvas"),
+        (Self::Themes, "Player themes"),
         (Self::Player, "Player"),
         (Self::Lyrics, "Lyrics"),
         (Self::Style, "Colour and motion"),
@@ -45,16 +55,16 @@ impl Part {
 
 /// The screen in the preview, in DIPs.
 const SCREEN: (f32, f32) = (1440.0, 810.0);
-const PREVIEW: (f32, f32) = (496.0, 279.0);
+const PREVIEW: (f32, f32) = (548.0, 308.25);
 const ROW: f32 = 35.0;
 /// Room for the words before a row of buttons.
 const NAME: f32 = 104.0;
 
 pub struct Sample {
     pub part: Part,
-    keep: Player,
+    pub(super) keep: Player,
     lines: Lines,
-    lyrics: Arc<Lyrics>,
+    pub(super) lyrics: Arc<Lyrics>,
 }
 
 impl Default for Sample {
@@ -100,12 +110,8 @@ impl Studio {
             stage.beside(part, Rect::new(picture.right() + 22.0, area.y, 0.0, PREVIEW.1), touch);
             next
         };
-        let y = area.y + if part == Part::Timing { 0.0 } else { PREVIEW.1 + 12.0 };
-        let mut x = area.x;
-        for (to, label) in Part::ALL {
-            x += stage.button(touch, (x, y), label, to == part, Action::Part(to)) + 8.0;
-        }
-        let area = Rect::new(area.x, y + 46.0, area.w, SIZE.1 - y - 60.0);
+        let y = area.y + if part == Part::Timing { 0.0 } else { PREVIEW.1 + 24.0 };
+        let area = Rect::new(area.x, y, area.w, SIZE.1 - y - 20.0);
         match part {
             Part::Themes => self.themes(stage, area, touch),
             Part::Player => stage.player_part(area, touch),
@@ -114,15 +120,17 @@ impl Studio {
             Part::Sound => stage.sound_part(area, touch),
             Part::Timing => return stage.timing(area, touch),
             Part::Behaviour => stage.behaviour_part(area, touch),
+            // These have pages of their own.
+            Part::Stages | Part::Canvas => {}
         }
         next
     }
 
     /// The whole mix on a small screen, with the song that plays or a sample.
     fn music_preview(&mut self, stage: &Stage, picture: Rect) -> Next {
-        let source = Source::read(&stage.settings.wallpaper);
-        let scene = if let Some(Source::Scene(scene)) = source { scene } else { Scene::Waves };
-        scenery(&self.painter, stage, scene, stage.design, picture, None, &mut self.stills[0]);
+        let scene = self.field_scene(stage);
+        let theme = stage.settings.theme;
+        self.mini.wallpaper(stage, picture, scene, theme, None);
         let time = self.started.elapsed().as_secs_f32();
         let round = f64::from(time) % verse::SAMPLE_LENGTH;
         let sample = verse::sample_song(round);
@@ -135,6 +143,8 @@ impl Studio {
             res: stage.res,
             design: stage.design,
             mix: &stage.settings.verse.mix,
+            piece: stage.settings.verse.piece(),
+            heard: None,
             playing: Some(playing),
             lyrics: Some(&lyrics),
             now: playing.sung(),
@@ -150,10 +160,12 @@ impl Studio {
         };
         let scale = picture.w / SCREEN.0;
         let whole = Rect::new(0.0, 0.0, SCREEN.0, SCREEN.1);
-        let behind = self.stills[0].as_ref().map(|still| Behind {
+        let (dark, light) = scene.tones(stage.design.theme.is_dark());
+        let still = self.mini.still(scene, theme, picture);
+        let behind = still.map(|still| Behind {
             light: still,
             deep: still,
-            ground: Ground::Between(FIELD.0, FIELD.1),
+            ground: Ground::Between(dark, light),
             whole,
         });
         let free = Rect { h: SCREEN.1 - 48.0, ..whole };
@@ -162,19 +174,14 @@ impl Studio {
         let canvas = stage.canvas;
         let sample = &mut self.verse;
         let mut next = Next::Never;
-        canvas.masked(picture, 12.0, || {
+        canvas.clipped(picture, || {
             canvas.placed(picture.x, picture.y, scale, || {
                 if stage.settings.notch {
                     canvas.fill(Rect::new(SCREEN.0 / 2.0 - 90.0, -14.0, 180.0, 46.0), 14.0, Color::BLACK);
                 }
                 next = show.small(canvas, behind.as_ref(), free, taken, &mut sample.keep, &mut sample.lines);
                 let bar = Rect { y: free.bottom(), h: 48.0, ..whole };
-                canvas.fill(bar, 0.0, Color::rgb(32, 34, 44).fade(0.86));
-                for index in 0..6 {
-                    let tile =
-                        Rect::new(SCREEN.0 / 2.0 - 132.0 + 44.0 * index as f32, bar.y + 12.0, 24.0, 24.0);
-                    canvas.fill(tile, 6.0, Color::WHITE.fade(0.85));
-                }
+                canvas.fill(bar, 0.0, Color::rgb(28, 30, 40).fade(0.86));
             });
         });
         next
@@ -184,25 +191,25 @@ impl Studio {
     fn themes(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
         let (options, canvas) = (&stage.settings.verse, stage.canvas);
         let cover = self.verse.keep.player.colors();
-        let (w, h) = ((area.w - 40.0) / 5.0, 44.0);
+        let (w, h) = ((area.w - 24.0) / 4.0, 50.0);
         let mut y = area.y;
         for (index, preset) in Preset::ALL.iter().enumerate() {
             let mix = preset.mix();
-            let x = area.x + (w + 10.0) * (index % 5) as f32;
-            let tile = Rect::new(x, y + (h + 9.0) * (index / 5) as f32, w, h);
+            let x = area.x + (w + 8.0) * (index % 4) as f32;
+            let tile = Rect::new(x, y + (h + 8.0) * (index / 4) as f32, w, h);
             touch.target(tile, Action::Choose(Choice::Music(Change::Preset(*preset))));
             let lit = self.is_lit(touch, tile);
             let palette = Palette::on_dark(mix.colors.trio(stage.design, cover));
-            canvas.fill(tile, 12.0, Color::rgb(28, 28, 32));
-            canvas.fill(Rect::new(tile.x + 14.0, tile.bottom() - 9.0, 16.0, 2.0), 1.0, palette.accent);
+            canvas.fill(tile, 0.0, Color::rgb(22, 23, 28));
+            canvas.fill(Rect { w: 4.0, ..tile }, 0.0, palette.accent);
             stage.specimen(tile, preset.label(), &mix, palette.ink);
-            stage.frame(tile, lit, options.on && options.mix == mix);
+            stage.frame(tile, lit, options.uses(&mix, None));
         }
-        y += (h + 9.0) * 3.0 + 6.0;
-        let used = stage.music.mine.iter().position(|(_, mix)| options.on && options.mix == *mix);
+        y += (h + 8.0) * Preset::ALL.len().div_ceil(4) as f32 + 8.0;
+        let used = stage.music.mine.iter().position(|own| options.uses(&own.mix, own.stage.as_ref()));
         let mut own: Chips = Vec::new();
-        for (index, (name, mix)) in stage.music.mine.iter().enumerate() {
-            own.push((name, options.on && options.mix == *mix, Change::Mine(index)));
+        for (index, saved) in stage.music.mine.iter().enumerate() {
+            own.push((&saved.name, used == Some(index), Change::Mine(index)));
         }
         if !own.is_empty() {
             own.truncate(8);
@@ -219,7 +226,7 @@ impl Studio {
             more.push(("Rename…", false, Change::Rename(index)));
             more.push(("Duplicate", false, Change::Copy(index)));
             more.push(("Delete…", false, Change::Forget(index)));
-        } else if options.mix != options.from.mix() {
+        } else if options.piece().is_none() && options.mix != options.from.mix() {
             more.push(("Undo my changes", false, Change::ResetAll));
         }
         stage.row(touch, area, &mut y, "This one", more, None);
@@ -228,7 +235,7 @@ impl Studio {
 
 impl Stage<'_> {
     /// Words in the type of a look, as large as they fit.
-    fn specimen(&self, tile: Rect, text: &str, mix: &Mix, ink: Color) {
+    pub(super) fn specimen(&self, tile: Rect, text: &str, mix: &Mix, ink: Color) {
         let how = mix.look.voice().lettering(mix.face, &self.design.font);
         let wide = tile.w - 26.0;
         let block = self.canvas.try_make(|| {
@@ -255,6 +262,17 @@ impl Stage<'_> {
         let mut y = at.y;
         self.switch(touch, (x, y), "Show MusicVerse", options.on, Choice::Music(Change::On));
         y += 33.0;
+        if let Some(piece) = options.piece() {
+            // The rest of the page is about the player and the lyrics, which are not shown.
+            let says = format!("\"{}\" is shown now, a composition.", piece.from.label());
+            y += canvas.paragraph(x, y + 4.0, w, &says, Text::Body, color.text) + 14.0;
+            self.small_chip(touch, (x, y), "Player and lyrics instead", false, Change::Staged);
+            y += 44.0;
+            let about =
+                "This page changes the player and the lyrics. Compositions are changed on the canvas.";
+            canvas.paragraph(x, y, w, about, Text::Body, color.text_secondary);
+            return;
+        }
         let mix = &options.mix;
         let layers = [
             ("Player", mix.show_player, Change::ShowPlayer),
@@ -264,7 +282,7 @@ impl Stage<'_> {
         ];
         for (index, (label, on, change)) in layers.into_iter().enumerate() {
             let (column, row) = ((index % 2) as f32, (index / 2) as f32);
-            self.switch(touch, (x + column * 118.0, y + row * 31.0), label, on, Choice::Music(change));
+            self.switch(touch, (x + column * 122.0, y + row * 31.0), label, on, Choice::Music(change));
         }
         y += 68.0;
         let width = self.small_chip(touch, (x, y), "Fill the screen", false, Change::Full);
@@ -284,7 +302,7 @@ impl Stage<'_> {
         };
         let Some((title, now, change)) = place else {
             let says = match (options.on, self.music.away, self.view.playing) {
-                (false, ..) => "It is off. Choosing a theme switches it on.".to_owned(),
+                (false, ..) => "It is off. Choosing a theme or a composition switches it on.".to_owned(),
                 (_, true, _) => "It is hidden for now.".to_owned(),
                 (_, _, None) => "It comes when a song starts in any app. This is a sample.".to_owned(),
                 (_, _, Some(playing)) => format!("Now: {}", playing.track.title),
@@ -298,13 +316,12 @@ impl Stage<'_> {
             let (column, row) = ((index % 3) as f32, (index / 3) as f32);
             let cell = Rect::new(x + column * 42.0, y + row * 25.0, 38.0, 21.0);
             let state = touch.target(cell, Action::Choose(Choice::Music(change(*spot))));
-            let (fill, edge) = if *spot == now {
-                (self.design.accent_ink, self.design.accent_ink)
+            if *spot == now {
+                canvas.fill(cell, 0.0, color.text);
             } else {
-                (color.surface_raised.mix(color.text, 0.10 * state.hover), color.border_strong)
-            };
-            canvas.fill(cell, 6.0, fill);
-            canvas.outline(cell, 6.0, 1.0, edge);
+                canvas.fill(cell, 0.0, color.text.fade(0.08 * state.hover));
+                canvas.outline(cell, 0.0, 1.0, color.text.fade(0.3));
+            }
         }
         let words = Rect::new(x + 134.0, y + 24.0, w - 134.0, 22.0);
         canvas.text(words, now.label(), Text::Body, color.text_secondary, Align::Left);
@@ -318,24 +335,11 @@ impl Stage<'_> {
         on: bool,
         change: Change,
     ) -> f32 {
-        let (canvas, color) = (self.canvas, &self.design.theme.color);
-        let rect = Rect::new(at.0, at.1, canvas.measure(label, Text::Label) + 22.0, 29.0);
-        let state = touch.target(rect, Action::Choose(Choice::Music(change)));
-        let (fill, ink) = if on {
-            (color.accent, self.design.on_accent)
-        } else {
-            (color.surface_raised.mix(color.text, 0.07 * state.hover), color.text)
-        };
-        canvas.fill(rect, 14.5, fill);
-        if !on {
-            canvas.outline(rect, 14.5, 1.0, color.border_strong);
-        }
-        canvas.text(rect, label, Text::Label, ink, Align::Center);
-        rect.w
+        self.option(touch, at, label, on, Action::Choose(Choice::Music(change)))
     }
 
     /// A round button with a sign.
-    pub(super) fn sign(&self, touch: &mut Touch, at: (f32, f32), icon: Icon, free: bool, change: Change) {
+    pub(super) fn round(&self, touch: &mut Touch, at: (f32, f32), icon: Icon, free: bool, change: Change) {
         let color = &self.design.theme.color;
         let rect = Rect::new(at.0 - 13.0, at.1 - 13.0, 26.0, 26.0);
         let hover = if free { touch.target(rect, Action::Choose(Choice::Music(change))).hover } else { 0.0 };
@@ -353,12 +357,12 @@ impl Stage<'_> {
         let options = &self.settings.verse;
         let changed = back.filter(|part| !options.mix.agrees(&options.from.mix(), *part));
         if let Some(part) = changed {
-            self.sign(touch, (area.right() - 12.0, *y + 14.5), Icon::Undo, true, Change::Reset(part));
+            self.round(touch, (area.right() - 12.0, *y + 14.5), Icon::Undo, true, Change::Reset(part));
         }
         let end = area.right() - if back.is_some() { 30.0 } else { 0.0 };
         let mut x = area.x + NAME;
         for (label, on, change) in chips {
-            let w = self.canvas.measure(label, Text::Label) + 22.0;
+            let w = self.wide(label);
             if x + w > end && x > area.x + NAME {
                 (x, *y) = (area.x + NAME, *y + ROW);
             }

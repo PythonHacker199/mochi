@@ -30,6 +30,8 @@ pub const SIZE: (f32, f32) = (540.0, 488.0);
 const FILL: Color = Color::rgb(8, 8, 11);
 const LIP: (f32, f32) = (110.0, 5.0);
 const CLOSED: f32 = 32.0;
+/// The highest closed notch.
+const TALLEST: f32 = 53.0;
 const WIDTH: f32 = 456.0;
 /// How far the island floats below the edge of the screen.
 const DROP: f32 = 8.0;
@@ -61,6 +63,30 @@ impl Form {
         match self {
             Self::Notch => "Notch",
             Self::Island => "Floating island",
+        }
+    }
+}
+
+options!(
+    /// What the closed notch says.
+    Layout {
+        /// Mochi and the time, or the song by its name.
+        #[default]
+        Mochi = "Mochi and the time",
+        Time = "Large time",
+        Sound = "Cover and sound",
+        Status = "Status line",
+        Dot = "Almost nothing",
+    }
+);
+
+impl Layout {
+    /// Of the closed notch, in DIPs.
+    const fn height(self) -> f32 {
+        match self {
+            Self::Time => 50.0,
+            Self::Dot => 14.0,
+            _ => CLOSED,
         }
     }
 }
@@ -215,11 +241,25 @@ impl Notch {
         match self.mode {
             Mode::Lip => (LIP.0, LIP.1, drop.min(2.0)),
             Mode::Closed => {
-                let text = view.song.map(|song| canvas.measure(song, Text::Label) + 92.0);
-                let w = text.map_or(196.0, |w| w.ceil().clamp(220.0, 420.0));
+                let layout = view.settings.notch_layout;
+                let w = match layout {
+                    Layout::Mochi => {
+                        let text = view.song.map(|song| canvas.measure(song, Text::Label) + 92.0);
+                        text.map_or(196.0, |w| w.ceil().clamp(220.0, 420.0))
+                    }
+                    Layout::Time => canvas.measure(&view.now.time, Text::Display).ceil() + 44.0,
+                    Layout::Sound if view.playing.is_some() => 148.0,
+                    Layout::Sound => 108.0,
+                    Layout::Status => {
+                        let words = status(view);
+                        let wide = words.iter().map(|text| canvas.measure(text, Text::Label).ceil() + 25.0);
+                        wide.sum::<f32>() + 11.0
+                    }
+                    Layout::Dot => 76.0,
+                };
                 // It leans towards the pointer, so it is clear that it can be used.
                 let near = f32::from(u8::from(touch.pointer.is_some()));
-                (w + 12.0 * near, CLOSED + 3.0 * near, drop)
+                (w + 12.0 * near, layout.height() + 3.0 * near, drop)
             }
             Mode::Open => (WIDTH, STRIP + self.tab.height(view), drop),
         }
@@ -233,7 +273,7 @@ impl Notch {
     /// How high its window has to be now, in DIPs. Small when closed, because every
     /// pixel of a window costs memory, also the empty ones.
     pub fn room(&self) -> f32 {
-        let closed = DROP + CLOSED + 20.0;
+        let closed = DROP + TALLEST + 15.0;
         if self.mode == Mode::Open || self.rect().bottom() + 10.0 > closed { SIZE.1 } else { closed }
     }
 
@@ -275,7 +315,10 @@ impl Notch {
         }
         let mut next = if moving { Next::Frame } else { Next::Never };
         // The small content is gone before the large content appears.
-        let small = (1.0 - self.open * 2.5) * ((rect.h - LIP.1) / (CLOSED - LIP.1)).clamp(0.0, 1.0);
+        // A notice always has the same height, whatever the layout is.
+        let told = view.notice.is_some() && self.mode != Mode::Open;
+        let high = if told { CLOSED } else { view.settings.notch_layout.height() };
+        let small = (1.0 - self.open * 2.5) * ((rect.h - LIP.1) / (high - LIP.1)).clamp(0.0, 1.0);
         if small > 0.02 {
             canvas.clipped(rect, || match view.notice.filter(|_| self.mode != Mode::Open) {
                 Some(notice) => tell(canvas, rect, notice, small, marks),
@@ -341,7 +384,57 @@ impl Notch {
     fn closed(&mut self, canvas: &Canvas, design: &Design, view: &View, rect: Rect, alpha: f32, marks: Trio) {
         let look = Look::ON_DARK.fade(alpha);
         // Anchored to the bottom, so the content slides in with the notch.
-        let middle = rect.bottom() - CLOSED / 2.0 - 1.0;
+        let layout = view.settings.notch_layout;
+        let middle = rect.bottom() - layout.height() / 2.0 - 1.0;
+        let part = view.playing.filter(|p| p.track.duration > 0.0);
+        let part = part.map(|p| (p.position() / p.track.duration).clamp(0.0, 1.0) as f32);
+        match layout {
+            Layout::Mochi => {}
+            Layout::Time => {
+                let text = Rect::new(rect.x, middle - 21.0, rect.w, 42.0);
+                canvas.text(text, &view.now.time, Text::Display, look.ink, Align::Center);
+                if let Some(part) = part {
+                    let line = Rect::new(rect.x + 22.0, rect.bottom() - 4.0, (rect.w - 44.0) * part, 1.5);
+                    canvas.fill(line, 0.0, marks[0].fade(alpha));
+                }
+                return;
+            }
+            Layout::Sound => {
+                if view.playing.is_some() {
+                    let cover = Rect::new(rect.x + 10.0, middle - 11.0, 22.0, 22.0);
+                    self.player.draw_cover(canvas, design, &look, cover);
+                    self.equaliser(canvas, design, view, (rect.right() - 34.0, middle), alpha, marks);
+                } else {
+                    let text = Rect::new(rect.x, middle - 10.0, rect.w, 20.0);
+                    let words = if view.focus.running() { view.focus.text() } else { view.now.time.clone() };
+                    canvas.text(text, &words, Text::Label, look.ink, Align::Center);
+                }
+                return;
+            }
+            Layout::Status => {
+                let mut x = rect.x + 18.0;
+                for (index, text) in status(view).iter().enumerate() {
+                    if index > 0 {
+                        canvas.fill(Rect::new(x - 13.0, middle - 6.0, 1.0, 12.0), 0.0, look.ink.fade(0.35));
+                    }
+                    let w = canvas.measure(text, Text::Label).ceil();
+                    let place = Rect::new(x, middle - 10.0, w + 2.0, 20.0);
+                    canvas.text(place, text, Text::Label, look.ink, Align::Left);
+                    x += w + 25.0;
+                }
+                return;
+            }
+            Layout::Dot => {
+                // One line: how far the song or the focus time is, or only that MOCHI is there.
+                let running = view.focus.running().then(|| 1.0 - view.focus.left() / view.focus.length());
+                let line = Rect::new(rect.x + 18.0, middle - 1.5, rect.w - 36.0, 3.0);
+                canvas.fill(line, 1.5, look.ink.fade(0.35));
+                if let Some(part) = running.or(part) {
+                    canvas.fill(Rect { w: line.w * part, ..line }, 1.5, marks[0].fade(alpha));
+                }
+                return;
+            }
+        }
         if let Some(song) = view.song {
             let cover = Rect::new(rect.x + 10.0, middle - 11.0, 22.0, 22.0);
             self.player.draw_cover(canvas, design, &look, cover);
@@ -349,11 +442,9 @@ impl Notch {
             canvas.text(text, song, Text::Label, look.ink, Align::Center);
             self.equaliser(canvas, design, view, (rect.right() - 34.0, middle), alpha, marks);
             // How far the song is, as a thin line at the lower edge.
-            if let Some(playing) = view.playing.filter(|p| p.track.duration > 0.0) {
-                let part = (playing.position() / playing.track.duration).clamp(0.0, 1.0) as f32;
+            if let Some(part) = part {
                 let line = Rect::new(rect.x + 22.0, rect.bottom() - 2.5, (rect.w - 44.0) * part, 1.5);
-                let colors = stops(marks, 0.0, alpha);
-                canvas.gradient(line, 0.75, &colors, (rect.x, 0.0), (rect.right(), 0.0));
+                canvas.fill(line, 0.0, marks[0].fade(alpha));
             }
             return;
         }
@@ -466,6 +557,24 @@ impl Notch {
     }
 }
 
+/// The parts of the status line. Only what this PC really knows.
+fn status(view: &View) -> Vec<String> {
+    let mut all = vec![view.now.time.clone()];
+    if view.focus.running() {
+        all.push(format!("Focus {}", view.focus.text()));
+    }
+    if let Some(battery) = view.battery {
+        all.push(format!("{}%{}", battery.percent, if battery.charging { " charging" } else { "" }));
+    }
+    if let Report::Found(sky) = view.weather {
+        all.push(format!("{:.0}°", sky.now));
+    }
+    if let Some(volume) = view.volume {
+        all.push(if volume.muted { "Muted".to_owned() } else { format!("Vol {:.0}", volume.level * 100.0) });
+    }
+    all
+}
+
 /// Shows a notice in the closed notch.
 fn tell(canvas: &Canvas, rect: Rect, notice: Notice, alpha: f32, marks: Trio) {
     let ink = Color::WHITE.fade(alpha);
@@ -477,10 +586,10 @@ fn tell(canvas: &Canvas, rect: Rect, notice: Notice, alpha: f32, marks: Trio) {
     };
     canvas.text(text, &notice.text(), Text::Label, ink, Align::Right);
     let bar = Rect::new(rect.x + 42.0, middle - 3.0, rect.w - 106.0, 6.0);
-    canvas.fill(bar, 3.0, ink.fade(0.22));
+    canvas.fill(bar, 0.0, ink.fade(0.22));
     if !volume.muted && volume.level > 0.0 {
-        let full = Rect { w: (bar.w * volume.level).max(6.0), ..bar };
-        canvas.gradient(full, 3.0, &stops(marks, 0.0, alpha), (bar.x, 0.0), (bar.right(), 0.0));
+        let full = Rect { w: (bar.w * volume.level).max(2.0), ..bar };
+        canvas.fill(full, 0.0, marks[0].fade(alpha));
     }
 }
 

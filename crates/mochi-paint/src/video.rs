@@ -75,8 +75,13 @@ impl Video {
         let _ = unsafe { if on { self.engine.Play() } else { self.engine.Pause() } };
     }
 
-    /// Shows the next picture if there is one, cropped to fill each surface.
-    pub fn draw(&mut self, surfaces: &[&Surface]) -> Result<()> {
+    /// Shows the next picture if there is one. `place` gets the size of the film and of a
+    /// surface, and says where the film goes there, as x, y, width and height.
+    pub fn draw(
+        &mut self,
+        surfaces: &[&Surface],
+        place: impl Fn((f32, f32), (f32, f32)) -> (f32, f32, f32, f32),
+    ) -> Result<()> {
         // SAFETY: the texture is live during the call; pointers are to locals.
         unsafe {
             let time = self.engine.OnVideoStreamTick().unwrap_or(self.last);
@@ -89,15 +94,26 @@ impl Video {
             self.last = time;
             for surface in surfaces {
                 surface.raw(|texture, (width, height)| {
-                    let (film, window) = (w as f32 / h.max(1) as f32, width as f32 / height as f32);
-                    let (x, y) = if film > window {
-                        ((1.0 - window / film) / 2.0, 0.0)
-                    } else {
-                        (0.0, (1.0 - film / window) / 2.0)
+                    let (width, height) = (width as f32, height as f32);
+                    let (x, y, across, down) = place((w as f32, h as f32), (width, height));
+                    let (across, down) = (across.max(1.0), down.max(1.0));
+                    // What would lie outside of the window is not taken from the film.
+                    let (left, top) = (x.max(0.0), y.max(0.0));
+                    let (right, bottom) = ((x + across).min(width), (y + down).min(height));
+                    let part = MFVideoNormalizedRect {
+                        left: (left - x) / across,
+                        top: (top - y) / down,
+                        right: (right - x) / across,
+                        bottom: (bottom - y) / down,
                     };
-                    let part = MFVideoNormalizedRect { left: x, top: y, right: 1.0 - x, bottom: 1.0 - y };
-                    let all = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
-                    self.engine.TransferVideoFrame(texture, Some(&part), &all, None)?;
+                    let all = RECT {
+                        left: left.round() as i32,
+                        top: top.round() as i32,
+                        right: right.round() as i32,
+                        bottom: bottom.round() as i32,
+                    };
+                    let edge = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
+                    self.engine.TransferVideoFrame(texture, Some(&part), &all, Some(&edge))?;
                     Ok(true)
                 })?;
             }

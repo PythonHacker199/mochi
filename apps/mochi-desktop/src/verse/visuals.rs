@@ -26,7 +26,7 @@ fn part(bands: &Bands, index: usize, count: usize) -> f32 {
 
 /// The strength at any place from 0 to 1. Neighbours are blended, so that a shape has no
 /// single teeth that flicker.
-fn at(bands: &Bands, place: f32) -> f32 {
+pub fn at(bands: &Bands, place: f32) -> f32 {
     let middle = place.clamp(0.0, 1.0) * (BANDS - 1) as f32;
     let (mut sum, mut weight) = (0.0, 0.0);
     for (index, band) in bands.iter().enumerate().skip((middle as usize).saturating_sub(2)).take(6) {
@@ -42,7 +42,7 @@ fn mirrored(bands: &Bands, place: f32) -> f32 {
 }
 
 /// A soft line through the points.
-fn smooth(points: &[(f32, f32)], closed: bool) -> Option<Path> {
+pub fn smooth(points: &[(f32, f32)], closed: bool) -> Option<Path> {
     let count = points.len();
     if count < 3 {
         return None;

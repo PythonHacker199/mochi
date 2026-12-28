@@ -65,7 +65,8 @@ Copy a file in `assets/themes`, change the colours, add it to `ThemeId` in `them
 |---|---|
 | Type (size / line) | Display 34/42, Title 22/30, Heading 16/22, Body 14/20, Label 14/20 semibold, Caption 12/16 |
 | Spacing | 2, 4, 8, 12, 16, 24, 32, 48 |
-| Corners | Small 7, Medium 12, Large 18, Panel 22, multiplied by the user's setting |
+| Signs | Poster 96, Page 54, Section 32, Figure 76. One large word on each page |
+| Corners | Small 2, Medium 4, Large 6, Panel 10, multiplied by the user's setting |
 | Height | Flat, Resting, Raised, Floating |
 | Motion | Quick 120 ms, Gentle 200 ms, Settle 320 ms |
 
@@ -140,7 +141,7 @@ Near black (#08080B) unless the person chooses a gradient, so it reads as part o
 | State | Size | When |
 |---|---|---|
 | Lip | 110 x 5 | A window reaches the top edge |
-| Closed | 196 to 420 x 32 | Resting. The width follows the text |
+| Closed | 76 to 420 wide, 14, 32 or 50 high | Resting, in one of five layouts |
 | Notice | As wide as its text, 32 high | 1.8 s after a change of volume, power or clipboard |
 | Open | 456 wide; the height follows the page | Pointed at or clicked |
 
@@ -163,11 +164,13 @@ Scripts whose letters join, such as Arabic, Hindi and Bengali, move by word in e
 
 ### Panel behind the taskbar
 
-Windows draws the signs on the taskbar in white or black, whatever theme MOCHI has. So the panel follows the Windows colour mode and takes only a tint from the theme. A test checks at least 7:1 in all themes.
+Windows draws the signs on the taskbar in white or black, whatever theme MOCHI has. So the panel follows the Windows colour mode, runs from edge to edge, and has seven looks. A "light" one under white signs is only as light as they allow. A test checks at least 6:1 for every look, colour and theme.
 
 ### MusicVerse
 
 The twelve looks of the lyrics are compositions of their own: they differ in where words stand, in which type, and what is around them. They share type sizes, a grid of 8, one accent colour and one set of movements (`verse/style.rs`). Words without a ground are white with a dark shadow, or dark with a light one on light wallpapers. Movement never decides when a line comes. [More](MUSICVERSE.md)
+
+Compositions have rules of their own, because they are pictures and not controls. One idea each. Large type against small, and nothing in between. Colours of the artwork as a printer would mix them, flat, without a gradient or a glow. Depth only where something is really solid: with a camera, one main light and its shadow. No rounded cards. Every layout has a place for wide, upright and very wide stages, and has to work without artwork, sound, lyrics and movement.
 
 ### Widgets
 
@@ -179,12 +182,13 @@ A look is a set of colours, a font and a panel. Widgets never ask which look the
 
 | Look | Panel | Colours | Font |
 |---|---|---|---|
-| Soft card | Rounded card with a soft shadow | Theme | Theme |
+| Plain | A flat card | Theme | Theme |
+| Editorial | Solid and square, with a heavy rule on top | Theme | Theme |
 | Glass | See-through, bright edge | White on dark | Theme |
-| No panel | None; a soft shadow behind the text | White | Theme |
-| Neon | Dark, glowing edge | Theme accent, brighter | Theme |
-| Paper | Cream sheet with a strip of tape | Ink and red | Serif |
-| Terminal | Black, thin edge | Green | Fixed width |
+| Borderless | None; a soft shadow behind the text | White | Theme |
+| Sign | Dark, with a thin lit edge | Theme accent, brighter | Theme |
+| Paper | Cream sheet with a margin line | Ink and red | Serif |
+| Instrument | Black, thin edge | Green | Fixed width |
 
 ### Materials
 
@@ -207,7 +211,7 @@ A scene is a function of time. It keeps no earlier frames, so it can stop anywhe
 
 ### Gallery window
 
-1000 x 690, smaller on small screens. The list at the side has five pages. Only the tile under the pointer or with the keyboard moves. What is in use has a thick edge **and** a tick (rule 2). Tab goes through everything, arrow keys go to the nearest tile in their direction, Enter or Space chooses, Esc closes. The same choices are in the tray menu, which screen readers can read.
+1240 x 780, smaller on small screens. Six pages are words in the masthead, and Mochi sits on the one that is open. Each page has a narrow column with its name and a wide one for its content. What is in use is filled with ink, or has a thick edge **and** a tick (rule 2). Tab goes through everything, arrow keys go to the nearest tile in their direction, Enter or Space chooses, Esc closes. Most choices are also in the tray menu, which screen readers can read.
 
 ## Mochi
 

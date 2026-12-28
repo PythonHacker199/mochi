@@ -4,11 +4,13 @@ use mochi_paint::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IBindCtx, IPersistFile, STGM_READ,
+};
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, HSTRING, w};
+use windows::core::{BOOL, HSTRING, Interface, PWSTR, w};
 
 use crate::layout::{self, overlap};
 
@@ -140,13 +142,108 @@ pub fn name(source: &str) -> Option<String> {
     Some(short.unwrap_or(&name).to_owned()).filter(|name| !name.is_empty())
 }
 
+/// The program that `source` starts, in small letters. Known for programs and shortcuts to
+/// them; apps from the store do not say it.
+pub fn program(source: &str) -> Option<String> {
+    let lower = source.to_lowercase();
+    if lower.ends_with(".exe") {
+        return Some(lower);
+    }
+    if !lower.ends_with(".lnk") {
+        return None;
+    }
+    // SAFETY: COM is ready on this thread; the buffer is as long as it says.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(source), STGM_READ).ok()?;
+        let mut path = [0u16; 1024];
+        link.GetPath(&mut path, std::ptr::null_mut(), 0).ok()?;
+        let end = path.iter().position(|c| *c == 0)?;
+        let path = String::from_utf16_lossy(&path[..end]).to_lowercase();
+        path.ends_with(".exe").then_some(path)
+    }
+}
+
+/// The programs that have a window, in small letters.
+#[derive(Default)]
+pub struct Running {
+    programs: Vec<String>,
+    /// Processes that were asked before. Their numbers can come again, so this is short.
+    known: Vec<(u32, String)>,
+}
+
+impl Running {
+    pub fn has(&self, program: &str) -> bool {
+        self.programs.iter().any(|other| other == program)
+    }
+
+    /// Looks again. Returns true if something changed.
+    pub fn refresh(&mut self) -> bool {
+        extern "system" fn add(hwnd: HWND, list: LPARAM) -> BOOL {
+            // SAFETY: plain queries. `list` is the vector passed below.
+            unsafe {
+                let extra = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+                let tool = extra.contains(WS_EX_TOOLWINDOW) && !extra.contains(WS_EX_APPWINDOW);
+                if IsWindowVisible(hwnd).as_bool() && !tool && GetWindowTextLengthW(hwnd) > 0 {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    let list = &mut *(list.0 as *mut Vec<u32>);
+                    if !list.contains(&pid) {
+                        list.push(pid);
+                    }
+                }
+            }
+            BOOL(1)
+        }
+        let mut pids: Vec<u32> = Vec::new();
+        // SAFETY: the callback only runs during this call.
+        let _ = unsafe { EnumWindows(Some(add), LPARAM(&raw mut pids as isize)) };
+        self.known.retain(|(pid, _)| pids.contains(pid));
+        for pid in pids {
+            if !self.known.iter().any(|(other, _)| *other == pid)
+                && let Some(path) = path_of(pid)
+            {
+                self.known.push((pid, path));
+            }
+        }
+        let mut now: Vec<String> = self.known.iter().map(|(_, path)| path.clone()).collect();
+        now.sort();
+        now.dedup();
+        std::mem::replace(&mut self.programs, now.clone()) != now
+    }
+}
+
+fn path_of(pid: u32) -> Option<String> {
+    // SAFETY: only asks for the name; the handle is closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        let read =
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
+        let _ = CloseHandle(process);
+        read.ok()?;
+        Some(String::from_utf16_lossy(&path[..length as usize]).to_lowercase())
+    }
+}
+
 /// Its icon, about `size` pixels wide.
 pub fn icon(source: &str, size: i32) -> Option<Pixels> {
+    image(source, size, SIIGBF_ICONONLY)
+}
+
+/// A picture file, or the icon in an icon file.
+pub fn picture(file: &str, size: i32) -> Option<Pixels> {
+    let icon = file.to_lowercase().ends_with(".ico");
+    image(file, size, if icon { SIIGBF_ICONONLY } else { SIIGBF_THUMBNAILONLY })
+}
+
+fn image(source: &str, size: i32, how: SIIGBF) -> Option<Pixels> {
     // SAFETY: GDI objects are released on every path; buffers match the sizes given.
     unsafe {
         let item: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(source), None::<&IBindCtx>).ok()?;
-        let bitmap = item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY).ok()?;
+        let bitmap = item.GetImage(SIZE { cx: size, cy: size }, how).ok()?;
         let mut info = BITMAP::default();
         GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some((&raw mut info).cast()));
         let (width, height) = (info.bmWidth.max(0) as u32, info.bmHeight.unsigned_abs());
@@ -231,5 +328,10 @@ mod tests {
         let icon = icon("shell:Downloads", 48).expect("has an icon");
         assert_eq!(icon.data.len(), icon.width as usize * icon.height as usize * 4);
         assert_eq!(name(r"C:\no such\thing.lnk"), None);
+        assert_eq!(program(r"C:\A\Tool.EXE").as_deref(), Some(r"c:\a\tool.exe"));
+        assert_eq!(program(r"C:\no such\thing.lnk"), None);
+        assert_eq!(program("shell:Downloads"), None);
+        let own = std::env::current_exe().expect("has a path").to_string_lossy().to_lowercase();
+        assert_eq!(path_of(std::process::id()), Some(own));
     }
 }

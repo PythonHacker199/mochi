@@ -4,25 +4,26 @@
 //! has no Start button, no clock, no tray and no list of open windows, because the
 //! taskbar has them. It always stays clear of the taskbar and of the notch.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mochi_design::icons::Icon;
 use mochi_design::prefs::Design;
-use mochi_design::tokens::{Elevation, Motion, Text, approach, size};
+use mochi_design::tokens::{Motion, Text, approach, size};
 use mochi_paint::{Align, Canvas, Picture, Rect};
 use serde::{Deserialize, Serialize};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
-use crate::apps::{self, Pixels};
+use crate::apps::{self, Pixels, Running};
 use crate::backdrop::Behind;
 use crate::effects::Effect;
 use crate::layout::{inside, nearest_free, overlap};
 use crate::media::Bell;
 use crate::settings::WidgetSize;
+use crate::studio::ink_on;
 use crate::touch::{Action, Touch};
 
-const GAP: f32 = 6.0;
 const PAD: f32 = 8.0;
 /// Between the dock and the edge of the free space.
 pub const EDGE: f32 = 8.0;
@@ -32,23 +33,6 @@ const LIP: (f32, f32) = (120.0, 4.0);
 const LABEL: f32 = 220.0;
 /// More than this is a list, not a dock.
 pub const MOST: usize = 24;
-
-macro_rules! options {
-    ($(#[$doc:meta])* $name:ident { $($(#[$note:meta])* $item:ident = $label:literal),+ $(,)? }) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-        #[serde(rename_all = "lowercase")]
-        pub enum $name { $($(#[$note])* $item),+ }
-
-        impl $name {
-            pub const ALL: &[Self] = &[$(Self::$item),+];
-
-            pub const fn label(self) -> &'static str {
-                match self { $(Self::$item => $label),+ }
-            }
-        }
-    };
-}
 
 options!(Place {
     #[default]
@@ -94,6 +78,78 @@ options!(
     }
 );
 
+options!(
+    /// What it is.
+    Shape {
+        /// A panel that floats.
+        #[default]
+        Floating = "Floating panel",
+        /// Icons that stand on a heavy line.
+        Strip = "On a line",
+        /// Small, close together, and without colour.
+        Mono = "One colour",
+        /// The wallpaper shines through.
+        Soft = "Translucent",
+        /// Large icons and nothing around them.
+        Large = "Large icons",
+    }
+);
+
+options!(
+    /// Between the icons.
+    Spacing {
+        Tight = "Close",
+        #[default]
+        Normal = "Normal",
+        Wide = "Wide",
+    }
+);
+
+options!(
+    /// What the icon under the pointer does.
+    Hover {
+        #[default]
+        Field = "A field behind it",
+        Line = "A line below it",
+        Lift = "It rises a little",
+    }
+);
+
+impl Shape {
+    /// How large icons are, compared to the size that was chosen.
+    const fn factor(self) -> f32 {
+        match self {
+            Self::Mono => 0.78,
+            Self::Large => 1.45,
+            _ => 1.0,
+        }
+    }
+
+    /// Whether something lies behind the icons.
+    const fn has_panel(self) -> bool {
+        !matches!(self, Self::Strip | Self::Large)
+    }
+
+    /// What it is made of, unless the person chose something.
+    pub fn effect(self, chosen: Effect) -> Effect {
+        match (chosen, self) {
+            (Effect::Auto, Self::Soft) => Effect::Acrylic,
+            (Effect::Auto, _) => Effect::Opaque,
+            _ => chosen,
+        }
+    }
+}
+
+impl Spacing {
+    const fn gap(self) -> f32 {
+        match self {
+            Self::Tight => 2.0,
+            Self::Normal => 6.0,
+            Self::Wide => 16.0,
+        }
+    }
+}
+
 impl Reveal {
     pub const fn milliseconds(self) -> u32 {
         match self {
@@ -129,6 +185,9 @@ impl Place {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Options {
+    pub style: Shape,
+    pub spacing: Spacing,
+    pub hover: Hover,
     pub place: Place,
     /// The top-left corner in pixels, for [`Place::Custom`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,11 +200,17 @@ pub struct Options {
     pub screen: String,
     /// Files, folders, programs and `shell:` names.
     pub items: Vec<String>,
+    /// Pictures that the person chose for some of them. Last, because it is a table.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            style: Shape::default(),
+            spacing: Spacing::default(),
+            hover: Hover::default(),
             place: Place::default(),
             at: None,
             hiding: Hiding::default(),
@@ -154,6 +219,7 @@ impl Default for Options {
             size: WidgetSize::default(),
             screen: String::new(),
             items: ["shell:Downloads", "shell:Personal", "shell:My Pictures"].map(str::to_owned).into(),
+            icons: BTreeMap::new(),
         }
     }
 }
@@ -214,7 +280,9 @@ pub struct Spot {
 /// `notch` the place of the notch, if it is on this screen. `None` if there is no room.
 pub fn arrange(free: Rect, notch: Option<Rect>, options: &Options, count: usize, scale: f32) -> Option<Spot> {
     let px = |v: f32| (v * scale).round();
-    let (gap, pad, edge) = (px(GAP), px(PAD), px(EDGE));
+    let style = options.style;
+    let pad = if style == Shape::Mono { PAD * 0.75 } else { PAD };
+    let (gap, pad, edge) = (px(options.spacing.gap()), px(pad), px(EDGE));
     let place =
         if options.place == Place::Custom && options.at.is_none() { Place::Floating } else { options.place };
     let upright = place.upright();
@@ -222,7 +290,7 @@ pub fn arrange(free: Rect, notch: Option<Rect>, options: &Options, count: usize,
     let (long, across) = if upright { (room.h, room.w) } else { (room.w, room.h) };
     let count = count.max(1) as f32;
     let fits = ((long - pad * 2.0 + gap) / count - gap).floor();
-    let tile = px(size::DOCK_TILE * options.size.scale().clamp(0.8, 1.2)).min(fits);
+    let tile = px(size::DOCK_TILE * options.size.scale().clamp(0.8, 1.2) * style.factor()).min(fits);
     let (length, thick) = (count * (tile + gap) - gap + pad * 2.0, tile + pad * 2.0);
     if tile < px(size::MIN_TARGET) || thick > across / 2.0 {
         return None;
@@ -302,11 +370,14 @@ pub struct Entry {
     pub source: String,
     pub name: String,
     pixels: Option<Pixels>,
+    /// The program that it starts, if that is known.
+    program: Option<String>,
 }
 
 /// Reads names and icons on a thread of its own, because files can be on slow drives.
 struct Reader {
-    asked: (Vec<String>, i32),
+    /// The items with their own pictures, and the size.
+    asked: (Vec<(String, Option<String>)>, i32),
     entries: Arc<Mutex<(u32, Vec<Arc<Entry>>)>>,
     turn: u32,
     bell: Bell,
@@ -319,13 +390,19 @@ fn plain_name(source: &str) -> String {
 }
 
 impl Reader {
-    fn follow(&mut self, items: &[String], side: i32) {
+    fn follow(&mut self, options: &Options, side: i32) {
+        let items: Vec<_> =
+            options.items.iter().map(|item| (item.clone(), options.icons.get(item).cloned())).collect();
+        self.ask(items, side);
+    }
+
+    fn ask(&mut self, items: Vec<(String, Option<String>)>, side: i32) {
         if self.asked.1 == side && self.asked.0 == items {
             return;
         }
-        self.asked = (items.to_vec(), side);
+        self.asked = (items.clone(), side);
         self.turn += 1;
-        let (items, turn, entries, bell) = (items.to_vec(), self.turn, self.entries.clone(), self.bell);
+        let (turn, entries, bell) = (self.turn, self.entries.clone(), self.bell);
         if items.is_empty() {
             *entries.lock().unwrap_or_else(PoisonError::into_inner) = (turn, Vec::new());
             return;
@@ -333,10 +410,12 @@ impl Reader {
         std::thread::spawn(move || {
             // SAFETY: first and last COM call on this thread. Icons of the shell need this mode.
             let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-            let read = items.into_iter().map(|source| {
+            let read = items.into_iter().map(|(source, own)| {
                 let name = apps::name(&source).unwrap_or_else(|| plain_name(&source));
-                let pixels = apps::icon(&source, side);
-                Arc::new(Entry { source, name, pixels })
+                let own = own.and_then(|file| apps::picture(&file, side));
+                let pixels = own.or_else(|| apps::icon(&source, side));
+                let program = apps::program(&source);
+                Arc::new(Entry { source, name, pixels, program })
             });
             let read: Vec<_> = read.collect();
             let mut shared = entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -367,6 +446,12 @@ pub struct Dock {
     pub called: bool,
     reader: Reader,
     pictures: Vec<(Arc<Entry>, Option<Picture>)>,
+    /// They are drawn without colour.
+    grey: bool,
+    /// The programs that have a window now.
+    pub running: Running,
+    /// A sample with icons that stay.
+    fixed: bool,
     /// The name that is shown, in pixels of the window.
     label: Option<Rect>,
 }
@@ -381,6 +466,9 @@ impl Dock {
             called: false,
             reader,
             pictures: Vec::new(),
+            grey: false,
+            running: Running::default(),
+            fixed: false,
             label: None,
         }
     }
@@ -393,16 +481,39 @@ impl Dock {
     }
 
     /// Asks for the names and icons of these items.
-    pub fn read(&mut self, items: &[String]) {
+    pub fn read(&mut self, options: &Options) {
         let side = self.spot.map_or(0, |spot| (spot.tile * 0.86) as i32);
-        if side > 0 {
-            self.reader.follow(items, side);
+        if side > 0 && !self.fixed {
+            self.reader.follow(options, side);
         }
+    }
+
+    /// Whether it is worth to look which programs run.
+    pub fn wants_running(&self) -> bool {
+        self.spot.is_some() && self.pictures.iter().any(|(entry, _)| entry.program.is_some())
+    }
+
+    /// For the gallery: stands still at `spot`.
+    pub fn stand(&mut self, spot: Spot, options: &Options) {
+        (self.spot, self.open, self.wanted) = (Some(spot), 1.0, true);
+        self.read(options);
+    }
+
+    /// The place among the items that is nearest to a point, in DIPs of the window.
+    pub fn nearest(&self, (x, y): (f32, f32), scale: f32) -> Option<usize> {
+        let spot = self.spot?;
+        let window = spot.window(scale);
+        let far = |index: usize| {
+            let tile = spot.tile(index);
+            let (tx, ty) = (tile.x + tile.w / 2.0 - window.x, tile.y + tile.h / 2.0 - window.y);
+            (tx - x * scale).hypot(ty - y * scale)
+        };
+        (0..self.reader.asked.0.len()).min_by(|a, b| far(*a).total_cmp(&far(*b)))
     }
 
     /// It is switched off, so nothing of it has to stay.
     pub fn rest(&mut self) {
-        self.reader.follow(&[], 0);
+        self.reader.ask(Vec::new(), 0);
         self.pictures.clear();
         (self.spot, self.open, self.wanted, self.called, self.label) = (None, 0.0, false, false, None);
     }
@@ -451,6 +562,7 @@ impl Dock {
         &mut self,
         canvas: &Canvas,
         design: &Design,
+        options: &Options,
         effect: Effect,
         behind: Option<&Behind>,
         scale: f32,
@@ -459,12 +571,17 @@ impl Dock {
         touch.targets.clear();
         self.label = None;
         let Some(spot) = self.spot else { return };
-        let color = &design.theme.color;
+        let style = options.style;
+        // Without a panel, everything has to be readable on the wallpaper itself.
+        let effect = if style.has_panel() { style.effect(effect) } else { Effect::Clear };
         let window = spot.window(scale);
         let shift = spot.slide(self.open, scale);
         let dip =
             |r: Rect| Rect::new((r.x - window.x) / scale, (r.y - window.y) / scale, r.w / scale, r.h / scale);
         let moved = |r: Rect| dip(Rect { x: r.x + shift.0, y: r.y + shift.1, ..r });
+        let panel = moved(spot.panel);
+        let design = effect.design(design, behind, panel);
+        let color = &design.theme.color;
         if self.open < 1.0
             && let Some(lip) = spot.lip(scale)
         {
@@ -475,27 +592,55 @@ impl Dock {
         if self.open <= 0.0 {
             return;
         }
-        self.take_pictures(canvas);
-        let radius = design.corners.min(1.0) * 18.0;
-        let panel = moved(spot.panel);
+        self.take_pictures(canvas, style == Shape::Mono);
         // At an edge it slides, elsewhere it fades.
         let fade = if spot.place.at_edge() { 1.0 } else { self.open };
-        let items = self.reader.asked.0.clone();
+        let items: Vec<String> = self.reader.asked.0.iter().map(|(item, _)| item.clone()).collect();
         let count = items.len();
-        effect.panel(canvas, behind, panel, radius, color.surface_raised, color.text, fade);
-        canvas.outline(panel.inset(0.5), radius, 1.0, color.border.fade(0.8 * fade));
+        let radius = design.corners.min(1.0) * 10.0;
+        if style.has_panel() {
+            effect.panel(canvas, behind, panel, radius, color.surface_raised, color.text, fade);
+            canvas.outline(panel.inset(0.5), radius, 1.0, color.text.fade(0.14 * fade));
+        } else if style == Shape::Strip {
+            // The shelf that they stand on, at the side of the screen's edge.
+            let line = match spot.place {
+                Place::Top => Rect { h: 4.0, ..panel },
+                Place::Left => Rect { w: 4.0, ..panel },
+                Place::Right => Rect { x: panel.right() - 4.0, w: 4.0, ..panel },
+                _ => Rect { y: panel.bottom() - 4.0, h: 4.0, ..panel },
+            };
+            canvas.fill(line, 0.0, color.text.fade(fade));
+        }
+        let gap = options.spacing.gap();
         let mut named: Option<(Rect, String)> = None;
         for index in 0..=count {
             let tile = moved(spot.tile(index));
             let action = if index == count { Action::DockAdd } else { Action::Dock(index) };
             // Half of the gap belongs to each icon, so there is no dead place between them.
-            let state = touch.target(tile.inset(-GAP / 2.0), action);
+            let state = touch.target(tile.inset(-gap / 2.0), action);
             let source = items.get(index);
             let entry = source.and_then(|source| self.pictures.iter().find(|(e, _)| e.source == *source));
-            let round = design.corners.min(1.0) * tile.w * 0.24;
-            canvas.fill(tile, round, color.text.fade(0.08 * state.hover + 0.06 * state.press));
-            let icon = tile.inset(tile.w * 0.07 + state.press * 2.0);
-            let (x, y) = (tile.x + tile.w / 2.0, tile.y + tile.h / 2.0);
+            let mut icon = tile.inset(tile.w * 0.07 + state.press * 2.0);
+            match options.hover {
+                Hover::Field => {
+                    canvas.fill(tile, 4.0, color.text.fade(0.10 * state.hover + 0.06 * state.press));
+                }
+                Hover::Line => {
+                    let line = Rect::new(tile.x + 4.0, tile.bottom() - 2.0, tile.w - 8.0, 2.0);
+                    canvas.fill(line, 0.0, color.text.fade(state.hover));
+                }
+                // Away from the edge that the dock stands at.
+                Hover::Lift => {
+                    let by = 4.0 * state.hover;
+                    match spot.place {
+                        Place::Top => icon.y += by,
+                        Place::Left => icon.x += by,
+                        Place::Right => icon.x -= by,
+                        _ => icon.y -= by,
+                    }
+                }
+            }
+            let (x, y) = (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0);
             let (ink, accent) = (color.text.fade(fade), color.accent.fade(fade));
             match (source, entry) {
                 (Some(_), Some((_, Some(picture)))) => canvas.picture(picture, icon, 0.0, fade),
@@ -505,9 +650,20 @@ impl Dock {
                 // Its icon is on the way.
                 (Some(_), None) => {}
                 (None, _) => {
-                    canvas.outline(icon.inset(2.0), round, 1.2, color.text.fade(0.35 * fade));
-                    canvas.icon(Icon::Plus, x, y, tile.w * 0.42, ink, accent, design.icons);
+                    let size = (tile.w * 0.42).min(20.0);
+                    canvas.icon(Icon::Plus, x, y, size, ink.fade(0.7), accent, design.icons);
                 }
+            }
+            if entry.is_some_and(|(e, _)| e.program.as_ref().is_some_and(|p| self.running.has(p))) {
+                // It has a window: a short line at the side of the screen's edge.
+                let mark = match spot.place {
+                    Place::Left => Rect::new(panel.x + 2.0, y - 5.0, 2.0, 10.0),
+                    Place::Right => Rect::new(panel.right() - 4.0, y - 5.0, 2.0, 10.0),
+                    Place::Top => Rect::new(x - 5.0, panel.y + 2.0, 10.0, 2.0),
+                    _ => Rect::new(x - 5.0, panel.bottom() - 4.0, 10.0, 2.0),
+                };
+                let ink = if style == Shape::Strip { color.background } else { color.accent };
+                canvas.fill(mark, 0.0, ink.fade(fade));
             }
             if state.hover > 0.0 && self.open >= 1.0 {
                 let known = entry.map(|(entry, _)| entry.name.clone());
@@ -525,22 +681,28 @@ impl Dock {
                 Place::Right => Rect::new(panel.x - 8.0 - w, y, w, 26.0),
                 _ => Rect::new(x, panel.y - 34.0, w, 26.0),
             };
-            canvas.shadow(tip, 9.0, Elevation::Resting, color.shadow);
-            canvas.fill(tip, 9.0, color.surface_raised);
-            canvas.outline(tip, 9.0, 1.0, color.border_strong);
-            canvas.text(tip.inset(1.0), &name, Text::Caption, color.text, Align::Center);
+            canvas.fill(tip, 3.0, color.text);
+            canvas.text(tip.inset(1.0), &name, Text::Caption, ink_on(color.text), Align::Center);
             self.label = Some(Rect::new(tip.x * scale, tip.y * scale, tip.w * scale, tip.h * scale));
         }
     }
 
     /// Puts new icons on the graphics card and keeps the known ones.
-    fn take_pictures(&mut self, canvas: &Canvas) {
+    fn take_pictures(&mut self, canvas: &Canvas, grey: bool) {
+        if std::mem::replace(&mut self.grey, grey) != grey {
+            self.pictures.clear();
+        }
         let entries = self.reader.now();
         let same = entries.len() == self.pictures.len()
             && entries.iter().zip(&self.pictures).all(|(new, (old, _))| Arc::ptr_eq(new, old));
         if !same {
             let picture = |entry: &Entry| {
-                entry.pixels.as_ref().and_then(|p| canvas.make_picture(p.width, p.height, &p.data))
+                let p = entry.pixels.as_ref()?;
+                if grey {
+                    canvas.make_picture(p.width, p.height, &without_color(&p.data))
+                } else {
+                    canvas.make_picture(p.width, p.height, &p.data)
+                }
             };
             self.pictures = entries.into_iter().map(|entry| (entry.clone(), picture(&entry))).collect();
         }
@@ -549,15 +711,31 @@ impl Dock {
     /// For samples: stands at its place with these icons.
     pub fn sample(spot: Spot, entries: Vec<(&str, Pixels)>, bell: Bell) -> Self {
         let mut dock = Self::new(bell);
-        dock.reader.asked.0 = entries.iter().map(|(name, _)| (*name).to_owned()).collect();
+        dock.reader.asked.0 = entries.iter().map(|(name, _)| ((*name).to_owned(), None)).collect();
         let entry = |(name, pixels): (&str, Pixels)| {
-            Arc::new(Entry { source: name.to_owned(), name: name.to_owned(), pixels: Some(pixels) })
+            Arc::new(Entry {
+                source: name.to_owned(),
+                name: name.to_owned(),
+                pixels: Some(pixels),
+                program: None,
+            })
         };
         *dock.reader.entries.lock().unwrap_or_else(PoisonError::into_inner) =
             (0, entries.into_iter().map(entry).collect());
-        (dock.spot, dock.open, dock.wanted) = (Some(spot), 1.0, true);
+        (dock.spot, dock.open, dock.wanted, dock.fixed) = (Some(spot), 1.0, true, true);
         dock
     }
+}
+
+/// The same picture in greys, as light as the eye sees it.
+fn without_color(data: &[u8]) -> Vec<u8> {
+    let mut data = data.to_vec();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let [b, g, r, _] = pixel.map(u32::from);
+        let grey = ((r * 54 + g * 183 + b * 19) / 256) as u8;
+        pixel[..3].fill(grey);
+    }
+    data
 }
 
 /// Files that were dropped on the dock, as items.

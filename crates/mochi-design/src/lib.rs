@@ -14,6 +14,7 @@ pub mod prefs;
 pub mod shape;
 pub mod theme;
 pub mod tokens;
+pub mod wordmark;
 
 pub use color::Color;
 pub use prefs::{Design, IconStyle, Material, Preferences};

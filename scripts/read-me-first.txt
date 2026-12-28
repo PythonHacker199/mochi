@@ -7,16 +7,17 @@ Windows may say it does not know this app, because it has no paid signature
 yet. Choose "More info", then "Run anyway" if you trust where you got it.
 
 USE
-The gallery opens on the first start. Pick a setup there, or choose the
+The gallery opens on the first start. Pick a scene there, or choose the
 wallpaper, the widgets and the look one by one. Open MOCHI.exe again to see
 the gallery again.
 Everything is also in the small cloud near the clock. It starts among the
 hidden icons: click the arrow (^), then the cloud.
- - Live wallpaper: ten scenes, or your own film or picture
+ - Live wallpaper: fifteen scenes, or your own film or picture
  - Taskbar: it stays the one of Windows. You can add a panel of colour
    behind it, or a small dock for your own apps.
- - MusicVerse: a player and large lyrics on the desktop while music plays.
-   Choose a theme on its page. Ctrl + Alt + M hides it and brings it back.
+ - MusicVerse: large compositions, or a player and lyrics, on the desktop
+   while music plays. Choose one on its page, or make your own on the
+   canvas. Ctrl + Alt + M hides it and brings it back.
    Lyrics too early or too late? Look at Timing on the same page.
  - Widgets: add, remove, resize, lock. Drag them anywhere on the desktop.
    Right-click one to change its look or what is in it.

@@ -1,71 +1,75 @@
-//! The gallery: a window to choose setups, wallpapers, widgets and looks.
+//! The gallery: where people find, make and change their desktop.
+//!
+//! One word is large on each page and the rest is quiet. There are no cards: hairlines and
+//! room make the order. Mochi sits on the word where the person is.
 //!
 //! The menu of the small icon offers the same choices for screen readers.
 
-use std::rc::Rc;
 use std::time::Instant;
 
+use mochi_design::Color;
 use mochi_design::icons::Icon;
 use mochi_design::mascot::Expression;
 use mochi_design::prefs::{Design, IconStyle};
-use mochi_design::tokens::{Elevation, Text};
-use mochi_design::{Color, Preferences, ThemeId};
-use mochi_paint::{Align, Canvas, Picture, Rect, Resources};
+use mochi_design::tokens::{Motion, Sign, Text, approach};
+use mochi_paint::{Align, Canvas, Rect, Resources};
 
-use crate::backdrop::{Behind, Ground};
-use crate::colors::{Gradient, stops};
-use crate::dock::{Hiding, Place};
-use crate::effects::Effect;
-use crate::facts::Focus;
-use crate::layout::Outside;
-use crate::menu::{Choice, WindowsPage};
-use crate::native::Switch;
-use crate::notch::{self, Form, Mode, Notch, Paint, Tab};
+use crate::backdrop::Backdrop;
+use crate::history::History;
+use crate::layout::{Outside, Screen};
+use crate::menu::Choice;
 use crate::player::Next;
-use crate::pocket::Pocket;
-use crate::scenes::{Painter, Scene};
-use crate::settings::{Settings, SetupBar, TaskbarMode, WidgetSize};
-use crate::setups::Setup;
-use crate::skins::Skin;
+use crate::settings::Settings;
+use crate::setups::SceneFile;
 use crate::touch::{Action, Touch};
-use crate::wallpaper::Source;
-use crate::widgets::{self, Group, Keep, Panel, View, Widget};
+use crate::widgets::{Group, View};
 
+pub mod designer;
+pub mod easel;
+mod home;
+pub mod mini;
 pub mod music;
+pub mod options;
+pub mod shelves;
 mod timing;
+
+use designer::{Designer, Edit};
+use easel::{Easel, Stroke};
+use mini::Mini;
 use music::Sample;
+use options::Section;
 
 /// The inside of the window, in DIPs.
-pub const SIZE: (f32, f32) = (1000.0, 690.0);
-
-const SIDE: f32 = 196.0;
-const EDGE: f32 = 28.0;
-/// The darkest and the lightest colour of what samples lie on.
-const FIELD: (Color, Color) = (Color::rgb(86, 104, 168), Color::rgb(240, 190, 210));
-/// A moment at which every scene looks good.
-const STILL: f32 = 48.4;
+pub const SIZE: (f32, f32) = (1240.0, 780.0);
+/// Between the window and what is in it.
+const EDGE: f32 = 48.0;
+/// The height of the masthead.
+const MAST: f32 = 72.0;
+/// The narrow column with the name of the page, and where the wide one begins.
+const COLUMN: f32 = 268.0;
+const MAIN: f32 = EDGE + COLUMN + 40.0;
+/// The room of the wide column.
+const WIDE: f32 = SIZE.0 - EDGE - MAIN;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
-    Setups,
+    Home,
+    Scenes,
     Wallpapers,
     Widgets,
-    Look,
-    Taskbar,
-    Notch,
     Music,
+    Settings,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, Icon); 7] = [
-        (Self::Setups, "Setups", Icon::Grid),
-        (Self::Wallpapers, "Wallpapers", Icon::Image),
-        (Self::Widgets, "Widgets", Icon::Controls),
-        (Self::Look, "Look", Icon::Palette),
-        (Self::Taskbar, "Taskbar", Icon::Taskbar),
-        (Self::Notch, "Notch", Icon::Cloud),
-        (Self::Music, "MusicVerse", Icon::Music),
+    pub const ALL: [(Self, &'static str); 6] = [
+        (Self::Home, "Home"),
+        (Self::Scenes, "Scenes"),
+        (Self::Wallpapers, "Wallpapers"),
+        (Self::Widgets, "Widgets"),
+        (Self::Music, "MusicVerse"),
+        (Self::Settings, "Settings"),
     ];
 }
 
@@ -101,131 +105,321 @@ pub fn step(targets: &[(Rect, Action)], from: Option<usize>, key: Step) -> Optio
 
 pub struct Studio {
     pub page: Page,
+    pub section: Section,
     /// The widgets that are shown.
     pub group: Group,
+    /// Which wallpapers are shown.
+    pub shelf: shelves::Shelf,
+    /// The wallpaper that is looked at.
+    pub looked: Option<crate::scenes::Scene>,
     /// The target that has the keyboard.
     pub focus: Option<usize>,
-    keeps: Vec<Keep>,
-    /// Colours for the picture of each setup.
-    designs: Vec<Design>,
-    painter: Painter,
-    /// Scenes that stand still now, and the widgets of each setup.
-    stills: [Option<Picture>; Scene::ALL.len()],
-    desktops: [Option<Picture>; Setup::ALL.len()],
-    /// What samples lie on.
-    field: Option<Picture>,
-    /// Closed and open.
-    notches: [Notch; 2],
+    /// What was typed to search.
+    pub query: String,
+    /// The scene that is worked on. The home page shows the same one.
+    pub desk: Designer,
+    /// The wallpaper that is looked at fills the window.
+    pub large: bool,
+    pub mini: Mini,
     pub verse: Sample,
+    /// The composition that is worked on.
+    pub easel: Easel,
+    /// How far the page is scrolled, and where it wants to be.
+    scroll: f32,
+    scroll_to: f32,
+    /// How long the page is.
+    length: f32,
+    /// Where Mochi sits.
+    seat: Option<f32>,
     started: Instant,
+    last: Instant,
 }
 
 impl Default for Studio {
     fn default() -> Self {
-        let design = |setup: &Setup| {
-            let arrangement = setup.arrangement();
-            let base = Preferences { theme: arrangement.theme, ..Default::default() }.resolve(true);
-            arrangement.skin.design(&base)
-        };
         Self {
             page: Page::default(),
+            section: Section::default(),
             group: Group::default(),
+            shelf: shelves::Shelf::default(),
+            looked: None,
             focus: None,
-            keeps: Widget::ALL.map(|_| Keep::default()).into(),
-            designs: Setup::ALL.iter().map(design).collect(),
-            painter: Painter::default(),
-            stills: Default::default(),
-            desktops: Default::default(),
-            field: None,
-            notches: [Mode::Closed, Mode::Open].map(|mode| Notch::settled(mode, Tab::Home)),
+            query: String::new(),
+            desk: Designer::default(),
+            large: false,
+            mini: Mini::default(),
             verse: Sample::default(),
+            easel: Easel::default(),
+            scroll: 0.0,
+            scroll_to: 0.0,
+            length: 0.0,
+            seat: None,
             started: Instant::now(),
+            last: Instant::now(),
         }
     }
 }
 
 /// What is needed to draw the window.
+#[derive(Clone, Copy)]
 pub struct Stage<'a> {
     pub canvas: &'a Canvas<'a>,
     pub res: &'a Resources,
     pub design: &'a Design,
-    pub looks: &'a [Rc<Design>],
     pub settings: &'a Settings,
     pub outside: &'a Outside,
     pub view: &'a View<'a>,
     pub music: &'a crate::menu::Music,
+    /// What is measured for the canvas, if the person agreed.
+    pub heard: Option<&'a crate::sound::Heard>,
     /// The lyrics that somebody works on.
     pub desk: Option<&'a crate::verse::desk::Desk>,
+    pub history: &'a History,
+    /// The person's own scenes.
+    pub scenes: &'a [SceneFile],
+    /// The screen and the room without the taskbar, in DIPs from its corner. `number` is
+    /// `None` for the main one.
+    pub number: Option<u8>,
+    pub screen: (f32, f32),
+    pub free: Rect,
+    /// Whether Windows draws a dark taskbar, and starts MOCHI.
+    pub dark: bool,
+    pub startup: bool,
+    /// The wallpaper of the person as a small picture.
+    pub backdrop: Option<&'a Backdrop>,
 }
 
 impl Studio {
     /// The graphics device is gone.
     pub fn forget(&mut self) {
-        self.keeps.iter_mut().for_each(Keep::forget);
-        self.painter = Painter::default();
-        self.field = None;
-        self.notches.iter_mut().for_each(|notch| notch.player.forget());
+        self.mini.forget();
         self.verse.forget();
-        self.refresh();
+        self.easel.forget();
+    }
+
+    /// Whether somebody works on a composition.
+    pub fn paints(&self) -> bool {
+        self.page == Page::Music && self.verse.part == music::Part::Canvas
+    }
+
+    /// Whether new readings of this PC can be seen here.
+    pub fn measures(&self) -> bool {
+        match self.page {
+            Page::Widgets => self.group == Group::Pc,
+            Page::Home | Page::Scenes => {
+                let mut widgets = self.desk.draft.iter().flat_map(|draft| &draft.widgets);
+                widgets.any(|widget| widget.kind.measures())
+            }
+            _ => false,
+        }
     }
 
     /// Something that is shown has changed, so pictures of it are out of date.
     pub fn refresh(&mut self) {
-        (self.stills, self.desktops) = Default::default();
+        self.mini.refresh();
+    }
+
+    pub fn turn(&mut self, page: Page) {
+        if self.page != page {
+            (self.scroll, self.scroll_to) = (0.0, 0.0);
+            self.query.clear();
+            self.large = false;
+        }
+        self.page = page;
+    }
+
+    /// Jumps there, for pictures.
+    pub fn look_at(&mut self, y: f32) {
+        (self.scroll, self.scroll_to) = (y, y);
+    }
+
+    /// Up and down the page, in DIPs. Returns false if there is nothing more.
+    pub fn scroll_by(&mut self, by: f32) -> bool {
+        let most = (self.length - (SIZE.1 - MAST)).max(0.0);
+        let to = (self.scroll_to + by).clamp(0.0, most);
+        std::mem::replace(&mut self.scroll_to, to) != to
+    }
+
+    /// Does what a click asks for, as far as only the gallery is concerned.
+    pub fn act(&mut self, action: Action) {
+        match action {
+            Action::Group(group) => self.group = group,
+            Action::Widgets(group) => {
+                self.turn(Page::Widgets);
+                self.group = group;
+            }
+            Action::Section(section) => {
+                self.turn(Page::Settings);
+                self.query.clear();
+                (self.section, self.scroll, self.scroll_to) = (section, 0.0, 0.0);
+            }
+            Action::Shelf(shelf) => {
+                self.turn(Page::Wallpapers);
+                (self.shelf, self.query) = (shelf, String::new());
+                self.looked = self.looked.filter(|_| self.page == Page::Wallpapers);
+            }
+            Action::Look(scene) => (self.looked, self.scroll_to) = (Some(scene), 0.0),
+            Action::Large => self.large = !self.large,
+            Action::Screen(on) => self.desk.edit(Edit::Screen(on)),
+            Action::Arrange(on) => {
+                self.turn(Page::Scenes);
+                self.desk.open(designer::Subject::Desktop);
+                self.desk.edit(Edit::Screen(on));
+            }
+            Action::Paint(stroke) => {
+                self.easel.stroke(stroke);
+                if matches!(stroke, Stroke::Open(_)) {
+                    self.verse.part = music::Part::Canvas;
+                    (self.scroll, self.scroll_to) = (0.0, 0.0);
+                }
+            }
+            Action::Part(part) => {
+                self.verse.part = part;
+                (self.scroll, self.scroll_to) = (0.0, 0.0);
+            }
+            Action::Draft(edit) => {
+                self.desk.edit(edit);
+                // The picture that shows it is at the top.
+                if matches!(edit, Edit::Open(_)) && self.page == Page::Home {
+                    self.scroll_to = 0.0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One step back, if there is one before the window closes.
+    pub fn back(&mut self) -> bool {
+        if self.large {
+            self.large = false;
+        } else if self.page == Page::Scenes && self.desk.adding {
+            self.desk.adding = false;
+        } else if self.paints() && (self.easel.adding || self.easel.chosen.is_some()) {
+            (self.easel.adding, self.easel.chosen) = (false, None);
+        } else if !self.query.is_empty() {
+            self.query.clear();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Scrolls to where the keyboard is.
+    pub fn reveal(&mut self, targets: &[(Rect, Action)]) {
+        let Some((rect, _)) = self.focus.and_then(|focus| targets.get(focus)) else { return };
+        let library = self.page == Page::Music && self.verse.part == music::Part::Stages;
+        if matches!(self.page, Page::Scenes | Page::Music) && !library {
+            return;
+        }
+        // Lists on the left do not move.
+        let moves = rect.x >= MAIN || self.page == Page::Home;
+        let mast = self.focus.is_some_and(|focus| focus + Page::ALL.len() >= targets.len());
+        if mast {
+            self.scroll_by(0.0);
+        } else if moves && rect.y < MAST + 12.0 {
+            // What is hidden behind the masthead was moved further up, away from the pointer.
+            let y = if rect.bottom() <= 0.0 { rect.y + MAST * 2.0 } else { rect.y };
+            self.scroll_by(y - MAST - 60.0);
+        } else if moves && rect.bottom() > SIZE.1 - 20.0 {
+            self.scroll_by((rect.bottom() - SIZE.1 + 120.0).min(rect.y - MAST - 40.0));
+        }
+    }
+
+    /// A key that writes something. Only the pages with a search use it.
+    pub fn typed(&mut self, letter: char) -> bool {
+        if !matches!(self.page, Page::Settings | Page::Wallpapers) {
+            return false;
+        }
+        match letter {
+            '\u{8}' => self.query.pop().is_some(),
+            letter if !letter.is_control() && self.query.chars().count() < 40 => {
+                // A space at the beginning would mean "press this".
+                if letter == ' ' && self.query.is_empty() {
+                    return false;
+                }
+                self.query.push(letter);
+                (self.scroll, self.scroll_to, self.focus) = (0.0, 0.0, None);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn draw(&mut self, stage: &Stage, touch: &mut Touch) -> Next {
         touch.targets.clear();
+        let elapsed = self.last.elapsed().as_secs_f32().min(0.05) * 1000.0;
+        self.last = Instant::now();
+        let quick = stage.design.duration(Motion::Settle);
+        self.scroll = approach(self.scroll, self.scroll_to, elapsed, quick * 0.7);
         let (canvas, color) = (stage.canvas, &stage.design.theme.color);
         canvas.clear(color.background);
-        stage.side(self.page, touch);
-        let area = Rect::new(SIDE + EDGE, 84.0, SIZE.0 - SIDE - EDGE * 2.0, SIZE.1 - 84.0 - 20.0);
-        let (mut moving, mut soon) = (false, Next::Never);
-        match self.page {
-            Page::Setups => {
-                stage.title("Setups", "One click changes everything. Your notes and lists stay.");
-                moving = self.setups(stage, area, touch);
-            }
-            Page::Wallpapers => {
-                stage.title("Live wallpapers", "They rest while a window covers them or the screen is off.");
-                moving = self.wallpapers(stage, area, touch);
-            }
-            Page::Widgets => {
-                stage.title(
-                    "Widgets",
-                    "Click to add or remove. Drag them on the desktop; right-click for more.",
-                );
-                self.widgets(stage, area, touch);
-            }
-            Page::Look => {
-                stage.title("Look", "One look for all widgets. Right-click a widget to give it its own.");
-                self.look(stage, area, touch);
-            }
-            Page::Taskbar => {
-                stage
-                    .title("Taskbar", "It stays the one of Windows, with everything in it. MOCHI only adds.");
-                self.taskbar(stage, area, touch);
-            }
-            Page::Notch => {
-                stage.title("Notch", "Point at it to open. Scroll on it for the volume, drop files on it.");
-                self.notch(stage, area, touch);
-            }
-            Page::Music => {
-                stage.title(
-                    "MusicVerse",
-                    "A player and large lyrics on your desktop, for the music of any app.",
-                );
-                soon = self.music(stage, area, touch);
-            }
+        self.length = SIZE.1 - MAST;
+        let below = Rect::new(0.0, MAST, SIZE.0, SIZE.1 - MAST);
+        let mut next = Next::Never;
+        canvas.clipped(below, || {
+            next = match self.page {
+                Page::Home => self.home(stage, touch),
+                Page::Scenes => self.designer(stage, touch),
+                Page::Wallpapers => self.wallpapers(stage, touch),
+                Page::Widgets => self.widgets(stage, touch),
+                Page::Music => self.music_page(stage, touch),
+                Page::Settings => self.options(stage, touch),
+            };
+        });
+        let most = (self.length - below.h).max(0.0);
+        (self.scroll, self.scroll_to) = (self.scroll.min(most), self.scroll_to.min(most));
+        next = next.sooner(self.masthead(stage, touch, elapsed));
+        if let Some((rect, _)) = self.focus.and_then(|focus| touch.targets.get(focus)).copied() {
+            canvas.outline(rect.inset(-3.0), 3.0, 2.5, color.focus);
         }
-        if let Some((rect, _)) = self.focus.and_then(|focus| touch.targets.get(focus)) {
-            canvas.outline(rect.inset(-4.0), 16.0, 2.5, color.focus);
-        }
-        if moving && stage.design.animation > 0.0 {
-            soon = soon.sooner(Next::After(0.033));
+        if self.scroll != self.scroll_to {
+            next = Next::Frame;
         }
         // The window is drawn by a timer, so every picture means a short wait.
-        if soon == Next::Frame { Next::After(0.016) } else { soon }
+        if next == Next::Frame { Next::After(0.012) } else { next }
+    }
+
+    /// The name of MOCHI, and the pages as words. Mochi sits on the one that is open.
+    fn masthead(&mut self, stage: &Stage, touch: &mut Touch, elapsed: f32) -> Next {
+        let (canvas, design) = (stage.canvas, stage.design);
+        let color = &design.theme.color;
+        canvas.fill(Rect::new(0.0, 0.0, SIZE.0, MAST), 0.0, color.background);
+        // The first page has it large already, until that is scrolled away.
+        let home = self.page == Page::Home && self.scroll < 170.0;
+        if !home {
+            canvas.wordmark((EDGE, 26.0), 24.0, color.text, None);
+        }
+        let line = MAST - 1.0;
+        canvas.fill(Rect::new(EDGE, line, SIZE.0 - EDGE * 2.0, 1.0), 0.0, color.text.fade(0.16));
+        let gap = 34.0;
+        let widths = Page::ALL.map(|(_, label)| canvas.measure(label, Text::Heading).ceil());
+        let mut x = SIZE.0 - EDGE - widths.iter().sum::<f32>() - gap * (widths.len() - 1) as f32;
+        let mut seat = x;
+        for ((page, label), width) in Page::ALL.into_iter().zip(widths) {
+            let word = Rect::new(x, 34.0, width, 34.0);
+            let state = touch.target(Rect { x: x - 8.0, w: width + 16.0, ..word }, Action::Page(page));
+            let on = page == self.page;
+            let ink = color.text.fade(if on { 1.0 } else { 0.62 + 0.38 * state.hover });
+            canvas.text(word, label, Text::Heading, ink, Align::Left);
+            if on {
+                canvas.fill(Rect::new(x, line - 3.0, width, 4.0), 0.0, color.text);
+                seat = x + width / 2.0;
+            }
+            x += width + gap;
+        }
+        // It walks over once and sits down.
+        let was = self.seat.unwrap_or(seat);
+        let now = approach(was, seat, elapsed, design.duration(Motion::Settle) * 1.3);
+        self.seat = Some(now);
+        let hop = ((now - seat).abs() / 40.0).min(1.0) * 3.0;
+        let face = if now == seat { Expression::Calm } else { Expression::Delighted };
+        let width = 38.0;
+        // There is one Mochi, and on the first page it is a letter.
+        if !home {
+            let y = 42.0 - width * 0.76 - hop;
+            canvas.mascot(now - width / 2.0, y, width, face, 0.0, &design.theme.mascot);
+        }
+        if now == seat { Next::Never } else { Next::Frame }
     }
 
     /// Whether a target should show that it can be used now.
@@ -233,563 +427,204 @@ impl Studio {
         touch.pointer.is_some_and(|(x, y)| rect.contains(x, y)) || self.focus == Some(touch.targets.len() - 1)
     }
 
-    fn setups(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) -> bool {
-        let mut moving = false;
-        let (w, h) = ((area.w - 36.0) / 3.0, 178.0);
-        for (index, setup) in Setup::ALL.into_iter().enumerate() {
-            let x = area.x + (w + 18.0) * (index % 3) as f32;
-            let tile = Rect::new(x, area.y + (h + 14.0) * (index / 3) as f32, w, h);
-            touch.target(tile, Action::Choose(Choice::Setup(setup)));
-            let lit = self.is_lit(touch, tile);
-            let picture = Rect { h: w * 0.5625, ..tile };
-            let time = if lit { STILL + self.started.elapsed().as_secs_f32() } else { STILL };
-            moving |= lit;
-            let design = &self.designs[index];
-            if let Some(scene) = Scene::from_slug(&setup.arrangement().wallpaper) {
-                let still = &mut self.stills[index];
-                scenery(&self.painter, stage, scene, design, picture, lit.then_some(time), still);
-            }
-            let widgets = &mut self.desktops[index];
-            if widgets.is_none()
-                && let Some(still) = &self.stills[index]
-            {
-                *widgets = stage.canvas.snapshot((picture.w, picture.h), |canvas| {
-                    desktop(&Stage { canvas, ..*stage }, setup, design, still, picture.w);
-                });
-            }
-            if let Some(widgets) = widgets {
-                stage.canvas.picture(widgets, picture, 12.0, 1.0);
-            }
-            stage.frame(picture, lit, setup.is_used(stage.settings));
-            stage.caption(tile, picture, setup.label(), setup.about());
+    fn music_page(&mut self, stage: &Stage, touch: &mut Touch) -> Next {
+        let y =
+            stage.page("Music Verse", "Large compositions, a player and lyrics, for the music of any app.");
+        let parts =
+            music::Part::ALL.map(|(part, label)| (label, part == self.verse.part, Action::Part(part)));
+        stage.index(touch, y, &parts);
+        match self.verse.part {
+            music::Part::Stages => return self.stages(stage, touch),
+            music::Part::Canvas => return self.canvas(stage, touch),
+            _ => {}
         }
-        if stage.settings.before.is_some() {
-            let label = "Back to my own setup";
-            let x = area.right() - stage.canvas.measure(label, Text::Label) - 30.0;
-            stage.chip(touch, (x, 30.0), label, false, Choice::Undo);
-        }
-        moving
-    }
-
-    fn wallpapers(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) -> bool {
-        let source = Source::read(&stage.settings.wallpaper);
-        let mut moving = false;
-        let (w, h) = ((area.w - 48.0) / 4.0, 132.0);
-        let mut tiles: Vec<(Option<Scene>, &str, bool, Choice)> = Scene::ALL
-            .into_iter()
-            .map(|scene| {
-                let on = source == Some(Source::Scene(scene));
-                (Some(scene), scene.label(), on, Choice::Wallpaper(Some(scene)))
-            })
-            .collect();
-        let file = matches!(source, Some(Source::Video(_) | Source::Picture(_)));
-        tiles.push((None, "Your film or picture…", file, Choice::WallpaperFile));
-        tiles.push((None, "Your Windows wallpaper", source.is_none(), Choice::Wallpaper(None)));
-        for (index, (scene, label, on, choice)) in tiles.into_iter().enumerate() {
-            let x = area.x + (w + 16.0) * (index % 4) as f32;
-            let tile = Rect::new(x, area.y + (h + 14.0) * (index / 4) as f32, w, h);
-            touch.target(tile, Action::Choose(choice));
-            let lit = self.is_lit(touch, tile);
-            let picture = Rect { h: w * 0.5625, ..tile };
-            if let Some(scene) = scene {
-                let time = if lit { STILL + self.started.elapsed().as_secs_f32() } else { STILL };
-                moving |= lit;
-                let still = &mut self.stills[index];
-                scenery(&self.painter, stage, scene, stage.design, picture, lit.then_some(time), still);
-            } else {
-                let (color, icon) = (&stage.design.theme.color, [Icon::Plus, Icon::Image][index % 2]);
-                stage.canvas.fill(picture, 12.0, color.surface_sunken);
-                let (x, y) = (picture.x + picture.w / 2.0, picture.y + picture.h / 2.0);
-                stage.canvas.icon(icon, x, y, 28.0, color.text_secondary, color.accent, stage.design.icons);
-            }
-            stage.frame(picture, lit, on);
-            stage.caption(tile, picture, label, "");
-        }
-        let y = area.y + (h + 14.0) * 3.0 + 10.0;
-        let on = stage.settings.wallpaper_on_battery;
-        stage.switch(touch, (area.x, y), "Keep moving on battery", on, Choice::OnBattery);
-        moving
-    }
-
-    fn widgets(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
-        let mut x = area.x;
-        for group in Group::ALL {
-            x += stage.button(touch, (x, area.y), group.label(), group == self.group, Action::Group(group))
-                + 10.0;
-        }
-        let top = area.y + 48.0;
-        let (w, h) = ((area.w - 36.0) / 4.0, 124.0);
-        for (index, kind) in self.group.widgets().enumerate() {
-            let x = area.x + (w + 12.0) * (index % 4) as f32;
-            let tile = Rect::new(x, top + (h + 9.0) * (index / 4) as f32, w, h);
-            let placed = stage.settings.widgets.iter().find(|placed| placed.kind == kind);
-            touch.target(tile, Action::Choose(Choice::Widget(kind)));
-            let lit = self.is_lit(touch, tile);
-            let picture = Rect { h: 99.0, ..tile };
-            let skin = placed.and_then(|placed| placed.skin).unwrap_or(stage.settings.skin);
-            let effect = placed.and_then(|placed| placed.effect).unwrap_or(stage.settings.effect);
-            self.sample(stage, picture, kind, skin, effect);
-            stage.frame(picture, lit, placed.is_some());
-            stage.caption(tile, picture, kind.label(), "");
-        }
-    }
-
-    /// What samples lie on. Both light and dark panels stand out from this, and the
-    /// shapes show what a panel does to the things behind it.
-    fn fill_field(&mut self, stage: &Stage) {
-        let (dark, light) = FIELD;
-        if self.field.is_none() {
-            self.field = stage.canvas.snapshot((240.0, 134.0), |canvas| {
-                let all = Rect::new(0.0, 0.0, 240.0, 134.0);
-                let stops = [(0.0, Color::rgb(98, 122, 190)), (1.0, Color::rgb(160, 118, 186))];
-                canvas.gradient(all, 0.0, &stops, (0.0, 0.0), (240.0, 134.0));
-                for (x, y, r, color) in [(44.0, 34.0, 36.0, light), (196.0, 104.0, 44.0, dark)] {
-                    canvas.circle(x, y, r, color);
-                }
-                canvas.circle(150.0, 22.0, 17.0, Color::rgb(150, 214, 222));
-            });
-        }
-    }
-
-    /// A widget in the middle of a small coloured field.
-    fn sample(&mut self, stage: &Stage, picture: Rect, kind: Widget, skin: Skin, effect: Effect) {
-        self.fill_field(stage);
-        let (dark, light) = FIELD;
-        let Some(field) = &self.field else { return };
-        stage.canvas.picture(field, picture, 12.0, 1.0);
-        let (w, h) = kind.size();
-        let scale = ((picture.w - 16.0) / w).min((picture.h - 14.0) / h);
-        let at = (picture.x + (picture.w - w * scale) / 2.0, picture.y + (picture.h - h * scale) / 2.0);
-        let look = Skin::ALL.iter().position(|other| *other == skin).unwrap_or(0);
-        let keep = Widget::ALL.iter().position(|other| *other == kind).unwrap_or(0);
-        let behind = around(field, Ground::Between(dark, light), picture, at, scale);
-        let panel = Panel { skin, effect, behind: Some(&behind) };
-        small(stage, kind, &panel, &stage.looks[look], at, scale, &mut self.keeps[keep]);
-    }
-
-    fn look(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
-        let settings = stage.settings;
-        let mut y = area.y;
-        stage.heading(area.x, &mut y, "Widgets");
-        let (w, h) = ((area.w - 32.0) / 3.0, 96.0);
-        for (index, skin) in Skin::ALL.into_iter().enumerate() {
-            let x = area.x + (w + 16.0) * (index % 3) as f32;
-            let tile = Rect::new(x, y + (h + 6.0) * (index / 3) as f32, w, h);
-            touch.target(tile, Action::Choose(Choice::Skin(skin)));
-            let lit = self.is_lit(touch, tile);
-            let picture = Rect { h: 72.0, ..tile };
-            self.sample(stage, picture, Widget::Today, skin, settings.effect);
-            stage.frame(picture, lit, skin == settings.skin);
-            stage.caption(tile, picture, skin.label(), "");
-        }
-        y += (h + 6.0) * 2.0 + 4.0;
-        let row = |touch: &mut Touch, y: &mut f32, title: &str, chips: Vec<(&str, bool, Choice)>| {
-            stage.heading(area.x, y, title);
-            let x = stage.chips(touch, (area.x, *y), chips);
-            *y += 43.0;
-            x
-        };
-        let effects =
-            Effect::ALL.map(|effect| (effect.label(), effect == settings.effect, Choice::Effect(effect)));
-        row(touch, &mut y, "Widgets are made of", effects.into());
-        let themes = ThemeId::ALL.map(|theme| (theme.label(), theme == settings.theme, Choice::Theme(theme)));
-        row(touch, &mut y, "Theme", themes.into());
-        let sizes =
-            WidgetSize::ALL.map(|size| (size.label(), size == settings.widget_size, Choice::Size(size)));
-        let x = row(touch, &mut y, "Widget size", sizes.into());
-        let place = (x + 20.0, y - 41.0);
-        stage.switch(touch, place, "Lock widgets in place", settings.widgets_locked, Choice::Lock);
-    }
-
-    /// What MOCHI adds to the taskbar, and the switches of Windows itself.
-    fn taskbar(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
-        let (canvas, settings, color) = (stage.canvas, stage.settings, &stage.design.theme.color);
-        let mut y = area.y;
-        let (w, h) = ((area.w - 32.0) / 3.0, 88.0);
-        let about =
-            ["Nothing is added", "A panel of colour lies behind it", "A small dock for your own apps"];
-        for (index, mode) in TaskbarMode::ALL.into_iter().enumerate() {
-            let tile = Rect::new(area.x + (w + 16.0) * index as f32, y, w, h + 46.0);
-            touch.target(tile, Action::Choose(Choice::Taskbar(mode)));
-            let lit = self.is_lit(touch, tile);
-            let picture = Rect { h, ..tile };
-            self.little_screen(stage, picture, mode);
-            stage.frame(picture, lit, mode == settings.taskbar);
-            let new = mode != TaskbarMode::Enhanced || stage.outside.windows_11;
-            stage.caption(tile, picture, mode.label(), if new { about[index] } else { "Needs Windows 11" });
-        }
-        y += h + 60.0;
-
-        stage.heading(area.x, &mut y, "Settings of Windows itself");
-        let known: Vec<_> = Switch::ALL.into_iter().zip(stage.outside.switches).collect();
-        for (index, (switch, on)) in known.iter().filter_map(|(s, on)| Some((s, (*on)?))).enumerate() {
-            let x = area.x + area.w / 3.0 * (index % 3) as f32;
-            let at = (x, y + 36.0 * (index / 3) as f32);
-            stage.switch(touch, at, switch.label(), on, Choice::Windows(*switch));
-        }
-        y += 78.0;
-        let mut x = area.x;
-        if !settings.windows_changed.is_empty() {
-            x += stage.chip(touch, (x, y), "Put back what MOCHI changed", false, Choice::WindowsBack) + 10.0;
-        }
-        let pages = [
-            ("Accent colour…", false, Choice::WindowsPage(WindowsPage::Colors)),
-            ("More in Windows…", false, Choice::WindowsPage(WindowsPage::Taskbar)),
-        ];
-        stage.chips(touch, (x, y), pages.into());
-        y += 50.0;
-
-        stage.heading(area.x, &mut y, "What MOCHI adds");
-        let row = |touch: &mut Touch, y: &mut f32, title: &str, chips: Vec<(&str, bool, Choice)>| {
-            let words = Rect::new(area.x, *y, 130.0, 34.0);
-            canvas.text(words, title, Text::Body, color.text_secondary, Align::Left);
-            let x = stage.chips(touch, (area.x + 130.0, *y), chips);
-            *y += 42.0;
-            x
-        };
-        let bars = SetupBar::ALL.map(|bar| (bar.label(), bar == settings.setup_bar, Choice::SetupBar(bar)));
-        row(touch, &mut y, "Setups may…", bars.into());
-        if settings.taskbar != TaskbarMode::Native {
-            let effects = Effect::ALL.map(|effect| {
-                let label = if effect == Effect::Auto { "Standard" } else { effect.label() };
-                (label, effect == settings.bar_effect, Choice::BarEffect(effect))
-            });
-            row(touch, &mut y, "Made of", effects.into());
-        }
-        if settings.taskbar == TaskbarMode::WithDock {
-            let dock = &settings.dock;
-            let places = Place::ALL.iter().map(|p| (p.label(), *p == dock.place, Choice::DockPlace(*p)));
-            row(touch, &mut y, "Place", places.collect());
-            let hidings = Hiding::ALL.iter().map(|h| (h.label(), *h == dock.hiding, Choice::DockHiding(*h)));
-            let x = row(touch, &mut y, "Goes away", hidings.collect());
-            stage.chip(touch, (x + 14.0, y - 42.0), "Add an app…", false, Choice::DockAdd);
-        }
-        stage.switch(
-            touch,
-            (area.x, y + 4.0),
-            "Gaming mode: no notch, no dock",
-            settings.gaming,
-            Choice::Gaming,
-        );
-    }
-
-    /// The lower part of a screen, with the taskbar as `mode` leaves it.
-    fn little_screen(&mut self, stage: &Stage, picture: Rect, mode: TaskbarMode) {
-        self.fill_field(stage);
-        let (canvas, design) = (stage.canvas, stage.design);
-        let Some(field) = &self.field else { return };
-        canvas.picture(field, picture, 12.0, 1.0);
-        canvas.masked(picture, 12.0, || {
-            let bar = Rect { y: picture.bottom() - 18.0, h: 18.0, ..picture };
-            let color = &design.theme.color;
-            if mode == TaskbarMode::Enhanced {
-                canvas.fill(bar, 0.0, design.accent_ink);
-            } else {
-                canvas.fill(bar, 0.0, Color::rgb(32, 34, 44).fade(0.82));
-            }
-            let ink = if mode == TaskbarMode::Enhanced { ink_on(design.accent_ink) } else { Color::WHITE };
-            for index in 0..6 {
-                let x = bar.x + bar.w / 2.0 - 39.0 + 14.0 * index as f32;
-                canvas.fill(Rect::new(x, bar.y + 5.0, 8.0, 8.0), 2.0, ink.fade(0.9));
-            }
-            canvas.fill(Rect::new(bar.right() - 34.0, bar.y + 7.0, 24.0, 4.0), 2.0, ink.fade(0.9));
-            if mode == TaskbarMode::WithDock {
-                let dock = Rect::new(bar.x + bar.w / 2.0 - 46.0, bar.y - 27.0, 92.0, 22.0);
-                canvas.fill(dock, 7.0, color.surface_raised);
-                canvas.outline(dock, 7.0, 1.0, color.border_strong);
-                for index in 0..5 {
-                    let tile = Rect::new(dock.x + 6.0 + 17.0 * index as f32, dock.y + 5.0, 12.0, 12.0);
-                    canvas.fill(tile, 3.5, design.accent_ink.fade(0.45 + 0.12 * index as f32));
-                }
-            }
-        });
-    }
-
-    /// The notch itself, closed and open, and everything that changes it.
-    fn notch(&mut self, stage: &Stage, area: Rect, touch: &mut Touch) {
-        let (canvas, settings, view) = (stage.canvas, stage.settings, stage.view);
-        let field = Rect { h: 250.0, ..area };
-        let scene = Source::read(&settings.wallpaper);
-        let scene = if let Some(Source::Scene(scene)) = scene { scene } else { Scene::Waves };
-        scenery(&self.painter, stage, scene, stage.design, field, None, &mut self.stills[0]);
-        let song = view.playing.map(|playing| playing.track.title.as_str());
-        let seen = notch::View {
-            settings: &Settings { notch_tall: false, ..settings.clone() },
-            now: view.now,
-            battery: view.battery,
-            focus: &Focus::default(),
-            song,
-            playing: view.playing,
-            words: view.words,
-            loudness: 0.4,
-            elapsed: 0.0,
-            notice: None,
-            volume: None,
-            apps: &[],
-            pocket: &Pocket::default(),
-            load: view.load,
-            pc: view.pc,
-            weather: &view.weather,
-        };
-        let scale = 0.8;
-        canvas.masked(field, 12.0, || {
-            for (notch, middle) in self.notches.iter_mut().zip([0.25, 0.71]) {
-                let x = field.x + field.w * middle - notch::SIZE.0 * scale / 2.0;
-                canvas.placed(x, field.y, scale, || {
-                    notch.draw(canvas, stage.res, stage.design, &seen, &mut Touch::default());
-                });
-            }
-        });
-        stage.frame(field, false, false);
-
-        let mut y = field.bottom() + 14.0;
-        let (right, mut beside) = (area.x + 330.0, y);
-        stage.heading(area.x, &mut y, "Shape");
-        stage.heading(right, &mut beside, "Filled with");
-        let forms =
-            Form::ALL.map(|form| (form.label(), form == settings.notch_form, Choice::NotchForm(form)));
-        stage.chips(touch, (area.x, y), forms.into());
-        let paints =
-            Paint::ALL.map(|paint| (paint.label(), paint == settings.notch_paint, Choice::NotchPaint(paint)));
-        stage.chips(touch, (right, y), paints.into());
-        y += 48.0;
-        stage.heading(area.x, &mut y, "Colours");
-        let cover = self.notches[0].player.colors();
-        let w = (area.w - 70.0) / 8.0;
-        for (index, gradient) in Gradient::ALL.into_iter().enumerate() {
-            let tile = Rect::new(area.x + (w + 10.0) * index as f32, y, w, 50.0);
-            touch.target(tile, Action::Choose(Choice::NotchColors(gradient)));
-            let lit = self.is_lit(touch, tile);
-            let pill = Rect { h: 28.0, ..tile };
-            let colors = stops(gradient.trio(stage.design, cover), 0.0, 1.0);
-            canvas.gradient(pill, 12.0, &colors, (pill.x, 0.0), (pill.right(), 0.0));
-            stage.frame(pill, lit, gradient == settings.notch_colors);
-            let label = match gradient {
-                Gradient::Cover => "Cover",
-                Gradient::Theme => "Theme",
-                other => other.label(),
-            };
-            stage.caption(tile, pill, label, "");
-        }
-        y += 64.0;
-        let switches = [
-            ("Show the notch", settings.notch, Choice::Notch),
-            ("Glowing edge", settings.notch_glow, Choice::NotchGlow),
-            ("Stay over big windows", settings.notch_always, Choice::NotchAlways),
-            ("Tell about changes", settings.notch_notices, Choice::Notices),
-            ("Show all lyrics", settings.notch_tall, Choice::NotchTall),
-            ("Keep copied texts", settings.notch_texts, Choice::Texts),
-        ];
-        for (index, (label, on, choice)) in switches.into_iter().enumerate() {
-            let x = area.x + area.w / 3.0 * (index % 3) as f32;
-            stage.switch(touch, (x, y + 38.0 * (index / 3) as f32), label, on, choice);
-        }
+        self.music(stage, Rect::new(MAIN, MAST + 28.0, WIDE, SIZE.1 - MAST - 48.0), touch)
     }
 }
 
-/// The picture `whole` as it lies behind a widget that is drawn at `at`.
-fn around<'a>(
-    picture: &'a Picture,
-    ground: Ground<'a>,
-    whole: Rect,
-    at: (f32, f32),
-    scale: f32,
-) -> Behind<'a> {
-    let margin = widgets::MARGIN;
-    let whole = Rect::new(
-        (whole.x - at.0) / scale + margin,
-        (whole.y - at.1) / scale + margin,
-        whole.w / scale,
-        whole.h / scale,
-    );
-    Behind { light: picture, deep: picture, ground, whole }
+/// Black or white, whatever can be read on a colour.
+pub fn ink_on(color: Color) -> Color {
+    if color.luminance() > 0.3 { Color::rgb(20, 22, 32) } else { Color::WHITE }
 }
 
-fn ink_on(color: Color) -> Color {
-    if color.luminance() > 0.3 { Color::BLACK } else { Color::WHITE }
-}
+/// A row of things to choose from: a name, whether it is in use, and what a click does.
+type Options<'a> = Vec<(&'a str, bool, Action)>;
 
-/// A scene, moving if it has a `time`.
-fn scenery(
-    painter: &Painter,
-    stage: &Stage,
-    scene: Scene,
-    design: &Design,
-    picture: Rect,
-    time: Option<f32>,
-    still: &mut Option<Picture>,
-) {
-    // Drawn as on a screen that is 540 high, so details are not too fine.
-    let scale = picture.h / 540.0;
-    let draw = |canvas: &Canvas, x: f32, y: f32, time: f32| {
-        let bands = std::array::from_fn(|i| {
-            let wave = (time * 2.2 + i as f32 * 0.55).sin() * (time * 1.3 + i as f32 * 0.21).cos();
-            0.15 + 0.6 * wave.abs() / (1.0 + i as f32 * 0.03)
-        });
-        canvas.placed(x, y, scale, || {
-            painter.draw(scene, canvas, stage.res, design, (picture.w / scale, 540.0), time, &bands);
-        });
-    };
-    // Also while it moves, because see-through panels need it.
-    if still.is_none() {
-        *still = stage.canvas.snapshot((picture.w, picture.h), |canvas| draw(canvas, 0.0, 0.0, STILL));
+impl<'a> Stage<'a> {
+    /// The same for another screen.
+    fn on(&self, screen: &Screen) -> Stage<'a> {
+        let number = (!screen.main).then(|| screen.number());
+        let (whole, free, scale) = (screen.whole, screen.free, screen.scale);
+        let free =
+            Rect::new((free.x - whole.x) / scale, (free.y - whole.y) / scale, free.w / scale, free.h / scale);
+        Stage { number, screen: (whole.w / scale, whole.h / scale), free, ..*self }
     }
-    if let Some(time) = time {
-        stage.canvas.masked(picture, 12.0, || draw(stage.canvas, picture.x, picture.y, time));
-    } else if let Some(still) = still {
-        stage.canvas.picture(still, picture, 12.0, 1.0);
-    }
-}
-
-/// The notch and the widgets of a setup on a small screen.
-fn desktop(stage: &Stage, setup: Setup, design: &Design, scene: &Picture, width: f32) {
-    let arrangement = setup.arrangement();
-    let screen = (1440.0, 810.0);
-    let scale = width / screen.0;
-    // At this size it is enough to know whether a scene is rather dark or light.
-    let sky = match arrangement.theme {
-        ThemeId::CloudLight | ThemeId::CottonCandy => (Color::rgb(150, 170, 214), Color::rgb(244, 232, 244)),
-        _ => (Color::rgb(14, 18, 36), Color::rgb(74, 84, 124)),
-    };
-    let mut taken = vec![widgets::notch_area(screen, 1.0)];
-    for placed in arrangement.widgets {
-        let size = placed.kind.size();
-        let (x, y) = widgets::free_spot(size, &taken, screen);
-        taken.push(Rect::new(x, y, size.0, size.1));
-        let at = (x * scale, y * scale);
-        let whole = Rect::new(0.0, 0.0, width, width * 0.5625);
-        let behind = around(scene, Ground::Between(sky.0, sky.1), whole, at, scale);
-        let (skin, effect) = (arrangement.skin, arrangement.effect);
-        let panel = Panel { skin, effect, behind: Some(&behind) };
-        small(stage, placed.kind, &panel, design, at, scale, &mut Keep::default());
-    }
-    stage.canvas.fill(Rect::new(width / 2.0 - 16.0, -3.0, 32.0, 8.0), 3.0, Color::BLACK);
-}
-
-/// Draws a widget with its top-left corner at `at`. It cannot be clicked.
-fn small(
-    stage: &Stage,
-    kind: Widget,
-    panel: &Panel,
-    design: &Design,
-    at: (f32, f32),
-    scale: f32,
-    keep: &mut Keep,
-) {
-    let margin = widgets::MARGIN * scale;
-    stage.canvas.placed(at.0 - margin, at.1 - margin, scale, || {
-        let touch = &mut Touch::default();
-        widgets::draw(kind, panel, stage.canvas, stage.res, design, stage.view, keep, touch);
-    });
 }
 
 impl Stage<'_> {
-    fn side(&self, page: Page, touch: &mut Touch) {
-        let (canvas, color) = (self.canvas, &self.design.theme.color);
-        canvas.fill(Rect::new(0.0, 0.0, SIDE, SIZE.1), 0.0, color.surface);
-        canvas.mascot(20.0, 20.0, 46.0, Expression::Calm, 0.0, &self.design.theme.mascot);
-        canvas.text(Rect::new(76.0, 24.0, 110.0, 30.0), "MOCHI", Text::Title, color.text, Align::Left);
-        for (index, (to, label, icon)) in Page::ALL.into_iter().enumerate() {
-            let row = Rect::new(12.0, 84.0 + 46.0 * index as f32, SIDE - 24.0, 40.0);
-            let state = touch.target(row, Action::Page(to));
-            let fill = if to == page { color.accent.fade(0.45) } else { color.text.fade(0.07 * state.hover) };
-            canvas.fill(row, 12.0, fill);
-            let y = row.y + row.h / 2.0;
-            canvas.icon(icon, row.x + 22.0, y, 20.0, color.text, color.accent, self.design.icons);
-            let words = Rect { x: row.x + 44.0, w: row.w - 50.0, ..row };
-            canvas.text(words, label, Text::Label, color.text, Align::Left);
+    /// Only what can be seen takes clicks. The keyboard finds the rest too, and then the
+    /// page moves.
+    fn reach(&self, touch: &mut Touch, rect: Rect, action: Action) -> f32 {
+        if rect.y < MAST && rect.bottom() > MAST {
+            return touch.target(Rect { y: MAST, h: rect.bottom() - MAST, ..rect }, action).hover;
         }
-        let note = "All of this is also in the menu of the small cloud near the clock.";
-        let (x, width) = (20.0, SIDE - 36.0);
-        let height = canvas.text_height(note, Text::Caption, width);
-        canvas.paragraph(x, SIZE.1 - height - 20.0, width, note, Text::Caption, color.text_secondary);
+        // The masthead lies on top of what is scrolled behind it.
+        let seen = if rect.bottom() <= MAST { Rect { y: rect.y - MAST * 2.0, ..rect } } else { rect };
+        touch.target(seen, action).hover
     }
 
-    fn title(&self, title: &str, about: &str) {
-        let (x, w) = (SIDE + EDGE, SIZE.0 - SIDE - EDGE * 2.0);
+    fn is_seen(&self, rect: Rect) -> bool {
+        rect.bottom() > MAST && rect.y < SIZE.1
+    }
+
+    /// The name of a page in the narrow column. Returns where the column goes on.
+    fn page(&self, name: &str, about: &str) -> f32 {
         let color = &self.design.theme.color;
-        self.canvas.text(Rect::new(x, 18.0, w, 30.0), title, Text::Title, color.text, Align::Left);
-        self.canvas.text(Rect::new(x, 48.0, w, 20.0), about, Text::Body, color.text_secondary, Align::Left);
+        let mut y = MAST + 26.0;
+        // Long names are broken into two lines, and never set small.
+        for word in name.split(' ') {
+            y += self.canvas.sign(word, Sign::Page, (EDGE - 2.0, y), COLUMN + 24.0, color.text).h.min(54.0);
+        }
+        y += 16.0;
+        y + self.canvas.paragraph(EDGE, y, COLUMN - 20.0, about, Text::Body, color.text_secondary) + 26.0
+    }
+
+    /// The parts of a page as a list of words. The one that is open has a bar before it.
+    fn index(&self, touch: &mut Touch, mut y: f32, parts: &[(&str, bool, Action)]) -> f32 {
+        let (canvas, color) = (self.canvas, &self.design.theme.color);
+        for (label, on, action) in parts {
+            let row = Rect::new(EDGE, y, COLUMN, 32.0);
+            let hover = self.reach(touch, row, *action);
+            let ink = color.text.fade(if *on { 1.0 } else { 0.62 + 0.38 * hover });
+            let shift = if *on { 16.0 } else { 0.0 };
+            if *on {
+                canvas.fill(Rect::new(EDGE, y + 6.0, 4.0, 20.0), 0.0, color.text);
+            }
+            let style = if *on { Text::Heading } else { Text::Body };
+            canvas.text(Rect { x: row.x + shift, w: row.w - shift, ..row }, label, style, ink, Align::Left);
+            y += 32.0;
+        }
+        y + 14.0
+    }
+
+    fn rule(&self, x: f32, y: f32, w: f32) {
+        let color = self.design.theme.color.text.fade(0.16);
+        self.canvas.fill(Rect::new(x, y, w, 1.0), 0.0, color);
     }
 
     fn heading(&self, x: f32, y: &mut f32, text: &str) {
         let color = self.design.theme.color.text;
-        self.canvas.text(Rect::new(x, *y, 400.0, 20.0), text, Text::Label, color, Align::Left);
-        *y += 26.0;
+        self.canvas.text(Rect::new(x, *y, 500.0, 22.0), text, Text::Heading, color, Align::Left);
+        *y += 30.0;
     }
 
     /// The edge of a picture, and a tick if it is in use.
     fn frame(&self, picture: Rect, lit: bool, on: bool) {
         let color = &self.design.theme.color;
-        let strong = self.design.accent_ink;
         if on {
-            self.canvas.outline(picture.inset(-2.0), 14.0, 3.0, strong);
-            let (x, y) = (picture.right() - 13.0, picture.y + 13.0);
-            self.canvas.circle(x, y, 10.0, strong);
-            let ink = ink_on(strong);
-            self.canvas.icon(Icon::Check, x, y, 14.0, ink, ink, IconStyle::Line);
+            self.canvas.outline(picture.inset(-3.0), 3.0, 3.0, color.text);
+            let tick = Rect::new(picture.right() - 22.0, picture.y, 22.0, 22.0);
+            self.canvas.fill(tick, 0.0, color.text);
+            let ink = color.background;
+            self.canvas.icon(Icon::Check, tick.x + 11.0, tick.y + 11.0, 14.0, ink, ink, IconStyle::Line);
+        } else if lit {
+            self.canvas.outline(picture.inset(-2.0), 2.0, 2.0, color.text);
         } else {
-            let (width, ink) = if lit { (2.0, strong) } else { (1.0, color.border) };
-            self.canvas.outline(picture, 12.0, width, ink);
+            self.canvas.outline(picture, 0.0, 1.0, color.text.fade(0.12));
         }
     }
 
-    fn caption(&self, tile: Rect, picture: Rect, label: &str, about: &str) {
+    /// The width of a button or an option with these words.
+    fn wide(&self, label: &str) -> f32 {
+        self.canvas.measure(label, Text::Label).ceil() + 24.0
+    }
+
+    /// Something to choose. What is in use is filled with ink. Returns its width.
+    fn option(&self, touch: &mut Touch, (x, y): (f32, f32), label: &str, on: bool, action: Action) -> f32 {
         let color = &self.design.theme.color;
-        let row = Rect { y: picture.bottom() + 5.0, h: 18.0, ..tile };
-        self.canvas.text(row, label, Text::Label, color.text, Align::Left);
-        let below = Rect { y: row.y + 19.0, ..row };
-        self.canvas.text(below, about, Text::Caption, color.text_secondary, Align::Left);
-    }
-
-    /// A rounded button with words. Returns its width.
-    fn chip(&self, touch: &mut Touch, at: (f32, f32), label: &str, on: bool, choice: Choice) -> f32 {
-        self.button(touch, at, label, on, Action::Choose(choice))
-    }
-
-    /// Several of them in a row. Returns where the next one would be.
-    fn chips(&self, touch: &mut Touch, (mut x, y): (f32, f32), chips: Vec<(&str, bool, Choice)>) -> f32 {
-        for (label, on, choice) in chips {
-            x += self.chip(touch, (x, y), label, on, choice) + 10.0;
-        }
-        x
-    }
-
-    fn button(&self, touch: &mut Touch, (x, y): (f32, f32), label: &str, on: bool, action: Action) -> f32 {
-        let color = &self.design.theme.color;
-        let rect = Rect::new(x, y, self.canvas.measure(label, Text::Label) + 30.0, 34.0);
-        let state = touch.target(rect, action);
+        let rect = Rect::new(x, y, self.wide(label), 30.0);
+        let hover = self.reach(touch, rect, action);
         if on {
-            self.canvas.fill(rect, 17.0, color.accent);
-            self.canvas.text(rect, label, Text::Label, self.design.on_accent, Align::Center);
+            self.canvas.fill(rect, 3.0, color.text);
+            self.canvas.text(rect, label, Text::Label, color.background, Align::Center);
         } else {
-            self.canvas.shadow(rect, 17.0, Elevation::Resting, color.shadow);
-            self.canvas.fill(rect, 17.0, color.surface_raised.mix(color.text, 0.06 * state.hover));
-            self.canvas.outline(rect, 17.0, 1.0, color.border_strong);
+            self.canvas.fill(rect, 3.0, color.text.fade(0.05 * hover));
+            self.canvas.outline(rect.inset(0.5), 3.0, 1.0, color.text.fade(0.24 + 0.4 * hover));
             self.canvas.text(rect, label, Text::Label, color.text, Align::Center);
         }
         rect.w
     }
 
-    /// An on/off switch with words behind it. Returns its width.
+    /// Options in as many rows as they need. Returns where the next row would be.
+    fn options(&self, touch: &mut Touch, area: Rect, all: Options) -> f32 {
+        let (mut x, mut y) = (area.x, area.y);
+        for (label, on, action) in all {
+            let w = self.wide(label);
+            if x + w > area.right() && x > area.x {
+                (x, y) = (area.x, y + 36.0);
+            }
+            x += self.option(touch, (x, y), label, on, action) + 6.0;
+        }
+        y + 36.0
+    }
+
+    /// A button. There is one strong one in view at most. Returns its width.
+    fn button(
+        &self,
+        touch: &mut Touch,
+        (x, y): (f32, f32),
+        label: &str,
+        strong: bool,
+        action: Action,
+    ) -> f32 {
+        let color = &self.design.theme.color;
+        let w = self.canvas.measure(label, Text::Label).ceil() + if strong { 44.0 } else { 0.0 };
+        let rect = Rect::new(x, y, w, 40.0);
+        let hover = self.reach(touch, rect, action);
+        if strong {
+            self.canvas.fill(rect, 3.0, color.text.mix(color.accent, 0.22 * hover));
+            self.canvas.text(rect, label, Text::Label, color.background, Align::Center);
+        } else {
+            self.canvas.text(rect, label, Text::Label, color.text, Align::Left);
+            let line = Rect::new(x, y + 31.0, w, 1.0 + hover);
+            self.canvas.fill(line, 0.0, color.text.fade(0.45 + 0.55 * hover));
+        }
+        w
+    }
+
+    /// On or off, with words behind it. Returns its width.
     fn switch(&self, touch: &mut Touch, (x, y): (f32, f32), label: &str, on: bool, choice: Choice) -> f32 {
         let color = &self.design.theme.color;
-        let rect = Rect::new(x, y, self.canvas.measure(label, Text::Label) + 60.0, 30.0);
-        touch.target(rect, Action::Choose(choice));
-        let track = Rect::new(x, y + 4.0, 40.0, 22.0);
-        let (fill, knob, at) = if on {
-            (self.design.accent_ink, ink_on(self.design.accent_ink), track.right() - 11.0)
-        } else {
-            (color.surface_sunken, color.border_strong, track.x + 11.0)
+        let rect = Rect::new(x, y, self.canvas.measure(label, Text::Label) + 56.0, 30.0);
+        let hover = self.reach(touch, rect, Action::Choose(choice));
+        let track = Rect::new(x, y + 6.0, 38.0, 18.0);
+        let knob = |x: f32, fill: Color| {
+            self.canvas.fill(Rect::new(x, track.y + 3.0, 14.0, 12.0), 1.0, fill);
         };
-        self.canvas.fill(track, 11.0, fill);
-        if !on {
-            self.canvas.outline(track, 11.0, 1.2, color.border_strong);
+        if on {
+            self.canvas.fill(track, 2.0, color.text);
+            knob(track.right() - 17.0, color.background);
+        } else {
+            self.canvas.outline(track.inset(0.75), 2.0, 1.5, color.border_strong.mix(color.text, hover));
+            knob(track.x + 3.0, color.border_strong);
         }
-        self.canvas.circle(at, track.y + 11.0, 7.5, knob);
-        let words = Rect { x: x + 52.0, w: rect.w - 50.0, ..rect };
+        let words = Rect { x: x + 50.0, w: rect.w - 48.0, ..rect };
         self.canvas.text(words, label, Text::Label, color.text, Align::Left);
         rect.w
+    }
+
+    /// A field for what is typed. It listens all the time, so there is nothing to click.
+    fn search(&self, y: f32, query: &str, hint: &str) -> f32 {
+        let (canvas, color) = (self.canvas, &self.design.theme.color);
+        let row = Rect::new(EDGE, y, COLUMN, 34.0);
+        let (text, ink) = if query.is_empty() { (hint, color.text_secondary) } else { (query, color.text) };
+        canvas.text(row, text, Text::Body, ink, Align::Left);
+        if !query.is_empty() {
+            let w = canvas.measure(query, Text::Body);
+            canvas.fill(Rect::new(EDGE + w + 2.0, y + 8.0, 1.5, 18.0), 0.0, color.text);
+        }
+        canvas.fill(Rect::new(EDGE, y + 33.0, COLUMN, 1.5), 0.0, color.text);
+        y + 52.0
     }
 }
 
@@ -809,5 +644,17 @@ mod tests {
         assert_eq!(step(&grid, Some(3), Step::Arrow(-1.0, 0.0)), Some(2));
         assert_eq!(step(&grid, Some(2), Step::Arrow(0.0, 1.0)), Some(2), "nothing is further down");
         assert_eq!(step(&[], None, Step::Arrow(0.0, 1.0)), None);
+    }
+
+    #[test]
+    fn typing_searches_only_where_there_is_something_to_search() {
+        let mut studio = Studio::default();
+        assert!(!studio.typed('a'));
+        studio.turn(Page::Settings);
+        assert!(!studio.typed(' ') && studio.typed('n') && studio.typed('o') && studio.typed(' '));
+        assert_eq!(studio.query, "no ");
+        assert!(studio.typed('\u{8}') && !studio.typed('\u{1b}'));
+        studio.turn(Page::Home);
+        assert!(studio.query.is_empty());
     }
 }

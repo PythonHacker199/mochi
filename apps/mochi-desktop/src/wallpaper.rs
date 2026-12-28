@@ -16,14 +16,15 @@ use std::time::Instant;
 use mochi_design::prefs::Design;
 use mochi_paint::{Gpu, Picture, Rect, Resources, Surface, Video, is_lost, read_picture};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result, w};
 
+use crate::layout;
 use crate::scenes::{Painter, Scene};
+use crate::settings::{Fit, Keep, Smooth};
 use crate::sound::Sound;
 
 const CLASS: PCWSTR = w!("MochiWallpaper");
@@ -69,10 +70,25 @@ impl Source {
 
 #[derive(Clone)]
 pub struct Wish {
-    pub source: Source,
+    /// `None` leaves the screens to Windows.
+    pub source: Option<Source>,
+    /// Others for single screens, by their number.
+    pub walls: Vec<(u8, Source)>,
     pub design: Design,
     /// Nobody can see it, or the battery should last.
     pub still: bool,
+    /// For films and pictures.
+    pub fit: Fit,
+    pub keep: Keep,
+    pub smooth: Smooth,
+}
+
+impl Wish {
+    /// What a screen shows. The main one always has the first wallpaper.
+    pub fn on(&self, number: u8, main: bool) -> Option<&Source> {
+        let own = self.walls.iter().find(|(screen, _)| *screen == number && !main);
+        own.map(|(_, source)| source).or(self.source.as_ref())
+    }
 }
 
 struct Shared {
@@ -122,8 +138,8 @@ impl Wallpaper {
         Ok(Self { shared, thread: Some(thread) })
     }
 
-    pub fn change(&self, change: impl FnOnce(&mut Wish)) {
-        change(&mut self.shared.wish.lock().unwrap_or_else(PoisonError::into_inner));
+    pub fn change(&self, wish: Wish) {
+        *self.shared.wish.lock().unwrap_or_else(PoisonError::into_inner) = wish;
         self.shared.wake();
     }
 }
@@ -175,23 +191,24 @@ fn host() -> Option<(HWND, Option<HWND>)> {
     }
 }
 
-/// Every screen, in pixels from the top-left corner of the whole desktop.
-fn screens() -> Vec<RECT> {
-    extern "system" fn add(_: HMONITOR, _: HDC, rect: *mut RECT, list: LPARAM) -> BOOL {
-        // SAFETY: `list` is the vector below, and `rect` is valid during the call.
-        unsafe { (*(list.0 as *mut Vec<RECT>)).push(*rect) };
-        true.into()
-    }
-    let mut list: Vec<RECT> = Vec::new();
-    // SAFETY: the callback runs before the call returns, so the pointer is valid.
-    let (x, y) = unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut list as isize));
-        (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN))
+/// A screen, in pixels from the top-left corner of the whole desktop.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    number: u8,
+    main: bool,
+    rect: RECT,
+}
+
+fn places() -> Vec<Place> {
+    // SAFETY: plain queries.
+    let (x, y) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+    let place = |screen: layout::Screen| {
+        let r = screen.whole;
+        let (left, top) = (r.x as i32 - x, r.y as i32 - y);
+        let rect = RECT { left, top, right: left + r.w as i32, bottom: top + r.h as i32 };
+        Place { number: screen.number(), main: screen.main, rect }
     };
-    for r in &mut list {
-        *r = RECT { left: r.left - x, top: r.top - y, right: r.right - x, bottom: r.bottom - y };
-    }
-    list
+    layout::screens().into_iter().map(place).collect()
 }
 
 struct Window(HWND);
@@ -204,25 +221,50 @@ impl Drop for Window {
     }
 }
 
+/// One screen with a wallpaper of MOCHI's.
+struct Pane {
+    // In this order: a surface goes before its window.
+    surface: Surface,
+    size: (u32, u32),
+    window: Window,
+    source: Source,
+}
+
 /// Everything that is made again when the source, a screen or Explorer changes.
 struct Stage {
-    // In this order: a surface goes before its window.
-    panes: Vec<(Surface, (u32, u32), Window)>,
-    video: Option<Video>,
-    picture: Option<Picture>,
+    panes: Vec<Pane>,
+    /// Each film and picture once, however many screens show it.
+    films: Vec<(PathBuf, Video)>,
+    pictures: Vec<(PathBuf, Picture, (f32, f32))>,
     gpu: Gpu,
-    source: Source,
-    screens: Vec<RECT>,
+    places: Vec<Place>,
+}
+
+fn sources(wish: &Wish, places: &[Place]) -> Vec<Option<Source>> {
+    places.iter().map(|place| wish.on(place.number, place.main).cloned()).collect()
+}
+
+/// Where something with this shape goes, so that it is not stretched. `keep` says which
+/// part stays when it is larger than its place.
+fn fitted((w, h): (f32, f32), (width, height): (f32, f32), fit: Fit, keep: Keep) -> Rect {
+    let (across, down) = (width / w.max(1.0), height / h.max(1.0));
+    let scale = if fit == Fit::Fill { across.max(down) } else { across.min(down) };
+    let (w, h) = (w * scale, h * scale);
+    let part = if fit == Fit::Fill { keep.part() } else { 0.5 };
+    Rect::new((width - w) * part, (height - h) * part, w, h)
 }
 
 impl Stage {
-    fn new(res: &Resources, source: &Source) -> Result<Option<Self>> {
+    fn new(res: &Resources, wish: &Wish) -> Result<Option<Self>> {
         let Some((parent, front)) = host() else { return Ok(None) };
-        let film = matches!(source, Source::Video(_));
+        let places = places();
+        let wanted = sources(wish, &places);
+        let film = wanted.iter().any(|source| matches!(source, Some(Source::Video(_))));
         let gpu = if film { Gpu::for_video(res)? } else { Gpu::new(res)? };
-        let screens = screens();
-        let mut panes = Vec::new();
-        for r in &screens {
+        let mut panes: Vec<Pane> = Vec::new();
+        for (place, source) in places.iter().zip(wanted) {
+            let Some(source) = source else { continue };
+            let r = place.rect;
             let size = (r.right - r.left, r.bottom - r.top);
             // SAFETY: the class is registered; the parent may be gone, then this fails.
             let window = unsafe {
@@ -246,33 +288,55 @@ impl Stage {
                 Window(hwnd)
             };
             let size = (size.0.max(1) as u32, size.1.max(1) as u32);
-            panes.push((Surface::new(&gpu, window.0, size)?, size, window));
+            panes.push(Pane { surface: Surface::new(&gpu, window.0, size)?, size, window, source });
         }
-        let video = match source {
-            Source::Video(file) => Some(Video::open(&gpu, file)?),
-            _ => None,
-        };
-        let picture = match source {
-            Source::Picture(file) => {
-                let longest = panes.iter().map(|(_, size, _)| size.0.max(size.1)).max().unwrap_or(1);
-                // A wide picture on a high screen loses its sides, so load more of it.
-                let (w, h, pixels) = read_picture(file, (longest * 3 / 2).min(5120))?;
-                Some(Picture::new(&gpu.target()?, w, h, &pixels)?)
+        let mut films: Vec<(PathBuf, Video)> = Vec::new();
+        let mut pictures: Vec<(PathBuf, Picture, (f32, f32))> = Vec::new();
+        for pane in &panes {
+            match &pane.source {
+                Source::Video(file) if !films.iter().any(|(known, _)| known == file) => {
+                    films.push((file.clone(), Video::open(&gpu, file)?));
+                }
+                Source::Picture(file) if !pictures.iter().any(|(known, ..)| known == file) => {
+                    let same = panes.iter().filter(|other| other.source == pane.source);
+                    let longest = same.map(|other| other.size.0.max(other.size.1)).max().unwrap_or(1);
+                    // A wide picture on a high screen loses its sides, so load more of it.
+                    let (w, h, pixels) = read_picture(file, (longest * 3 / 2).min(5120))?;
+                    let picture = Picture::new(&gpu.target()?, w, h, &pixels)?;
+                    pictures.push((file.clone(), picture, (w as f32, h as f32)));
+                }
+                _ => {}
             }
-            _ => None,
-        };
-        for (_, _, window) in &panes {
+        }
+        for pane in &panes {
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
             // SAFETY: our own window, placed directly behind the icons.
-            unsafe { SetWindowPos(window.0, Some(front.unwrap_or(HWND_TOP)), 0, 0, 0, 0, flags)? };
+            unsafe { SetWindowPos(pane.window.0, Some(front.unwrap_or(HWND_TOP)), 0, 0, 0, 0, flags)? };
         }
-        Ok(Some(Self { panes, video, picture, gpu, source: source.clone(), screens }))
+        Ok(Some(Self { panes, films, pictures, gpu, places }))
     }
 
     /// False after a restart of Explorer, which takes our windows with it.
     fn alive(&self) -> bool {
         // SAFETY: plain query.
-        self.panes.iter().all(|(_, _, window)| unsafe { IsWindow(Some(window.0)) }.as_bool())
+        self.panes.iter().all(|pane| unsafe { IsWindow(Some(pane.window.0)) }.as_bool())
+    }
+
+    /// Whether these are the windows for what is wanted.
+    fn suits(&self, wish: &Wish) -> bool {
+        let wanted = sources(wish, &self.places);
+        self.panes.iter().map(|pane| &pane.source).eq(wanted.iter().flatten())
+    }
+
+    /// The milliseconds between two pictures, or `None` if nothing moves.
+    fn pace(&self, smooth: Smooth) -> Option<u32> {
+        let pace = |pane: &Pane| match &pane.source {
+            // A film is asked twice as often, so no picture of it is missed.
+            Source::Video(_) => Some(PACE / 2),
+            Source::Scene(scene) => Some(smooth.pace(scene.pace())),
+            Source::Picture(_) => None,
+        };
+        self.panes.iter().filter_map(pace).min()
     }
 
     fn draw(
@@ -283,18 +347,40 @@ impl Stage {
         time: f32,
         sound: &Sound,
     ) -> Result<()> {
-        if let Some(video) = &mut self.video {
-            let surfaces: Vec<&Surface> = self.panes.iter().map(|(surface, _, _)| surface).collect();
-            return if video.failed() { Err(E_FAIL.into()) } else { video.draw(&surfaces) };
+        for (file, video) in &mut self.films {
+            let shows = |pane: &&Pane| matches!(&pane.source, Source::Video(own) if own == file);
+            let surfaces: Vec<&Surface> = self.panes.iter().filter(shows).map(|pane| &pane.surface).collect();
+            if video.failed() {
+                return Err(E_FAIL.into());
+            }
+            video.draw(&surfaces, |film, window| {
+                let r = fitted(film, window, wish.fit, wish.keep);
+                (r.x, r.y, r.w, r.h)
+            })?;
         }
-        for (surface, size, _) in &self.panes {
-            let size = (size.0 as f32, size.1 as f32);
-            surface.draw(&self.gpu, res, &wish.design, 96.0, |canvas| {
-                if let Some(picture) = &self.picture {
-                    canvas.picture(picture, Rect::new(0.0, 0.0, size.0, size.1), 0.0, 1.0);
-                } else if let Source::Scene(scene) = wish.source {
-                    painter.draw(scene, canvas, res, &wish.design, size, time, &sound.bands());
+        for pane in &self.panes {
+            let size = (pane.size.0 as f32, pane.size.1 as f32);
+            if matches!(pane.source, Source::Video(_)) {
+                continue;
+            }
+            pane.surface.draw(&self.gpu, res, &wish.design, 96.0, |canvas| match &pane.source {
+                Source::Scene(scene) => {
+                    painter.draw(*scene, canvas, res, &wish.design, size, time, &sound.bands());
                 }
+                Source::Picture(file) => {
+                    canvas.clear(wish.design.theme.color.background);
+                    if let Some((_, picture, own)) = self.pictures.iter().find(|(known, ..)| known == file) {
+                        let place = fitted(*own, size, wish.fit, wish.keep);
+                        canvas.part(
+                            picture,
+                            place,
+                            Rect::new(0.0, 0.0, size.0, size.1).intersect(place),
+                            0.0,
+                            1.0,
+                        );
+                    }
+                }
+                Source::Video(_) => {}
             })?;
         }
         Ok(())
@@ -320,7 +406,7 @@ fn show(shared: &Shared, sound: &Sound) -> Result<()> {
     // Not at the very start, where some scenes are still empty.
     let mut time = 40.0f64;
     let mut last = Instant::now();
-    let mut drawn: Option<Design> = None;
+    let mut drawn: Option<(Design, Fit, Keep)> = None;
     let mut checked = Instant::now();
     let mut running = false;
 
@@ -338,42 +424,41 @@ fn show(shared: &Shared, sound: &Sound) -> Result<()> {
             checked = Instant::now();
         }
         let valid = stage.as_ref().is_some_and(|stage| {
-            stage.source == wish.source && (!check || (stage.alive() && stage.screens == screens()))
+            stage.suits(&wish) && (!check || (stage.alive() && stage.places == places()))
         });
         if !valid {
             // The old one has to go first, or both would be in memory.
             drop(stage.take());
-            stage = Stage::new(&res, &wish.source)?;
+            stage = Stage::new(&res, &wish)?;
             (drawn, running) = (None, false);
         }
 
         let mut pause = CHECK;
         if let Some(now) = &mut stage {
-            if let Some(video) = &now.video
-                && running == wish.still
-            {
-                video.play(!wish.still);
+            if running == wish.still {
+                now.films.iter().for_each(|(_, video)| video.play(!wish.still));
             }
             running = !wish.still;
-            let moves = now.picture.is_none() && !wish.still;
-            let video = now.video.is_some();
+            let pace = now.pace(wish.smooth);
+            let moves = pace.is_some() && !wish.still;
+            let video = !now.films.is_empty();
+            let look = (wish.design.clone(), wish.fit, wish.keep);
             let started = Instant::now();
             if moves {
                 // After a rest, go on where it stopped.
-                time = (time + (started - last).as_secs_f64().min(0.1)) % ROUND;
+                time = (time + (started - last).as_secs_f64().min(1.1)) % ROUND;
             }
             last = started;
-            if moves || video || drawn.as_ref() != Some(&wish.design) {
+            if moves || video || drawn.as_ref() != Some(&look) {
                 match now.draw(&res, &wish, &painter, time as f32, sound) {
-                    Ok(()) => drawn = Some(wish.design),
+                    Ok(()) => drawn = Some(look),
                     Err(error) if is_lost(&error) || !now.alive() => stage = None,
                     Err(error) => return Err(error),
                 }
             }
             if moves {
                 let spent = started.elapsed().as_millis() as u32;
-                // A film is asked twice as often, so no picture of it is missed.
-                pause = if video { PACE / 2 } else { PACE }.saturating_sub(spent).max(4);
+                pause = pace.unwrap_or(PACE).saturating_sub(spent).max(4);
             }
         }
         let event = [HANDLE(shared.event as *mut _)];
@@ -399,7 +484,45 @@ mod tests {
 
     #[test]
     fn the_desktop_and_its_screens_are_found() {
-        let list = screens();
-        assert!(!list.is_empty() && list.iter().all(|r| r.left >= 0 && r.top >= 0 && r.right > r.left));
+        let list = places();
+        assert!(!list.is_empty() && list.iter().all(|p| p.rect.left >= 0 && p.rect.right > p.rect.left));
+        assert_eq!(list.iter().filter(|place| place.main).count(), 1);
+    }
+
+    #[test]
+    fn every_screen_gets_its_own_wallpaper_and_the_main_one_the_first() {
+        let design = mochi_design::Preferences::default().resolve(true);
+        let (rain, snow) = (Source::Scene(Scene::Rain), Source::Scene(Scene::Snow));
+        let mut wish = Wish {
+            source: Some(rain.clone()),
+            walls: vec![(2, snow.clone())],
+            design,
+            still: false,
+            fit: Fit::Fill,
+            keep: Keep::Middle,
+            smooth: Smooth::Balanced,
+        };
+        assert_eq!(
+            (wish.on(1, true), wish.on(2, false), wish.on(3, false)),
+            (Some(&rain), Some(&snow), Some(&rain))
+        );
+        assert_eq!(wish.on(2, true), Some(&rain), "it became the main one");
+        wish.source = None;
+        assert_eq!((wish.on(1, true), wish.on(2, false)), (None, Some(&snow)));
+    }
+
+    #[test]
+    fn pictures_keep_their_shape() {
+        let screen = (1600.0, 900.0);
+        for film in [(400.0, 300.0), (3000.0, 500.0), (900.0, 1600.0)] {
+            for keep in Keep::ALL {
+                let whole = fitted(film, screen, Fit::Whole, *keep);
+                assert!(whole.w <= 1600.5 && whole.h <= 900.5 && whole.x >= -0.5 && whole.y >= -0.5);
+                let full = fitted(film, screen, Fit::Fill, *keep);
+                assert!(full.x <= 0.5 && full.y <= 0.5 && full.right() >= 1599.5 && full.bottom() >= 899.5);
+                assert!((full.w / full.h - film.0 / film.1).abs() < 0.01);
+            }
+        }
+        assert_eq!(fitted((800.0, 900.0), screen, Fit::Fill, Keep::Start).y, 0.0);
     }
 }

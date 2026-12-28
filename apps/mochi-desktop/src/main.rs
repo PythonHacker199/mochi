@@ -6,7 +6,8 @@
 //! mochi-desktop --gallery      open the gallery of the running one
 //! mochi-desktop --quit         close the running one
 //! mochi-desktop --reset        put the taskbar and the settings of Windows back
-//! mochi-desktop --preview DIR  draw sample pictures without touching the desktop
+//! mochi-desktop --preview DIR  draw sample pictures without touching the desktop, or only
+//!                              those with a WORD in their name: --preview DIR WORD
 //! ```
 //!
 //! It works beside Explorer, loads nothing into it and never touches the window of
@@ -14,14 +15,34 @@
 //! MOCHI remembers what they were.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// A choice between a few things, with their names for people. Files hold them in small letters.
+macro_rules! options {
+    ($(#[$doc:meta])* $name:ident { $($(#[$note:meta])* $item:ident = $label:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum $name { $($(#[$note])* $item),+ }
+
+        impl $name {
+            pub const ALL: &[Self] = &[$(Self::$item),+];
+
+            pub const fn label(self) -> &'static str {
+                match self { $(Self::$item => $label),+ }
+            }
+        }
+    };
+}
+
 mod apps;
 mod art;
 mod ask;
 mod backdrop;
 mod colors;
+mod counters;
 mod dock;
 mod effects;
 mod facts;
+mod history;
 mod layout;
 mod media;
 mod menu;
@@ -74,9 +95,10 @@ fn main() {
             shell::reset();
             Ok(())
         }
-        ["--preview", folder] => preview::write(Path::new(folder)),
+        ["--preview", folder] => preview::write(Path::new(folder), ""),
+        ["--preview", folder, only] => preview::write(Path::new(folder), only),
         _ => {
-            eprintln!("usage: mochi-desktop [--gallery | --quit | --reset | --preview DIR]");
+            eprintln!("usage: mochi-desktop [--gallery | --quit | --reset | --preview DIR [WORD]]");
             std::process::exit(2);
         }
     };

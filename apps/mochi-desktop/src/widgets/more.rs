@@ -4,8 +4,10 @@ use std::f32::consts::{PI, TAU};
 
 use mochi_design::shape::Shape;
 
+use std::collections::VecDeque;
+
 use super::*;
-use crate::facts::days_since_1970;
+use crate::facts::{self, days_since_1970};
 use crate::pc::{CityTime, Drive, PAST, bytes};
 use crate::sound::BANDS;
 use crate::weather::{Forecast, Report, Sky};
@@ -81,6 +83,16 @@ fn spoken(hour: u16, minute: u16) -> (&'static str, &'static str) {
     (PARTS[step % 12], HOURS[(usize::from(hour) + next) % 12])
 }
 
+/// The next larger of 1, 2, 5, 10, 20, 50... so that a scale does not change all the time.
+fn round_top(most: f32) -> f32 {
+    // Below this a quiet network would look busy.
+    let most = most.max(50.0 * 1024.0);
+    let unit = 1024f32.powf((most.log2() / 10.0).floor());
+    let amount = most / unit;
+    let steps = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1024.0];
+    steps.into_iter().find(|step| amount <= *step).unwrap_or(1024.0) * unit
+}
+
 /// How much of the day, month and year is over, from 0 to 1.
 fn passed(now: &Now) -> [f32; 3] {
     let day = (f32::from(now.hour) + f32::from(now.minute) / 60.0) / 24.0;
@@ -118,9 +130,9 @@ impl Pen<'_> {
         let w = self.canvas.measure(text, Text::Label) + 28.0;
         let rect = Rect::new(x - w / 2.0, y - 15.0, w, 30.0);
         let state = touch.target(rect, action);
-        let fill = self.accent().mix(self.design.on_accent, 0.06 * state.hover + 0.08 * state.press);
-        self.canvas.fill(rect, 15.0, fill);
-        self.canvas.text(rect, text, Text::Label, self.design.on_accent, Align::Center);
+        self.canvas.fill(rect, 3.0, self.ink.fade(1.0 - 0.14 * state.hover - 0.1 * state.press));
+        let panel = self.design.theme.color.surface_raised;
+        self.canvas.text(rect, text, Text::Label, panel, Align::Center);
     }
 
     /// A little round button, centred on `(x, y)`.
@@ -139,12 +151,12 @@ impl Pen<'_> {
         self.offer(touch, button, x, y + 32.0, action);
     }
 
-    fn bar(&self, rect: Rect, part: f32, color: Color) {
-        let r = rect.h / 2.0;
-        self.canvas.fill(rect, r, self.ink.fade(0.12));
-        if part > 0.0 {
-            self.canvas.fill(Rect { w: (rect.w * part.clamp(0.0, 1.0)).max(rect.h), ..rect }, r, color);
-        }
+    /// How much of something, as a thin line on a thinner one.
+    pub(super) fn bar(&self, rect: Rect, part: f32, color: Color) {
+        let middle = rect.y + rect.h / 2.0;
+        self.canvas.fill(Rect::new(rect.x, middle - 0.5, rect.w, 1.0), 0.0, self.ink.fade(0.35));
+        let full = Rect::new(rect.x, middle - 2.0, rect.w * part.clamp(0.0, 1.0), 4.0);
+        self.canvas.fill(full, 0.0, color);
     }
 
     /// The accent, darkened or lightened until it stands out from the panel.
@@ -152,7 +164,8 @@ impl Pen<'_> {
         color.readable_on(&[self.design.theme.color.surface_raised], 3.0)
     }
 
-    /// A line with a soft fill below it. Values run from 0 to 1, the newest last.
+    /// Values from 0 to 1, the newest at the right edge. Nothing is rounded away: the line
+    /// goes through every reading and never beyond it.
     fn graph(&self, rect: Rect, values: &[f32], color: Color) {
         if values.len() < 2 {
             return;
@@ -167,9 +180,212 @@ impl Pen<'_> {
             line = line.curve((middle, y0), (middle, y1), (x1, y1));
         }
         let area = line.clone().to(rect.right(), rect.bottom()).to(left, rect.bottom()).close();
-        let stops = [(0.0, color.fade(0.40)), (1.0, color.fade(0.04))];
-        self.canvas.gradient_shape(&Shape::Path(area), &stops, (0.0, rect.y), (0.0, rect.bottom()));
-        self.canvas.stroke_shape(&Shape::Path(line), 2.0, color);
+        self.canvas.fill_shape(&Shape::Path(area), color.fade(0.16));
+        self.canvas.stroke_shape(&Shape::Path(line), 1.6, color);
+    }
+
+    /// The upper and lower end of a graph, what they mean, and how much time it shows.
+    fn axes(&self, rect: Rect, top: &str, pc: &Pc) {
+        for y in [rect.y, rect.bottom()] {
+            self.canvas.fill(Rect::new(rect.x, y - 0.5, rect.w, 1.0), 0.0, self.ink.fade(0.28));
+        }
+        let small = Rect::new(rect.x, rect.bottom() + 1.0, rect.w, 16.0);
+        self.canvas.text(small, &pc.window(), Text::Caption, self.quiet, Align::Left);
+        self.canvas.text(small, "now", Text::Caption, self.quiet, Align::Right);
+        let above = Rect { y: rect.y - 17.0, ..small };
+        self.canvas.text(above, top, Text::Caption, self.quiet, Align::Right);
+    }
+
+    /// Two amounts over time on the same scale, with their names and newest values.
+    fn two_lines(&self, pc: &Pc, title: &str, names: [&str; 2], lists: [&VecDeque<f32>; 2]) {
+        self.label(title);
+        let most = lists.iter().flat_map(|list| list.iter()).copied().fold(0.0, f32::max);
+        let top = round_top(most);
+        let colors = [self.pair().0, self.ink];
+        let area = Rect::new(self.card.x + 18.0, self.card.y + 82.0, self.card.w - 36.0, 48.0);
+        self.axes(area, &format!("{}/s", bytes(f64::from(top))), pc);
+        for (list, color) in lists.iter().zip(colors) {
+            let values: Vec<f32> = list.iter().map(|value| value / top).collect();
+            self.graph(area, &values, color);
+        }
+        let half = (self.card.w - 36.0) / 2.0;
+        for (index, (name, list)) in names.iter().zip(lists).enumerate() {
+            let x = self.card.x + 18.0 + half * index as f32;
+            self.canvas.fill(Rect::new(x, self.card.y + 45.0, 10.0, 3.0), 0.0, colors[index]);
+            let value = format!("{}/s", bytes(f64::from(list.back().copied().unwrap_or(0.0))));
+            let row = Rect::new(x + 16.0, self.card.y + 36.0, half - 18.0, 20.0);
+            self.canvas.text(row, &value, Text::Heading, self.ink, Align::Left);
+            let after = self.canvas.measure(&value, Text::Heading) + 6.0;
+            let rest = Rect { x: row.x + after, w: (row.w - after).max(0.0), y: row.y + 1.0, ..row };
+            self.canvas.text(rest, name, Text::Caption, self.quiet, Align::Left);
+        }
+    }
+
+    /// One share over time, from 0 to 100 percent.
+    fn one_line(&self, pc: &Pc, title: &str, list: &VecDeque<f32>) {
+        self.label(title);
+        let area = Rect::new(self.card.x + 18.0, self.card.y + 60.0, self.card.w - 36.0, 70.0);
+        self.axes(area, "100 %", pc);
+        self.graph(area, &list.iter().copied().collect::<Vec<_>>(), self.pair().0);
+        let how = Lettering { font: self.face(), size: 34.0, weight: 400, narrow: true, spacing: 0.0 };
+        let text = format!("{:.0} %", list.back().copied().unwrap_or(0.0) * 100.0);
+        // On the graph, where it is on top of nothing but its own field.
+        self.sign(&text, &how, (self.card.x + 19.0, self.card.y + 44.0), Align::Left, self.ink);
+    }
+
+    /// Something that this PC does not tell.
+    fn unknown(&self, title: &str, line: &str) {
+        self.label(title);
+        let width = self.card.w - 36.0;
+        self.canvas.paragraph(self.card.x + 18.0, self.card.y + 48.0, width, line, Text::Body, self.quiet);
+    }
+
+    pub(super) fn graphics(&self, pc: &Pc) {
+        if pc.graphics.is_empty() {
+            return self.unknown("Graphics card", "Windows has no reading for it yet, or none on this PC.");
+        }
+        self.one_line(pc, "Graphics card", &pc.graphics);
+    }
+
+    pub(super) fn activity(&self, pc: &Pc) {
+        if pc.read.is_empty() {
+            return self
+                .unknown("Drives at work", "Windows has no reading for them yet, or none on this PC.");
+        }
+        self.two_lines(pc, "Drives at work", ["read", "written"], [&pc.read, &pc.written]);
+    }
+
+    pub(super) fn heat(&self, pc: &Pc) {
+        let Some(celsius) = pc.heat else {
+            return self.unknown(
+                "Temperature",
+                "Windows does not tell it on this PC. MOCHI installs no driver for it.",
+            );
+        };
+        self.label("Temperature");
+        let warm = facts::uses_fahrenheit();
+        let (value, unit) = if warm { (celsius * 1.8 + 32.0, "°F") } else { (celsius, "°C") };
+        let how = Lettering { font: self.face(), size: 84.0, weight: 300, narrow: true, spacing: -1.0 };
+        let place = (self.card.x + 16.0, self.card.y + 82.0);
+        let number = self.sign(&format!("{value:.0}"), &how, place, Align::Left, self.ink);
+        let next = Rect::new(number.right() + 6.0, self.card.y + 52.0, 40.0, 22.0);
+        self.canvas.text(next, unit, Text::Heading, self.quiet, Align::Left);
+        let about = Rect::new(self.card.x + 150.0, self.card.y + 62.0, self.card.w - 168.0, 40.0);
+        let text = "The warmest zone that Windows knows. It is not always the processor.";
+        self.canvas.paragraph(about.x, about.y, about.w, text, Text::Caption, self.quiet);
+    }
+
+    /// Three numbers that can be read from the other side of the room.
+    pub(super) fn figures(&self, load: Load) {
+        let third = (self.card.w - 32.0) / 3.0;
+        for (index, (name, part)) in
+            [("CPU", load.cpu), ("Memory", load.memory), ("Disk", load.disk)].into_iter().enumerate()
+        {
+            let x = self.card.x + 18.0 + third * index as f32;
+            let how = Lettering { font: self.face(), size: 66.0, weight: 300, narrow: true, spacing: -1.0 };
+            let text = format!("{:.0}", part * 100.0);
+            let size = self.fitting(&text, how, third - 26.0);
+            let how = Lettering { size, ..how };
+            let number = self.sign(&text, &how, (x - 2.0, self.card.y + 58.0), Align::Left, self.ink);
+            let unit = Rect::new(number.right() + 2.0, self.card.y + 34.0, 16.0, 18.0);
+            self.canvas.text(unit, "%", Text::Caption, self.quiet, Align::Left);
+            self.bar(Rect::new(x, self.card.y + 100.0, third - 14.0, 6.0), part, self.load_color(part));
+            let below = Rect::new(x, self.card.y + 112.0, third, 20.0);
+            self.canvas.text(below, name, Text::Label, self.quiet, Align::Left);
+        }
+    }
+
+    /// The colour of a load: the accent, or a warning when it is high.
+    fn load_color(&self, part: f32) -> Color {
+        self.strong(match load_tone(part) {
+            Tone::Danger | Tone::Warning => self.status(load_tone(part)),
+            _ => self.accent(),
+        })
+    }
+
+    /// A dial with a needle, from 0 to 100.
+    pub(super) fn dial(&self, load: Load) {
+        let (x, y, r) = (self.middle().0, self.card.y + 96.0, 64.0);
+        // Three quarters of a round, open at the bottom.
+        let at = |part: f32, radius: f32| {
+            let (sin, cos) = ((part * 1.5 - 0.75) * PI).sin_cos();
+            (x + sin * radius, y - cos * radius)
+        };
+        for tick in 0..=20u8 {
+            let part = f32::from(tick) / 20.0;
+            let long = tick % 5 == 0;
+            let width = if long { 2.0 } else { 1.0 };
+            let ink =
+                if part > 0.85 { self.load_color(1.0) } else { self.ink.fade(if long { 0.9 } else { 0.5 }) };
+            self.canvas.line(at(part, if long { r - 10.0 } else { r - 6.0 }), at(part, r), width, ink);
+        }
+        let cpu = load.cpu.clamp(0.0, 1.0);
+        self.canvas.line(at(cpu, -12.0), at(cpu, r - 12.0), 2.4, self.pair().0);
+        self.canvas.circle(x, y, 4.0, self.ink);
+        let how = Lettering { font: self.face(), size: 26.0, weight: 500, narrow: true, spacing: 0.0 };
+        self.sign(&format!("{:.0}", cpu * 100.0), &how, (x, y + 30.0), Align::Center, self.ink);
+        let below = Rect::new(self.card.x, y + 42.0, self.card.w, 16.0);
+        self.canvas.text(below, "CPU %", Text::Caption, self.quiet, Align::Center);
+    }
+
+    /// Every reading in one table, each with its last minutes.
+    pub(super) fn board(&self, view: &View) {
+        let pc = view.pc;
+        let (left, width) = (self.card.x + 18.0, self.card.w - 36.0);
+        self.capitals("This PC now", left, self.card.y + 22.0);
+        self.canvas.text(
+            Rect::new(left, self.card.y + 12.0, width, 20.0),
+            &pc.window(),
+            Text::Caption,
+            self.quiet,
+            Align::Right,
+        );
+        let last = |list: &VecDeque<f32>| f64::from(list.back().copied().unwrap_or(0.0));
+        let speed = |list: &VecDeque<f32>| format!("{}/s", bytes(last(list)));
+        let share = |part: f32| format!("{:.0} %", part * 100.0);
+        let none = "not known".to_owned();
+        let graphics = pc.graphics.back().map_or(none.clone(), |part| share(*part));
+        let empty = VecDeque::new();
+        // The scale of each small line: all of it, or the largest amount in its time.
+        let rows: [(&str, String, &VecDeque<f32>, bool); 7] = [
+            ("CPU", share(view.load.cpu), &pc.busy, true),
+            (
+                "Memory",
+                format!("{} of {}", bytes(pc.memory.0 as f64), bytes(pc.memory.1 as f64)),
+                &pc.held,
+                true,
+            ),
+            ("Graphics", graphics, &pc.graphics, true),
+            ("Received", speed(&pc.down), &pc.down, false),
+            ("Sent", speed(&pc.up), &pc.up, false),
+            ("Drives read", if pc.read.is_empty() { none.clone() } else { speed(&pc.read) }, &pc.read, false),
+            (
+                "Temperature",
+                pc.heat.map_or(none, |celsius| {
+                    let warm = facts::uses_fahrenheit();
+                    if warm {
+                        format!("{:.0} °F", celsius * 1.8 + 32.0)
+                    } else {
+                        format!("{celsius:.0} °C")
+                    }
+                }),
+                &empty,
+                true,
+            ),
+        ];
+        let row = (self.card.h - 54.0) / rows.len() as f32;
+        for (index, (name, value, list, whole)) in rows.into_iter().enumerate() {
+            let y = self.card.y + 42.0 + row * index as f32;
+            self.canvas.fill(Rect::new(left, y, width, 1.0), 0.0, self.ink.fade(0.22));
+            let line = Rect::new(left, y + 1.0, width, row - 1.0);
+            self.canvas.text(line, name, Text::Caption, self.quiet, Align::Left);
+            let value_at = Rect { x: left + 82.0, w: 118.0, ..line };
+            self.canvas.text(value_at, &value, Text::Label, self.ink, Align::Left);
+            let top = if whole { 1.0 } else { round_top(list.iter().copied().fold(0.0, f32::max)) };
+            let values: Vec<f32> = list.iter().map(|value| value / top).collect();
+            let small = Rect::new(left + 206.0, y + 7.0, width - 206.0, row - 13.0);
+            self.graph(small, &values, self.pair().0);
+        }
     }
 
     pub(super) fn weather(&self, report: &Report, now: &Now, touch: &mut Touch) {
@@ -193,29 +409,37 @@ impl Pen<'_> {
         }
     }
 
+    /// The temperature as large as it matters, and the days as bars from their lowest to
+    /// their highest, all on one scale.
     fn forecast(&self, forecast: &Forecast, now: &Now) {
         let left = self.card.x + 18.0;
-        self.sky(forecast.sky, forecast.night, left + 26.0, self.card.y + 44.0, 54.0);
-        self.big(&format!("{:.0}°", forecast.now), 40.0, left + 64.0, self.card.y + 42.0, Align::Left);
-        let words = Rect::new(left + 138.0, self.card.y + 22.0, self.card.w - 174.0, 22.0);
+        let how = Lettering { font: self.face(), size: 58.0, weight: 300, narrow: true, spacing: -1.0 };
+        let place = (left - 2.0, self.card.y + 38.0);
+        let number = self.sign(&format!("{:.0}°", forecast.now), &how, place, Align::Left, self.ink);
+        self.sky(forecast.sky, forecast.night, number.right() + 30.0, self.card.y + 38.0, 40.0);
+        let words = Rect::new(left + 120.0, self.card.y + 18.0, self.card.w - 156.0, 22.0);
         self.canvas.text(words, &forecast.city, Text::Heading, self.ink, Align::Right);
-        let below = Rect { y: words.y + 22.0, h: 18.0, ..words };
+        let below = Rect { y: words.y + 21.0, h: 18.0, ..words };
         self.canvas.text(below, forecast.sky.label(), Text::Caption, self.quiet, Align::Right);
-        let column = (self.card.w - 24.0) / forecast.days.len().max(1) as f32;
+        let column = (self.card.w - 36.0) / forecast.days.len().max(1) as f32;
+        let lowest = forecast.days.iter().map(|day| day.low as f32).fold(f32::MAX, f32::min);
+        let highest = forecast.days.iter().map(|day| day.high as f32).fold(f32::MIN, f32::max);
+        let span = (highest - lowest).max(1.0);
+        let (top, room) = (self.card.y + 74.0, 48.0);
         for (index, day) in forecast.days.iter().enumerate() {
-            let cell =
-                Rect::new(self.card.x + 12.0 + column * index as f32, self.card.y + 78.0, column, 16.0);
+            let x = left + column * index as f32;
+            let at = |degrees: f32| top + room * (highest - degrees) / span;
+            let (high, low) = (at(day.high as f32), at(day.low as f32));
+            let bar = Rect::new(x, high, 4.0, (low - high).max(3.0));
+            self.canvas.fill(bar, 0.0, if index == 0 { self.pair().0 } else { self.ink.fade(0.6) });
+            let high = Rect::new(x + 9.0, top - 2.0, column - 10.0, 16.0);
+            self.canvas.text(high, &format!("{:.0}°", day.high), Text::Caption, self.ink, Align::Left);
+            let low = Rect { y: top + room - 14.0, ..high };
+            self.canvas.text(low, &format!("{:.0}°", day.low), Text::Caption, self.quiet, Align::Left);
+            self.sky(day.sky, false, x + column - 14.0, top + room / 2.0, 20.0);
             let name = if index == 0 { "Today" } else { now.days[day.weekday % 7].as_str() };
-            self.canvas.text(cell, name, Text::Caption, self.quiet, Align::Center);
-            self.sky(day.sky, false, cell.x + column / 2.0, cell.y + 31.0, 26.0);
-            let range = format!("{:.0}° {:.0}°", day.high, day.low);
-            self.canvas.text(
-                Rect { y: cell.y + 46.0, ..cell },
-                &range,
-                Text::Caption,
-                self.ink,
-                Align::Center,
-            );
+            let row = Rect::new(x, self.card.bottom() - 27.0, column, 16.0);
+            self.canvas.text(row, name, Text::Caption, self.quiet, Align::Left);
         }
     }
 
@@ -303,51 +527,34 @@ impl Pen<'_> {
     }
 
     pub(super) fn network(&self, pc: &Pc) {
-        self.label("Network");
-        let top = pc.down.iter().chain(&pc.up).copied().fold(50_000.0, f32::max) * 1.1;
-        let scaled = |list: &std::collections::VecDeque<f32>| -> Vec<f32> {
-            // The root keeps small amounts visible beside large ones.
-            list.iter().map(|value| (value / top).sqrt()).collect()
-        };
-        let area = Rect::new(self.card.x + 14.0, self.card.y + 74.0, self.card.w - 28.0, 66.0);
-        let (down, up) = (self.strong(self.accent()), self.strong(self.design.theme.color.companion));
-        self.graph(area, &scaled(&pc.down), down);
-        self.graph(area, &scaled(&pc.up), up);
-        let speed = |list: &std::collections::VecDeque<f32>| {
-            format!("{}/s", bytes(f64::from(list.back().copied().unwrap_or(0.0))))
-        };
-        let half = (self.card.w - 36.0) / 2.0;
-        for (index, (name, value, color)) in
-            [("Down", speed(&pc.down), down), ("Up", speed(&pc.up), up)].into_iter().enumerate()
-        {
-            let x = self.card.x + 18.0 + half * index as f32;
-            self.canvas.circle(x + 5.0, self.card.y + 50.0, 4.5, color);
-            let name_rect = Rect::new(x + 16.0, self.card.y + 40.0, 46.0, 20.0);
-            self.canvas.text(name_rect, name, Text::Caption, self.quiet, Align::Left);
-            let after = x + 24.0 + self.canvas.measure(name, Text::Caption);
-            let value_rect = Rect::new(after, self.card.y + 39.0, x + half - after, 22.0);
-            self.canvas.text(value_rect, &value, Text::Label, self.ink, Align::Left);
-        }
+        self.two_lines(pc, "Network", ["received", "sent"], [&pc.down, &pc.up]);
     }
 
     pub(super) fn processor(&self, pc: &Pc) {
         self.label("Processor");
         let now = pc.busy.back().copied().unwrap_or(0.0);
-        self.at_right(&format!("{:.0}%", now * 100.0));
-        let color = self.strong(self.accent());
-        let area = Rect::new(self.card.x + 14.0, self.card.y + 36.0, self.card.w - 28.0, 58.0);
+        self.at_right(&format!("{:.0} %", now * 100.0));
+        let color = self.pair().0;
+        let area = Rect::new(self.card.x + 18.0, self.card.y + 38.0, self.card.w - 36.0, 46.0);
+        for y in [area.y, area.bottom()] {
+            self.canvas.fill(Rect::new(area.x, y - 0.5, area.w, 1.0), 0.0, self.ink.fade(0.28));
+        }
         self.graph(area, &pc.busy.iter().copied().collect::<Vec<_>>(), color);
         let count = pc.cores.len().max(1) as f32;
         let gap = if count > 20.0 { 2.0 } else { 4.0 };
-        let (left, width) = (self.card.x + 18.0, self.card.w - 36.0);
+        let (left, width) = (area.x, area.w);
         let each = (width - gap * (count - 1.0)) / count;
+        // One column for each core.
         for (index, core) in pc.cores.iter().enumerate() {
-            let full = Rect::new(left + (each + gap) * index as f32, self.card.y + 104.0, each, 38.0);
-            let radius = (each / 2.0).min(4.0);
-            self.canvas.fill(full, radius, self.ink.fade(0.10));
-            let h = (full.h * core).max(3.0);
-            self.canvas.fill(Rect { y: full.bottom() - h, h, ..full }, radius, color);
+            let full = Rect::new(left + (each + gap) * index as f32, self.card.y + 94.0, each, 30.0);
+            self.canvas.fill(Rect { y: full.bottom() - 1.0, h: 1.0, ..full }, 0.0, self.ink.fade(0.35));
+            let h = full.h * core;
+            self.canvas.fill(Rect { y: full.bottom() - h, h, ..full }, 0.0, color);
         }
+        let below = Rect::new(left, self.card.y + 128.0, width, 16.0);
+        let cores = format!("{} cores now", pc.cores.len());
+        self.canvas.text(below, &cores, Text::Caption, self.quiet, Align::Left);
+        self.canvas.text(below, &format!("line: {}", pc.window()), Text::Caption, self.quiet, Align::Right);
     }
 
     pub(super) fn drives(&self, drives: &[Drive]) {
@@ -371,20 +578,25 @@ impl Pen<'_> {
     }
 
     pub(super) fn sound(&self, bands: &Bands) -> Next {
-        let (left, width) = (self.card.x + 20.0, self.card.w - 40.0);
-        let (gap, middle) = (2.6, self.card.y + self.card.h / 2.0);
-        let each = (width - gap * (BANDS as f32 - 1.0)) / BANDS as f32;
-        let (one, two) = (self.strong(self.accent()), self.strong(self.design.theme.color.companion));
+        let (left, width) = (self.card.x + 18.0, self.card.w - 36.0);
+        let foot = self.card.bottom() - 22.0;
+        let step = width / BANDS as f32;
+        let color = self.pair().0;
+        self.canvas.fill(Rect::new(left, foot, width, 1.0), 0.0, self.ink.fade(0.4));
         for (index, band) in bands.iter().enumerate() {
-            let h = (band * (self.card.h - 44.0)).max(each);
-            let bar = Rect::new(left + (each + gap) * index as f32, middle - h / 2.0, each, h);
-            self.canvas.fill(bar, each / 2.0, one.mix(two, index as f32 / BANDS as f32));
+            let h = band * (self.card.h - 44.0);
+            self.canvas.fill(Rect::new(left + step * index as f32, foot - h, step - 2.0, h), 0.0, color);
         }
         if bands.iter().any(|band| *band > 0.0) {
             return Next::After(0.03);
         }
-        let below = Rect::new(self.card.x, self.card.bottom() - 40.0, self.card.w, 20.0);
-        self.canvas.text(below, "Waiting for a sound", Text::Caption, self.quiet, Align::Center);
+        self.canvas.text(
+            Rect::new(left, foot - 26.0, width, 20.0),
+            "Waiting for a sound",
+            Text::Caption,
+            self.quiet,
+            Align::Left,
+        );
         Next::After(0.25)
     }
 
@@ -432,14 +644,14 @@ impl Pen<'_> {
             let y = line.bottom() + 10.0 + row * place as f32;
             let rect = Rect::new(self.card.x + 12.0, y, self.card.w - 24.0, row);
             let state = touch.target(rect, Action::Task(index));
-            self.canvas.fill(rect, 8.0, self.ink.fade(0.06 * state.hover));
+            self.canvas.fill(rect, 0.0, self.ink.fade(0.06 * state.hover));
             let tick = Rect::new(rect.x + 8.0, y + 6.0, 20.0, 20.0);
             if task.done {
-                self.canvas.fill(tick, 6.0, self.accent());
-                let ink = self.design.on_accent;
+                self.canvas.fill(tick, 0.0, self.ink);
+                let ink = self.design.theme.color.surface_raised;
                 self.canvas.icon(Icon::Check, tick.x + 10.0, tick.y + 10.0, 15.0, ink, ink, IconStyle::Line);
             } else {
-                self.canvas.outline(tick, 6.0, 1.6, self.ink.fade(0.65));
+                self.canvas.outline(tick, 0.0, 1.4, self.ink.fade(0.75));
             }
             let words = Rect::new(tick.right() + 12.0, y, rect.right() - tick.right() - 20.0, row);
             let ink = if task.done { self.quiet.fade(0.8) } else { self.ink };
@@ -524,8 +736,8 @@ impl Pen<'_> {
             let state = touch.target(rect, Action::Open(index));
             let half = 23.0 + state.hover * 1.5 - state.press * 2.0;
             let tile = Rect::new(x - half, y - half, half * 2.0, half * 2.0);
-            let radius = self.design.corners.min(1.0) * 15.0;
-            self.canvas.fill(tile, radius, self.accent().fade(0.28 + 0.22 * state.hover));
+            let line = Rect::new(tile.x, tile.bottom() - 2.0, tile.w, 2.0);
+            self.canvas.fill(line, 0.0, self.ink.fade(0.9 * state.hover));
             self.canvas.icon(icon, x, y, 25.0, self.ink, self.accent(), self.design.icons);
             let below = Rect::new(x - column / 2.0, y + 32.0, column, 18.0);
             self.canvas.text(below, name, Text::Caption, self.ink, Align::Center);
@@ -545,9 +757,7 @@ impl Pen<'_> {
             keep.photo = made.map(|made| (photo.clone(), made));
         }
         if let Some((_, picture)) = &keep.photo {
-            let edge = if self.design.theme.is_dark() { 0.0 } else { 8.0 };
-            let inner = self.card.inset(edge);
-            self.canvas.picture(picture, inner, (radius - edge).max(2.0), 1.0);
+            self.canvas.picture(picture, self.card, radius, 1.0);
         }
         if touch.pointer.is_some() {
             let (x, y) = (self.card.right() - 34.0, self.card.bottom() - 34.0);
@@ -678,6 +888,18 @@ mod tests {
         assert_eq!(spoken(12, 58), ("exactly", "one"));
         assert_eq!(spoken(0, 30), ("half past", "twelve"));
         assert_eq!(spoken(0, 32), ("half past", "twelve"));
+    }
+
+    #[test]
+    fn scales_end_at_round_amounts_above_every_value() {
+        let (kb, mb) = (1024.0, 1024.0 * 1024.0);
+        assert_eq!(round_top(0.0), 50.0 * kb);
+        assert_eq!(round_top(60.0 * kb), 100.0 * kb);
+        assert_eq!(round_top(1.4 * mb), 2.0 * mb);
+        assert_eq!(round_top(700.0 * kb), mb);
+        for value in [1e3, 7e4, 9.9e5, 3e6, 8e7, 4e9] {
+            assert!(round_top(value) >= value);
+        }
     }
 
     #[test]

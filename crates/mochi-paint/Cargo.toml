@@ -30,5 +30,8 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
+
 [lints]
 workspace = true

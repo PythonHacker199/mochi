@@ -32,8 +32,8 @@
 | Taskbar | Three shapes, made by cutting Explorer's window | **Has to be replaced** |
 | Windows appearance | Only read (dark or light) | Missing |
 | Window manager | None | Missing |
-| Studio | The gallery: setups, wallpapers, widgets, look, notch | Partly. No free editing, undo or own themes |
-| Scenes | Nine setups with "back to my own setup" | Partly. No create, rename, import, export or schedule |
+| Studio | The gallery: setups, wallpapers, widgets, look, notch | 0.7: a scene designer with undo; own scenes as files |
+| Scenes | Nine setups with "back to my own setup" | 0.7: ten, and your own: create, rename, import, export. No schedule |
 | Widgets | 42, with six looks and four materials | Works. No free resizing or groups; all on the main screen |
 | Play / MusicVerse | Follows any player through Windows; line and word timing; six lyrics animations; sound-reactive bars and one wallpaper | Partly. 6 of 30 lyrics styles |
 | Pulse | Readings of processor, memory, disk and network | Partly. No history, alerts, GPU or processes |
@@ -92,7 +92,7 @@ Each phase compiles, keeps what works, has its own tests and ends with updated d
 | 3. Dock and Bar | Dock styles that differ in use and not only in colour, folders, search, profiles; notch as a free bar | 1, 2 |
 | 4. Windows and workspaces | Zones, visual layout editor, saved workspaces, rules per app | 1, 2 |
 | 5. Scenes and Studio | Own scenes: create, copy, rename, import, export, schedule; editor with live preview | 2, 3 |
-| **6. MusicVerse** (0.5 and 0.6) | Done: one playback clock, honest sync modes, timing editor, 12 looks, 7 players and whole screen, 7 sound shapes, 15 themes, layers, theme files. See [MusicVerse](MUSICVERSE.md). Open: word times in the editor, choice by time of day or music, a player on each screen | 1 |
+| **6. MusicVerse** (0.5, 0.6 and 0.8) | Done: eleven compositions made of layers, solid letters and objects, sound graphs with scales, a canvas; one playback clock, honest sync modes, timing editor, 12 looks, 7 players and whole screen, 7 sound shapes, 15 themes, layers, theme files. See [MusicVerse](MUSICVERSE.md). Open: word times in the editor, choice by time of day or music, a player on each screen | 1 |
 | 7. Pulse | History, alerts, GPU, processes, MOCHI's own use, energy profiles | 2 |
 | 8. Smart | Rules that ask first, with a history and a way back | 4, 5, 7 |
 | 9. Library and assets | Everything saved in one place with search and preview; cursors and folder icons | 5 |

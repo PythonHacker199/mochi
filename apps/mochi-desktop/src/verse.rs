@@ -20,15 +20,10 @@ use crate::media::Playing;
 use crate::mixer::Volume;
 use crate::player::{Next, progress_wake};
 use crate::settings::WidgetSize;
-use crate::sound::Bands;
+use crate::sound::{Bands, Heard};
 use crate::touch::Touch;
+use piece::{Piece, Shape, Start};
 use style::{Moves, Palette};
-
-pub mod desk;
-pub mod players;
-pub mod style;
-pub mod visuals;
-pub mod words;
 
 /// Something with a fixed list of values, each with a name for the person.
 macro_rules! list {
@@ -47,6 +42,18 @@ macro_rules! list {
         }
     };
 }
+
+pub mod colours;
+pub mod desk;
+pub mod graphs;
+pub mod letters;
+pub mod piece;
+pub mod players;
+pub mod shapes;
+pub mod stage;
+pub mod style;
+pub mod visuals;
+pub mod words;
 
 list! {
     /// The player.
@@ -501,6 +508,11 @@ pub struct Options {
     /// The theme that the mix began as.
     pub from: Preset,
     pub mix: Mix,
+    /// A composition is shown instead of the player and the lyrics of the mix.
+    pub staged: bool,
+    /// The composition. It stays here while the mix is shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Piece>,
     /// How much later all lyrics should be, in milliseconds. Speakers and headphones
     /// without a cable often play a little late.
     pub delay: i32,
@@ -534,6 +546,8 @@ impl Default for Options {
             lyrics_moved: None,
             from: Preset::default(),
             mix: Preset::default().mix(),
+            staged: false,
+            stage: None,
             delay: 0,
             later: Vec::new(),
         }
@@ -580,6 +594,12 @@ pub enum Change {
     Reset(Part),
     ResetAll,
     Preset(Preset),
+    /// One of the ready-made compositions.
+    Stage(Start),
+    /// Show the composition, or the player and the lyrics again.
+    Staged,
+    /// The form of the composition on the desktop.
+    Shape(Shape),
     /// One of the person's own mixes.
     Mine(usize),
     Rename(usize),
@@ -601,6 +621,21 @@ pub enum Change {
     Turn(i8),
     /// Something in the timing editor.
     Desk(Desk),
+    /// Files and words of the composition on the canvas.
+    Work(Work),
+}
+
+/// What the canvas cannot do alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// Show the draft on the desktop.
+    Use,
+    /// Write it into the theme it came from, or into a new one.
+    Save,
+    SaveAs,
+    Export,
+    /// Type the words of the chosen layer.
+    Words,
 }
 
 /// What can be done with the lyrics in the timing editor.
@@ -647,6 +682,13 @@ pub enum Desk {
 impl Options {
     /// Changes everything that is only a setting. Returns false for the rest.
     pub fn apply(&mut self, change: Change) -> bool {
+        // Whoever chooses a player or a look wants to see it. The composition is kept.
+        if matches!(
+            change,
+            Change::Player(_) | Change::Look(_) | Change::Visual(_) | Change::ShowPlayer | Change::ResetAll
+        ) {
+            self.staged = false;
+        }
         let mix = &mut self.mix;
         match change {
             Change::On => self.on = !self.on,
@@ -688,6 +730,14 @@ impl Options {
                 self.from = preset;
                 self.use_mix(preset.mix());
             }
+            Change::Stage(start) => self.use_piece(start.piece()),
+            Change::Staged => self.staged = !self.staged && self.stage.is_some(),
+            Change::Shape(shape) => {
+                if let Some(piece) = &mut self.stage {
+                    piece.shape = shape;
+                }
+                self.lyrics_moved = None;
+            }
             Change::Delay(by) => self.delay = by.clamp(-MOST_DELAY, MOST_DELAY),
             _ => return false,
         }
@@ -696,13 +746,49 @@ impl Options {
 
     /// Whoever picks a theme wants to see it.
     pub fn use_mix(&mut self, mix: Mix) {
-        (self.mix, self.on) = (mix, true);
+        (self.mix, self.on, self.staged) = (mix, true, false);
         (self.player_moved, self.lyrics_moved) = (None, None);
+    }
+
+    pub fn use_piece(&mut self, piece: Piece) {
+        // One that is only changed stays where the person put it.
+        if self.piece().is_none_or(|old| old.shape != piece.shape) {
+            self.lyrics_moved = None;
+        }
+        (self.stage, self.staged, self.on) = (Some(piece), true, true);
+    }
+
+    /// The composition, if one is shown.
+    pub fn piece(&self) -> Option<&Piece> {
+        self.stage.as_ref().filter(|_| self.staged)
+    }
+
+    /// Whether this is what is shown.
+    pub fn uses(&self, mix: &Mix, stage: Option<&Piece>) -> bool {
+        self.on && self.piece() == stage && (stage.is_some() || self.mix == *mix)
+    }
+
+    /// Whether there are words to show, once the song has some.
+    pub fn sings(&self) -> bool {
+        self.piece().map_or(self.mix.lyrics, |piece| piece.seen().any(|layer| layer.kind.sings()))
+    }
+
+    /// Takes over a theme from a file.
+    pub fn use_saved(&mut self, saved: &Saved) {
+        match &saved.stage {
+            Some(piece) => {
+                self.mix = saved.mix;
+                self.use_piece(piece.clone());
+            }
+            None => self.use_mix(saved.mix),
+        }
     }
 
     /// A file edited by hand can hold anything.
     pub fn tame(&mut self) {
         self.mix.tame();
+        self.stage.iter_mut().for_each(Piece::tame);
+        self.staged &= self.stage.is_some();
         self.delay = self.delay.clamp(-MOST_DELAY, MOST_DELAY);
         let extra = self.later.len().saturating_sub(MOST_LATER);
         self.later.drain(..extra);
@@ -724,12 +810,12 @@ impl Options {
 
     /// Whether anything moves with the sound.
     pub fn dances(&self) -> bool {
-        self.on && self.listen && self.mix.dances()
+        self.on && self.listen && self.piece().map_or(self.mix.dances(), Piece::measures)
     }
 }
 
 impl Mix {
-    fn tame(&mut self) {
+    pub fn tame(&mut self) {
         self.solid = self.solid.clamp(30, 100);
         if self.player == Form::None {
             (self.player, self.show_player) = (Form::Card, false);
@@ -751,6 +837,9 @@ pub struct Show<'a> {
     pub res: &'a Resources,
     pub design: &'a Design,
     pub mix: &'a Mix,
+    /// A composition that is shown instead of the mix, and what is measured for it.
+    pub piece: Option<&'a Piece>,
+    pub heard: Option<&'a Heard>,
     pub playing: Option<&'a Playing>,
     pub lyrics: Option<&'a Arc<Lyrics>>,
     /// Where the lyrics are, in seconds. It comes from the song's clock and from nowhere
@@ -887,6 +976,39 @@ impl Show<'_> {
         self.hears()
     }
 
+    /// A composition.
+    pub fn piece(
+        &self,
+        piece: &Piece,
+        canvas: &Canvas,
+        behind: Option<&Behind>,
+        area: Rect,
+        keep: &mut players::Keep,
+    ) -> Next {
+        // Only for the colours. The compositions show the artwork themselves.
+        keep.player.take_cover(canvas, self.playing);
+        let light = Effect::Clear.design(self.design, behind, area).theme.color.text.luminance() < 0.5;
+        let trio = keep.player.colors();
+        keep.stage.draw(&stage::Play {
+            canvas,
+            res: self.res,
+            design: self.design,
+            piece,
+            area,
+            playing: self.playing,
+            lyrics: self.lyrics,
+            now: self.now,
+            page: self.page,
+            keys: self.keys,
+            trio,
+            heard: self.heard,
+            light,
+            still: self.still,
+            quality: self.quality,
+            time: self.time,
+        })
+    }
+
     /// Player, sound and lyrics on the whole screen.
     pub fn full(
         &self,
@@ -896,6 +1018,18 @@ impl Show<'_> {
         words: &mut words::Words,
         touch: &mut Touch,
     ) -> Next {
+        if let Some(piece) = self.piece {
+            // There is no desktop to see through to.
+            canvas.fill(area, 0.0, mochi_design::Color::rgb(20, 21, 26));
+            let next = self.piece(piece, canvas, None, area, keep);
+            touch.targets.clear();
+            let Some(left) = keep.hand(touch.pointer, self.time) else { return next };
+            // The controls are only there while somebody moves the pointer.
+            let stage = self.stage(canvas, None, area, self.trio(keep));
+            stage.console(&mut keep.player, touch);
+            let playing = self.playing.map_or(Next::Never, progress_wake);
+            return next.sooner(playing).sooner(Next::After(left.max(0.02)));
+        }
         keep.player.take_cover(canvas, self.playing);
         let trio = self.trio(keep);
         let room = self.stage(canvas, None, area, trio).full(&mut keep.player, touch);
@@ -935,6 +1069,15 @@ impl Show<'_> {
         let mut taken = taken.to_vec();
         let mut next = Next::Never;
         let scale = self.mix.size.scale();
+        if let Some(piece) = self.piece {
+            let place = place_piece(piece, self.mix.lyrics_at, None, &taken, free, (scale, 1.0));
+            let Some((rect, scale)) = place else { return next };
+            let (area, behind) = lay(rect, scale, behind);
+            canvas.placed(rect.x, rect.y, scale, || {
+                next = self.piece(piece, canvas, behind.as_ref(), area, keep);
+            });
+            return next;
+        }
         if self.mix.show_player
             && let Some((rect, scale)) =
                 arrange(self.mix.player.size(), self.mix.player_at, None, &taken, free, scale)
@@ -997,10 +1140,13 @@ pub struct Saved {
     pub name: String,
     #[serde(flatten)]
     pub mix: Mix,
+    /// A composition. Older versions of MOCHI skip it and show the mix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Piece>,
 }
 
 /// Files with a mix are tiny. Anything larger is something else.
-const LARGEST: u64 = 16 * 1024;
+const LARGEST: u64 = 64 * 1024;
 const LONGEST_NAME: usize = 40;
 /// So many own mixes are listed.
 const MOST_MINE: usize = 24;
@@ -1014,6 +1160,7 @@ impl Saved {
         let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
         let mut saved: Self = toml::from_str(&text).map_err(|error| error.message().to_owned())?;
         saved.mix.tame();
+        saved.stage.iter_mut().for_each(Piece::tame);
         let name = saved.name.split_whitespace().collect::<Vec<_>>().join(" ");
         saved.name = name.chars().filter(|c| !c.is_control()).take(LONGEST_NAME).collect();
         if saved.name.is_empty() { Err("It has no name.".into()) } else { Ok(saved) }
@@ -1068,6 +1215,22 @@ pub fn arrange(
     })
 }
 
+/// Finds the place of a composition. `scale` is for its size, and `whole` for one that
+/// takes all the room there is.
+pub fn place_piece(
+    piece: &Piece,
+    spot: Spot,
+    moved: Option<(i32, i32)>,
+    taken: &[Rect],
+    free: Rect,
+    (scale, whole): (f32, f32),
+) -> Option<(Rect, f32)> {
+    match piece.shape.size() {
+        Some(size) => arrange(size, spot, moved, taken, free, scale),
+        None => Some((free, whole)),
+    }
+}
+
 /// Between the edge of the screen and a player.
 const EDGE: f32 = 20.0;
 
@@ -1091,6 +1254,38 @@ mod tests {
     use crate::layout::{inside, overlap};
 
     #[test]
+    fn a_composition_is_shown_instead_of_the_mix_and_nothing_gets_lost() {
+        // The settings of a version that knew no compositions.
+        let old = "on = true\nlisten = true\n[mix]\nlook = \"kinetic\"\nvisual = \"ring\"";
+        let mut options: Options = toml::from_str(old).expect("still reads");
+        options.tame();
+        assert!(options.piece().is_none() && options.uses(&options.mix, None) && options.dances());
+        let mix = options.mix;
+        assert!(options.apply(Change::Staged) && !options.staged, "there is none yet");
+        assert!(options.apply(Change::Stage(Start::Pure)));
+        assert!(options.sings() && !options.dances(), "only words, so nothing listens");
+        assert!(options.apply(Change::Stage(Start::Data)) && options.dances());
+        options.lyrics_moved = Some((4, 5));
+        // A change of the same one leaves it where it is; another form does not.
+        let mut piece = options.piece().cloned().expect("is shown");
+        piece.layers.pop();
+        options.use_piece(piece.clone());
+        assert_eq!(options.lyrics_moved, Some((4, 5)));
+        assert!(options.apply(Change::Shape(Shape::Band)) && options.lyrics_moved.is_none());
+        piece.shape = Shape::Band;
+        // It survives the settings file.
+        let text = toml::to_string(&options).expect("writes");
+        assert_eq!(toml::from_str::<Options>(&text).as_ref(), Ok(&options));
+        // Whoever chooses a look sees the look, and the composition can come back.
+        assert!(options.apply(Change::Look(Look::Poetry)) && options.piece().is_none());
+        assert_eq!(options.mix.motion, mix.motion);
+        assert!(options.apply(Change::Staged));
+        assert_eq!(options.piece(), Some(&piece));
+        assert!(options.apply(Change::Preset(Preset::MidnightGlass)) && options.piece().is_none());
+        assert!(options.uses(&Preset::MidnightGlass.mix(), None) && options.stage.is_some());
+    }
+
+    #[test]
     fn themes_differ_and_survive_a_file() {
         let folder = std::env::temp_dir().join(format!("mochi-mixes-{}", std::process::id()));
         for (index, preset) in Preset::ALL.iter().enumerate() {
@@ -1099,7 +1294,10 @@ mod tests {
                 let other = other.mix();
                 assert_ne!((mix.look, mix.colors), (other.look, other.colors), "{preset:?}");
             }
-            let saved = Saved { name: format!("{} / \"{index}\"", preset.label()), mix };
+            let name = format!("{} / \"{index}\"", preset.label());
+            // Every other one has a composition too.
+            let stage = (index % 2 == 0).then(|| Start::READY[index % Start::READY.len()].piece());
+            let saved = Saved { name, mix, stage };
             let file = saved.write(&folder).expect("writes");
             assert_eq!(file.parent(), Some(folder.as_path()));
             assert_eq!(Saved::read(&file), Ok(saved));

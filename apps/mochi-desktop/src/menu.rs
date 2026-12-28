@@ -8,17 +8,20 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result};
 
 use crate::colors::Gradient;
-use crate::dock::{Hiding, Pace, Place, Reveal};
+use crate::dock::{Hiding, Hover, Pace, Place, Reveal, Shape, Spacing};
 use crate::effects::Effect;
 use crate::layout::{Outside, Screen};
 use crate::native::Switch;
-use crate::notch::{Form, Paint};
+use crate::notch::{Form, Layout, Paint};
 use crate::pc::CITIES;
 use crate::scenes::Scene;
-use crate::settings::{Settings, SetupBar, TaskbarMode, WidgetSize};
+use crate::settings::{Every, Fit, Keep, Part, Settings, SetupBar, Smooth, TaskbarMode, WidgetSize};
 use crate::setups::Setup;
 use crate::skins::Skin;
-use crate::verse::{self, Change, Desk, Form as PlayerForm, Look, Mix, Motion, Preset, Spot, Visual};
+use crate::studio::designer::Step;
+use crate::taskbar::{BarColor, BarLook};
+use crate::verse::piece::{Shape as StageShape, Start};
+use crate::verse::{self, Change, Desk, Form as PlayerForm, Look, Motion, Preset, Saved, Spot, Visual};
 use crate::wallpaper::Source;
 use crate::widgets::{Group, Widget};
 
@@ -46,9 +49,19 @@ pub enum Choice {
     DockReveal(Reveal),
     DockPace(Pace),
     DockSize(WidgetSize),
+    DockStyle(Shape),
+    DockSpacing(Spacing),
+    DockHover(Hover),
+    /// Another picture for one of them, and its own again.
+    DockIcon(usize),
+    DockPlain(usize),
     DockScreen(usize),
     Gallery,
     Setup(Setup),
+    /// One of the person's own scenes.
+    Mine(usize),
+    /// What the designer asks for.
+    Scene(Step),
     /// Back to what the person had before the first setup.
     Undo,
     Widget(Widget),
@@ -59,7 +72,13 @@ pub enum Choice {
     /// What all widgets are made of, and what one of them is.
     Effect(Effect),
     WidgetEffect(Widget, Option<Effect>),
+    /// How large one of them is.
+    WidgetSize(Widget, Option<WidgetSize>),
+    /// What the dock is made of, and how the panel behind the taskbar looks.
     BarEffect(Effect),
+    BarLook(BarLook),
+    BarColor(BarColor),
+    BarSolid(u8),
     /// Change what a widget shows.
     Edit(Widget),
     /// A city of the world clock.
@@ -70,6 +89,14 @@ pub enum Choice {
     File(usize),
     Wallpaper(Option<Scene>),
     WallpaperFile,
+    /// The wallpaper of another screen. `None` shows the same as the main one.
+    Wall(u8, Option<Scene>),
+    WallFile(u8),
+    Fit(Fit),
+    Keep(Keep),
+    Favourite(Scene),
+    Smooth(Smooth),
+    Measure(Every),
     OnBattery,
     Size(WidgetSize),
     Lock,
@@ -78,6 +105,10 @@ pub enum Choice {
     NotchAlways,
     NotchTall,
     NotchForm(Form),
+    NotchLayout(Layout),
+    NotchScreen(Option<u8>),
+    /// Puts a widget on another screen.
+    WidgetScreen(Widget, Option<u8>),
     NotchPaint(Paint),
     NotchColors(Gradient),
     NotchGlow,
@@ -90,6 +121,14 @@ pub enum Choice {
     Online,
     Theme(ThemeId),
     Startup,
+    /// Keep a list of what was used, and empty it.
+    Remember,
+    ClearHistory,
+    Reset(Part),
+    Backup,
+    Restore,
+    /// The folder with all files of MOCHI.
+    Files,
     Quit,
 }
 
@@ -155,7 +194,7 @@ impl Menu {
 }
 
 /// What a screen is called for the person.
-fn screen_name(index: usize, screen: &Screen) -> String {
+pub fn screen_name(index: usize, screen: &Screen) -> String {
     let main = if screen.main { ", main" } else { "" };
     format!("Screen {} ({} × {}{main})", index + 1, screen.whole.w, screen.whole.h)
 }
@@ -165,6 +204,11 @@ fn dock_options(menu: &Menu, list: &mut Vec<Choice>, settings: &Settings, outsid
     let dock = &settings.dock;
     menu.item(list, "Add an app…", false, Choice::DockAdd)?;
     menu.line()?;
+    let some = Menu::new()?;
+    for style in Shape::ALL {
+        some.item(list, style.label(), *style == dock.style, Choice::DockStyle(*style))?;
+    }
+    menu.group("Style", some)?;
     let some = Menu::new()?;
     for place in Place::ALL {
         some.item(list, place.label(), *place == dock.place, Choice::DockPlace(*place))?;
@@ -221,6 +265,10 @@ pub fn dock(
             if index + 1 < settings.dock.items.len() {
                 menu.item(list, "Move towards the end", false, Choice::DockMove(index, true))?;
             }
+            menu.item(list, "Another icon…", false, Choice::DockIcon(index))?;
+            if settings.dock.items.get(index).is_some_and(|item| settings.dock.icons.contains_key(item)) {
+                menu.item(list, "Its own icon again", false, Choice::DockPlain(index))?;
+            }
             menu.item(list, "Take out of the dock", false, Choice::DockRemove(index))?;
             menu.line()?;
         }
@@ -238,6 +286,8 @@ pub struct Now<'a> {
     pub outside: &'a Outside,
     /// The names of what is in the dock.
     pub items: Vec<String>,
+    /// The names of the person's own scenes.
+    pub scenes: Vec<String>,
     pub music: Music,
 }
 
@@ -247,7 +297,7 @@ pub struct Music {
     /// they are corrected.
     pub song: Option<(Option<Sync>, i32)>,
     /// The person's own mixes.
-    pub mine: Vec<(String, Mix)>,
+    pub mine: Vec<Saved>,
     pub away: bool,
 }
 
@@ -289,15 +339,38 @@ fn music_options(
     }
     menu.item(list, "Fill the screen", false, Choice::Music(Change::Full))?;
     menu.line()?;
+    let stages = Menu::new()?;
+    for start in Start::READY {
+        let on = options.on && options.piece().is_some_and(|piece| piece.from == *start);
+        stages.item(list, start.label(), on, Choice::Music(Change::Stage(*start)))?;
+    }
+    if options.stage.is_some() {
+        stages.line()?;
+        let label = if options.staged { "Player and lyrics instead" } else { "Show the last one again" };
+        stages.item(list, label, false, Choice::Music(Change::Staged))?;
+    }
+    if let Some(piece) = options.piece() {
+        pick(
+            list,
+            &stages,
+            "On the desktop",
+            StageShape::ALL,
+            piece.shape,
+            StageShape::label,
+            Change::Shape,
+        )?;
+    }
+    menu.group("Composition", stages)?;
     let themes = Menu::new()?;
     for preset in Preset::ALL {
-        let on = options.on && *mix == preset.mix();
+        let on = options.uses(&preset.mix(), None);
         themes.item(list, preset.label(), on, Choice::Music(Change::Preset(*preset)))?;
     }
     if !now.mine.is_empty() {
         themes.line()?;
-        for (index, (name, own)) in now.mine.iter().enumerate() {
-            themes.item(list, name, options.on && mix == own, Choice::Music(Change::Mine(index)))?;
+        for (index, own) in now.mine.iter().enumerate() {
+            let on = options.uses(&own.mix, own.stage.as_ref());
+            themes.item(list, &own.name, on, Choice::Music(Change::Mine(index)))?;
         }
     }
     themes.line()?;
@@ -401,16 +474,15 @@ fn taskbar(list: &mut Vec<Choice>, settings: &Settings, now: &Now) -> Result<Men
     }
     menu.line()?;
     let some = Menu::new()?;
-    for effect in Effect::ALL {
-        let label = if effect == Effect::Auto { "Standard" } else { effect.label() };
-        some.item(list, label, effect == settings.bar_effect, Choice::BarEffect(effect))?;
+    for look in BarLook::ALL {
+        some.item(list, look.label(), *look == settings.bar_look(), Choice::BarLook(*look))?;
     }
-    menu.group("Panel and dock are made of", some)?;
+    menu.group("Look of the panel", some)?;
     let some = Menu::new()?;
     for bar in SetupBar::ALL {
         some.item(list, bar.label(), bar == settings.setup_bar, Choice::SetupBar(bar))?;
     }
-    menu.group("When I choose a setup", some)?;
+    menu.group("When I use a scene", some)?;
     let some = Menu::new()?;
     for (switch, on) in Switch::ALL.into_iter().zip(now.outside.switches) {
         if let Some(on) = on {
@@ -437,11 +509,17 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, now: &Now) -> Option<Ch
         for setup in Setup::ALL {
             setups.item(list, setup.label(), setup.is_used(settings), Choice::Setup(setup))?;
         }
+        if !now.scenes.is_empty() {
+            setups.line()?;
+            for (index, name) in now.scenes.iter().enumerate() {
+                setups.item(list, name, false, Choice::Mine(index))?;
+            }
+        }
         if settings.before.is_some() {
             setups.line()?;
-            setups.item(list, "Back to my own setup", false, Choice::Undo)?;
+            setups.item(list, "Back to my own desktop", false, Choice::Undo)?;
         }
-        menu.group("Setups", setups)?;
+        menu.group("Scenes", setups)?;
         let wallpapers = Menu::new()?;
         let source = Source::read(&settings.wallpaper);
         wallpapers.item(list, "Your Windows wallpaper", source.is_none(), Choice::Wallpaper(None))?;
@@ -518,7 +596,17 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, now: &Now) -> Option<Ch
         for paint in Paint::ALL {
             notch.item(list, paint.label(), paint == settings.notch_paint, Choice::NotchPaint(paint))?;
         }
-        notch.item(list, "Glowing edge", settings.notch_glow, Choice::NotchGlow)?;
+        notch.item(list, "Coloured edge", settings.notch_glow, Choice::NotchGlow)?;
+        let layouts = Menu::new()?;
+        for layout in Layout::ALL {
+            layouts.item(
+                list,
+                layout.label(),
+                *layout == settings.notch_layout,
+                Choice::NotchLayout(*layout),
+            )?;
+        }
+        notch.group("While it is closed", layouts)?;
         let colors = Menu::new()?;
         for gradient in Gradient::ALL {
             let on = gradient == settings.notch_colors;
@@ -549,7 +637,13 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, now: &Now) -> Option<Ch
 }
 
 /// The menu of one widget.
-pub fn widget(owner: HWND, at: POINT, kind: Widget, settings: &Settings) -> Option<Choice> {
+pub fn widget(
+    owner: HWND,
+    at: POINT,
+    kind: Widget,
+    settings: &Settings,
+    outside: &Outside,
+) -> Option<Choice> {
     let mut list = Vec::new();
     let build = |list: &mut Vec<Choice>| -> Result<Menu> {
         let menu = Menu::new()?;
@@ -581,6 +675,24 @@ pub fn widget(owner: HWND, at: POINT, kind: Widget, settings: &Settings) -> Opti
             effects.item(list, effect.label(), own == Some(effect), choice)?;
         }
         menu.group("Material", effects)?;
+        let placed = settings.widgets.iter().find(|w| w.kind == kind);
+        let sizes = Menu::new()?;
+        let own = placed.and_then(|w| w.size);
+        sizes.item(list, "Like the others", own.is_none(), Choice::WidgetSize(kind, None))?;
+        sizes.line()?;
+        for size in WidgetSize::ALL {
+            sizes.item(list, size.label(), own == Some(size), Choice::WidgetSize(kind, Some(size)))?;
+        }
+        menu.group("Size", sizes)?;
+        if outside.screens.len() > 1 {
+            let some = Menu::new()?;
+            for (index, screen) in outside.screens.iter().enumerate() {
+                let number = (!screen.main).then(|| screen.number());
+                let on = placed.is_some_and(|w| w.screen == number);
+                some.item(list, &screen_name(index, screen), on, Choice::WidgetScreen(kind, number))?;
+            }
+            menu.group("Screen", some)?;
+        }
         menu.line()?;
         menu.item(list, "Lock all in place", settings.widgets_locked, Choice::Lock)?;
         menu.item(list, &format!("Remove {}", kind.label()), false, Choice::Widget(kind))?;

@@ -40,7 +40,7 @@ impl Stage<'_> {
     fn song_card(&self, area: Rect, touch: &mut Touch) -> Next {
         let (canvas, color) = (self.canvas, &self.design.theme.color);
         let card = Rect { h: 66.0, ..area };
-        canvas.fill(card, 12.0, color.surface);
+        canvas.fill(card, 0.0, color.surface);
         let Some(playing) = self.view.playing else {
             let text = "Play a song in any app. Then its lyrics can be put in time here.";
             canvas.text(card, text, Text::Body, color.text_secondary, Align::Center);
@@ -48,9 +48,14 @@ impl Stage<'_> {
         };
         let play = Rect::new(card.x + 14.0, card.y + 13.0, 40.0, 40.0);
         let state = touch.target(play, Action::PlayPause);
-        canvas.circle(play.x + 20.0, play.y + 20.0, 20.0, color.accent.mix(color.text, 0.08 * state.hover));
+        canvas.circle(
+            play.x + 20.0,
+            play.y + 20.0,
+            20.0,
+            color.text.mix(color.background, 0.12 * state.hover),
+        );
         let icon = if playing.playing { Icon::Pause } else { Icon::Play };
-        let ink = self.design.on_accent;
+        let ink = color.background;
         canvas.icon(icon, play.x + 20.0, play.y + 20.0, 18.0, ink, ink, IconStyle::Duotone);
         let x = play.right() + 16.0;
         let names = format!("{}  ·  {}", playing.track.title, playing.track.artist);
@@ -182,7 +187,7 @@ impl Stage<'_> {
         let (canvas, color) = (self.canvas, &self.design.theme.color);
         let (Some(playing), Words::Found(lyrics)) = (self.view.playing, self.view.words) else { return y };
         let card = Rect::new(area.x, y, area.w, 104.0);
-        canvas.fill(card, 12.0, color.surface);
+        canvas.fill(card, 0.0, color.surface);
         let now = playing.sung();
         let at = lyrics.line_at(now);
         for by in 0..3usize {
@@ -214,7 +219,7 @@ impl Stage<'_> {
         // The line that waits for its time, and one large button.
         let y = area.y;
         let card = Rect::new(area.x, y, area.w, 74.0);
-        canvas.fill(card, 12.0, color.surface);
+        canvas.fill(card, 0.0, color.surface);
         let row = sheet.rows().get(at);
         let about = format!("Line {} of {}", (at + 1).min(sheet.rows().len()), sheet.rows().len());
         let words = Rect::new(card.x + 18.0, card.y + 10.0, card.w - 200.0, 18.0);
@@ -225,7 +230,7 @@ impl Stage<'_> {
         let state = touch.target(tap, choice(Desk::Tap));
         let free = playing.is_some();
         let fill = if free { color.accent } else { color.surface_sunken };
-        canvas.fill(tap.inset(state.press), 12.0, fill.mix(color.text, 0.07 * state.hover));
+        canvas.fill(tap.inset(state.press), 3.0, fill.mix(color.text, 0.07 * state.hover));
         let ink = if free { self.design.on_accent } else { color.text_secondary };
         canvas.text(
             Rect { h: 30.0, y: tap.y + 4.0, ..tap },
@@ -239,8 +244,8 @@ impl Stage<'_> {
         // Tools.
         let y = card.bottom() + 10.0;
         let middle = y + 14.5;
-        self.sign(touch, (area.x + 14.0, middle), Icon::Undo, sheet.can_undo(), self.work(Desk::Undo));
-        self.sign(touch, (area.x + 44.0, middle), Icon::Redo, sheet.can_redo(), self.work(Desk::Redo));
+        self.round(touch, (area.x + 14.0, middle), Icon::Undo, sheet.can_undo(), self.work(Desk::Undo));
+        self.round(touch, (area.x + 44.0, middle), Icon::Redo, sheet.can_redo(), self.work(Desk::Redo));
         let mut x = area.x + 74.0;
         canvas.text(
             Rect::new(x, y, 52.0, 29.0),
@@ -281,7 +286,7 @@ impl Stage<'_> {
             let chosen = index == at;
             let state = touch.target(line, choice(Desk::Row(index)));
             let fill = if chosen { color.accent.fade(0.30) } else { color.text.fade(0.05 * state.hover) };
-            canvas.fill(line, 8.0, fill);
+            canvas.fill(line, 0.0, fill);
             if sung == Some(index) {
                 canvas.fill(
                     Rect::new(line.x + 2.0, line.y + 6.0, 3.0, line.h - 12.0),
@@ -321,7 +326,7 @@ impl Stage<'_> {
                     (Icon::Trash, true, Desk::Remove(index)),
                 ];
                 for (i, (icon, free, desk)) in signs.into_iter().enumerate() {
-                    self.sign(touch, (x + 27.0 * i as f32, y), icon, free, self.work(desk));
+                    self.round(touch, (x + 27.0 * i as f32, y), icon, free, self.work(desk));
                 }
                 self.tell_signs(touch, x, line, area);
             }
@@ -376,7 +381,7 @@ impl Stage<'_> {
         let w = canvas.measure(name, Text::Caption).ceil() + 18.0;
         let left = (px - w / 2.0).clamp(area.x, area.right() - w);
         let plate = Rect::new(left, line.y - 25.0, w, 22.0);
-        canvas.fill(plate, 6.0, color.text);
+        canvas.fill(plate, 0.0, color.text);
         canvas.text(plate, name, Text::Caption, color.background, Align::Center);
     }
 }

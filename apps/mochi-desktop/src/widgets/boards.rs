@@ -3,7 +3,6 @@
 use std::f32::consts::PI;
 
 use mochi_design::shape::{Path, Shape};
-use mochi_paint::Lettering;
 
 use super::more::PLACES;
 use super::*;
@@ -30,38 +29,40 @@ fn months(year: u16) -> [u16; 12] {
 
 impl Pen<'_> {
     pub(super) fn week(&self, now: &Now) {
-        let (left, width) = (self.card.x + 14.0, self.card.w - 28.0);
-        let head = Rect::new(left + 6.0, self.card.y + 16.0, width - 12.0, 22.0);
+        let (left, width) = (self.card.x + 18.0, self.card.w - 36.0);
+        let head = Rect::new(left, self.card.y + 16.0, width, 22.0);
         self.canvas.text(head, &now.month_name, Text::Heading, self.ink, Align::Left);
         self.canvas.text(head, &now.time, Text::Heading, self.quiet, Align::Right);
+        let line = self.card.y + 58.0;
+        self.canvas.fill(Rect::new(left, line, width, 1.0), 0.0, self.ink.fade(0.3));
         let column = width / 7.0;
-        let (one, two) = self.pair();
+        let number = Lettering { font: self.face(), size: 32.0, weight: 300, narrow: true, spacing: 0.0 };
         for (index, (weekday, day, today)) in now.week().into_iter().enumerate() {
-            let cell = Rect::new(left + column * index as f32 + 2.0, self.card.y + 54.0, column - 4.0, 84.0);
-            let mut ink = self.ink;
+            let x = left + column * index as f32;
             if today {
-                let stops = [(0.0, one), (1.0, two)];
-                self.canvas.gradient(cell, 14.0, &stops, (cell.x, cell.y), (cell.right(), cell.bottom()));
-                // Whatever is more readable on both ends of the gradient.
-                let least = |ink: Color| ink.contrast(one).min(ink.contrast(two));
-                let (light, dark) = (Color::WHITE, Color::rgb(24, 28, 42));
-                ink = if least(light) >= least(dark) { light } else { dark };
-            } else {
-                self.canvas.fill(cell, 14.0, self.ink.fade(0.06));
+                let mark = Rect::new(x, line - 2.0, column - 8.0, 5.0);
+                self.canvas.fill(mark, 0.0, self.pair().0);
             }
             let name: String = now.days[weekday].chars().take(2).collect();
-            let above = Rect { y: cell.y + 14.0, h: 18.0, ..cell };
-            self.canvas.text(above, &name, Text::Caption, ink, Align::Center);
-            let number = Rect { y: cell.y + 40.0, h: 24.0, ..cell };
-            self.canvas.text(number, &day.to_string(), Text::Heading, ink, Align::Center);
+            let above = Rect::new(x, line + 12.0, column, 18.0);
+            let ink = if today { self.ink } else { self.quiet };
+            self.canvas.text(above, &name, Text::Caption, ink, Align::Left);
+            let how = Lettering { weight: if today { 700 } else { 300 }, ..number };
+            self.sign(&day.to_string(), &how, (x, line + 54.0), Align::Left, ink);
         }
     }
 
     pub(super) fn month(&self, now: &Now) {
         let (left, width) = (self.card.x + 18.0, self.card.w - 36.0);
-        let head = Rect::new(left + 8.0, self.card.y + 18.0, width - 16.0, 30.0);
-        self.canvas.text(head, &now.month_name, Text::Title, self.ink, Align::Left);
-        self.canvas.text(head, &now.year.to_string(), Text::Title, self.quiet, Align::Right);
+        // The month is the headline.
+        let bold = Lettering { font: self.face(), size: 38.0, weight: 700, narrow: false, spacing: -1.0 };
+        let size = self.fitting(&now.month_name, bold, width - 80.0);
+        let at = (left + 6.0, self.card.y + 32.0);
+        self.sign(&now.month_name, &Lettering { size, ..bold }, at, Align::Left, self.ink);
+        let head = Rect::new(left, self.card.y + 24.0, width - 8.0, 20.0);
+        self.canvas.text(head, &now.year.to_string(), Text::Label, self.quiet, Align::Right);
+        let rule = Rect::new(left + 6.0, self.card.y + 82.0, width - 14.0, 1.0);
+        self.canvas.fill(rule, 0.0, self.ink.fade(0.3));
         let lines = (now.blanks() + now.days_in_month()).div_ceil(7);
         let (column, top) = (width / 7.0, self.card.y + 88.0);
         let row = (self.card.bottom() - 14.0 - top) / f32::from(lines);
@@ -76,7 +77,7 @@ impl Pen<'_> {
             let rect = cell(at % 7, top + row * f32::from(at / 7), row);
             if day == now.day {
                 let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-                self.canvas.circle(x, y, 16.0, self.accent());
+                self.canvas.fill(Rect::new(x - 15.0, y - 14.0, 30.0, 28.0), 0.0, self.accent());
             }
             let weekend = (at + now.first_day) % 7 >= 5;
             let color = match (day == now.day, weekend) {
@@ -91,7 +92,7 @@ impl Pen<'_> {
     /// One dot for each day, one row for each month.
     pub(super) fn year_dots(&self, now: &Now) {
         let months = months(now.year);
-        let (one, two) = self.pair();
+        let (one, _) = self.pair();
         let (left, top) = (self.card.x + 20.0, self.card.y + 18.0);
         let (step, row) = ((self.card.w - 40.0) / 30.0, 8.6);
         for (index, days) in months.into_iter().enumerate() {
@@ -100,10 +101,10 @@ impl Pen<'_> {
                 let at = (left + step * f32::from(day - 1), top + row * index as f32);
                 let over = (month, day) < (now.month, now.day);
                 if (month, day) == (now.month, now.day) {
-                    self.canvas.circle(at.0, at.1, 4.6, two);
+                    self.canvas.fill(Rect::new(at.0 - 4.0, at.1 - 4.0, 8.0, 8.0), 0.0, one);
                 } else {
-                    let color = if over { one } else { self.ink.fade(0.20) };
-                    self.canvas.circle(at.0, at.1, 2.5, color);
+                    let color = self.ink.fade(if over { 0.85 } else { 0.22 });
+                    self.canvas.fill(Rect::new(at.0 - 2.2, at.1 - 2.2, 4.4, 4.4), 0.0, color);
                 }
             }
         }
@@ -121,7 +122,7 @@ impl Pen<'_> {
         let (x, left) = (self.middle().0, self.card.x + 18.0);
         let width = self.card.w - 36.0;
         let (hour, minute) = now.parts();
-        let thin = Lettering { font: "Bahnschrift", size: 66.0, weight: 350, narrow: true, spacing: 1.0 };
+        let thin = Lettering { font: self.face(), size: 66.0, weight: 350, narrow: true, spacing: 1.0 };
         self.sign(&format!("{hour}:{minute}"), &thin, (x, self.card.y + 56.0), Align::Center, self.ink);
         let line = |y: f32, text: &str, style, color, align| {
             self.canvas.text(Rect::new(left, self.card.y + y, width, 20.0), text, style, color, align);
@@ -138,7 +139,7 @@ impl Pen<'_> {
                 self.sky(sky.sky, sky.night, left + 26.0, self.card.y + 190.0, 44.0);
                 let place = (left + 60.0, self.card.y + 188.0);
                 let how =
-                    Lettering { font: "Bahnschrift", size: 32.0, weight: 400, narrow: true, spacing: 0.0 };
+                    Lettering { font: self.face(), size: 32.0, weight: 400, narrow: true, spacing: 0.0 };
                 self.sign(&format!("{:.0}°", sky.now), &how, place, Align::Left, self.ink);
                 line(218.0, sky.sky.label(), Text::Caption, self.quiet, Align::Center);
             }
@@ -149,24 +150,20 @@ impl Pen<'_> {
             }
         }
         rule(252.0);
-        let (one, two) = self.pair();
+        let (one, _) = self.pair();
         let mut rows = vec![("CPU", view.load.cpu), ("Memory", view.load.memory), ("Disk", view.load.disk)];
         rows.extend(view.battery.map(|battery| ("Battery", f32::from(battery.percent) / 100.0)));
         for (index, (name, part)) in rows.into_iter().enumerate() {
             let y = 272.0 + 54.0 * index as f32;
             line(y, name, Text::Label, self.ink, Align::Left);
             line(y, &format!("{:.0}%", part * 100.0), Text::Label, self.quiet, Align::Right);
-            let bar = Rect::new(left, self.card.y + y + 25.0, width, 7.0);
-            self.canvas.fill(bar, 3.5, self.ink.fade(0.13));
-            let full = Rect { w: (width * part.clamp(0.0, 1.0)).max(7.0), ..bar };
-            let stops = [(0.0, one), (1.0, two)];
-            self.canvas.gradient(full, 3.5, &stops, (bar.x, 0.0), (bar.right(), 0.0));
+            self.bar(Rect::new(left, self.card.y + y + 25.0, width, 7.0), part, one);
         }
     }
 
     /// Hexagons that fill up.
     pub(super) fn hive(&self, view: &View) {
-        let (one, two) = self.pair();
+        let (one, _) = self.pair();
         let mut cells = vec![("CPU", view.load.cpu), ("Memory", view.load.memory), ("Disk", view.load.disk)];
         cells.extend(view.battery.map(|battery| ("Battery", f32::from(battery.percent) / 100.0)));
         let r = 44.0;
@@ -178,14 +175,13 @@ impl Pen<'_> {
             let shape = Shape::Path(hexagon(x, y, r));
             self.canvas.fill_shape(&shape, self.ink.fade(0.09));
             let top = y + r - r * 2.0 * part.clamp(0.0, 1.0);
-            let stops = [(0.0, one.fade(0.75)), (1.0, two.fade(0.75))];
             self.canvas.clipped(Rect::new(x - r, top, r * 2.0, y + r - top), || {
-                self.canvas.gradient_shape(&shape, &stops, (x, y - r), (x, y + r));
+                self.canvas.fill_shape(&shape, one.fade(0.8));
             });
-            self.canvas.stroke_shape(&shape, 2.0, one.mix(two, 0.5));
+            self.canvas.stroke_shape(&shape, 1.4, self.ink.fade(0.7));
             // The level moves behind the words, so they get a plate of their own.
             let plate = Rect::new(x - 27.0, y - 19.0, 54.0, 38.0);
-            self.canvas.fill(plate, 11.0, self.design.theme.color.surface_raised.fade(0.88));
+            self.canvas.fill(plate, 0.0, self.design.theme.color.surface_raised.fade(0.88));
             let number = Rect { y: y - 18.0, h: 20.0, ..plate };
             self.canvas.text(number, &format!("{:.0}%", part * 100.0), Text::Label, self.ink, Align::Center);
             let below = Rect { y, h: 17.0, ..plate };
@@ -226,17 +222,16 @@ impl Pen<'_> {
     /// Half a circle of bars over the time.
     pub(super) fn arch(&self, view: &View) -> Next {
         let (x, y) = (self.middle().0, self.card.bottom() - 34.0);
-        let (one, two) = self.pair();
+        let (one, _) = self.pair();
         for (index, band) in view.bands.iter().enumerate() {
             let part = index as f32 / (BANDS - 1) as f32;
             let angle = PI * (1.0 - part);
             let (dx, dy) = (angle.cos(), -angle.sin());
             let (from, to) = (62.0, 64.0 + 34.0 * band);
-            let color = one.mix(two, part);
-            self.canvas.line((x + dx * from, y + dy * from), (x + dx * to, y + dy * to), 3.4, color);
+            self.canvas.line((x + dx * from, y + dy * from), (x + dx * to, y + dy * to), 2.4, one);
         }
         let (hour, minute) = view.now.parts();
-        let how = Lettering { font: "Bahnschrift", size: 38.0, weight: 400, narrow: true, spacing: 0.5 };
+        let how = Lettering { font: self.face(), size: 38.0, weight: 400, narrow: true, spacing: 0.5 };
         self.sign(&format!("{hour}:{minute}"), &how, (x, y - 22.0), Align::Center, self.ink);
         let below = Rect::new(self.card.x + 16.0, y + 4.0, self.card.w - 32.0, 20.0);
         self.canvas.text(below, &view.now.date, Text::Caption, self.quiet, Align::Center);
@@ -255,16 +250,13 @@ impl Pen<'_> {
                 40.0,
             );
             let state = touch.target(place, Action::Open(index));
-            let (one, two) = self.pair();
-            let how =
-                Lettering { font: "Segoe UI Light", size: 21.0, weight: 300, narrow: false, spacing: 1.5 };
+            let (one, _) = self.pair();
+            let how = Lettering { font: self.face(), size: 22.0, weight: 400, narrow: true, spacing: 0.4 };
             let middle = place.y + place.h / 2.0 - 2.0;
             let color = if state.hover > 0.0 { one } else { self.ink };
-            let words = self.sign(&name.to_lowercase(), &how, (place.x + 8.0, middle), Align::Left, color);
-            let w = if state.hover > 0.0 { words.w } else { 18.0 };
-            let line = Rect::new(words.x, place.bottom() - 4.0, w, 2.0);
-            let stops = [(0.0, one), (1.0, two)];
-            self.canvas.gradient(line, 1.0, &stops, (line.x, 0.0), (line.right(), 0.0));
+            let words = self.sign(name, &how, (place.x + 8.0, middle), Align::Left, color);
+            let line = Rect::new(words.x, place.bottom() - 4.0, words.w, 1.0 + state.hover);
+            self.canvas.fill(line, 0.0, color.fade(0.4 + 0.6 * state.hover));
         }
     }
 }

@@ -2,9 +2,6 @@
 
 use std::f32::consts::TAU;
 
-use mochi_design::shape::{Path, Point, Shape};
-use mochi_paint::Lettering;
-
 use super::*;
 
 /// Digits made of dots, five wide and seven high. Each row is five bits.
@@ -65,34 +62,41 @@ impl Pen<'_> {
         (self.strong(self.accent()), self.strong(self.design.theme.color.companion))
     }
 
-    /// A part of a ring that runs from one colour of the theme to the other.
-    pub(super) fn arc(&self, (x, y): (f32, f32), radius: f32, width: f32, part: f32, colors: (Color, Color)) {
-        self.canvas.ring(x, y, radius, width, 1.0, self.ink.fade(0.12));
+    /// A thin ring that fills up.
+    pub(super) fn arc(&self, (x, y): (f32, f32), radius: f32, width: f32, part: f32, color: Color) {
+        self.canvas.ring(x, y, radius, 1.2, 1.0, self.ink.fade(0.22));
         let part = part.clamp(0.0, 1.0);
         if part > 0.004 {
-            let arc = Path::arc(Point(x, y), radius, radius, -90.0, 359.9 * part);
-            let stops = [(0.0, colors.0), (1.0, colors.1)];
-            let (from, to) = ((x + radius, y - radius), (x - radius, y + radius));
-            self.canvas.gradient_stroke(&Shape::Path(arc), width, &stops, from, to);
+            self.canvas.ring(x, y, radius, width, part, color);
         }
     }
 
-    /// Tall thin numbers, with the weekday written across them.
+    /// Tall thin numbers, and the day in small capitals.
     pub(super) fn slim(&self, now: &Now) {
-        let (x, y) = self.middle();
-        let thin = Lettering { font: "Bahnschrift", size: 124.0, weight: 300, narrow: true, spacing: 1.0 };
+        let left = self.card.x + 20.0;
+        let thin = Lettering { font: self.face(), size: 126.0, weight: 300, narrow: true, spacing: 0.0 };
         let (hour, minute) = now.parts();
-        self.sign(&format!("{hour}:{minute}"), &thin, (x, y - 6.0), Align::Center, self.ink);
-        let pen = Lettering { font: "Segoe Script", size: 30.0, weight: 400, narrow: false, spacing: 0.0 };
-        let name = weekday(now);
-        let size = self.fitting(name, pen, self.card.w - 40.0);
-        let below = (x + 12.0, self.card.bottom() - 28.0);
-        self.sign(name, &Lettering { size, ..pen }, below, Align::Center, self.pair().0);
+        let text = format!("{hour}:{minute}");
+        let size = self.fitting(&text, thin, self.card.w - 40.0);
+        let place = (left - 4.0, self.card.y + 66.0);
+        self.sign(&text, &Lettering { size, ..thin }, place, Align::Left, self.ink);
+        self.capitals(
+            &format!("{} {} {}", weekday(now), now.day, now.month_name),
+            left,
+            self.card.bottom() - 21.0,
+        );
+    }
+
+    /// A line of small, wide capitals.
+    pub(super) fn capitals(&self, text: &str, x: f32, y: f32) {
+        let how = Lettering { font: self.face(), size: 13.0, weight: 500, narrow: false, spacing: 1.6 };
+        let size = self.fitting(&text.to_uppercase(), how, self.card.right() - x - 14.0);
+        self.sign(&text.to_uppercase(), &Lettering { size, ..how }, (x, y), Align::Left, self.quiet);
     }
 
     /// The number of the day, very large and pale, behind its name.
     pub(super) fn big_day(&self, now: &Now) {
-        let heavy = Lettering { font: "Bahnschrift", size: 168.0, weight: 700, narrow: false, spacing: -6.0 };
+        let heavy = Lettering { font: self.face(), size: 168.0, weight: 700, narrow: false, spacing: -6.0 };
         let (_, y) = self.middle();
         self.canvas.clipped(self.card, || {
             let place = (self.card.right() - 16.0, y - 4.0);
@@ -100,7 +104,7 @@ impl Pen<'_> {
         });
         let left = self.card.x + 22.0;
         let name = weekday(now).to_uppercase();
-        let letters = Lettering { font: "Bahnschrift", size: 38.0, weight: 600, narrow: false, spacing: 1.0 };
+        let letters = Lettering { font: self.face(), size: 38.0, weight: 600, narrow: false, spacing: 1.0 };
         let size = self.fitting(&name, letters, self.card.w - 44.0);
         let line = Lettering { size, ..letters };
         self.sign(&name, &line, (left, y - 20.0), Align::Left, self.ink);
@@ -122,29 +126,29 @@ impl Pen<'_> {
         let (one, two) = self.pair();
         let (hour, minute) = hands(now);
         let day = (f32::from(now.hour) + minute) / 24.0;
-        self.arc(at, 63.0, 8.0, minute, (one, two));
-        self.arc(at, 50.0, 8.0, hour, (two, one));
-        self.arc(at, 37.0, 8.0, day, (one.mix(two, 0.5), one));
+        self.arc(at, 64.0, 4.0, minute, one);
+        self.arc(at, 53.0, 4.0, hour, self.ink);
+        self.arc(at, 42.0, 4.0, day, two);
         let (hour, minute) = now.parts();
-        let text = Lettering { font: "Bahnschrift", size: 21.0, weight: 600, narrow: false, spacing: 0.0 };
+        let text = Lettering { font: self.face(), size: 24.0, weight: 400, narrow: true, spacing: 0.0 };
         self.sign(&format!("{hour}:{minute}"), &text, at, Align::Center, self.ink);
     }
 
     /// Sixty fine lines. Those that are over have the colours of the theme.
     pub(super) fn ticks(&self, now: &Now) {
         let (x, y) = self.middle();
-        let (one, two) = self.pair();
+        let (one, _) = self.pair();
         for tick in 0..60u16 {
             let angle = f32::from(tick) * TAU / 60.0;
             let (dx, dy) = (angle.sin(), -angle.cos());
             let (from, to) = (if tick % 5 == 0 { 54.0 } else { 59.0 }, 67.0);
             let over = tick <= now.minute;
-            let color = if over { one.mix(two, f32::from(tick) / 60.0) } else { self.ink.fade(0.20) };
-            let width = if over { 2.6 } else { 1.6 };
+            let color = if tick == now.minute { one } else { self.ink.fade(if over { 0.9 } else { 0.25 }) };
+            let width = if tick == now.minute { 3.0 } else { 1.3 };
             self.canvas.line((x + dx * from, y + dy * from), (x + dx * to, y + dy * to), width, color);
         }
         let (hour, minute) = now.parts();
-        let text = Lettering { font: "Bahnschrift", size: 31.0, weight: 400, narrow: true, spacing: 0.5 };
+        let text = Lettering { font: self.face(), size: 31.0, weight: 400, narrow: true, spacing: 0.5 };
         self.sign(&format!("{hour}:{minute}"), &text, (x, y - 6.0), Align::Center, self.ink);
         let below = Rect::new(x - 40.0, y + 12.0, 80.0, 18.0);
         let name: String = weekday(now).chars().take(3).collect();
@@ -162,20 +166,12 @@ impl Pen<'_> {
         let board =
             if dark { panel.mix(Color::WHITE, 0.13) } else { panel.mix(Color::rgb(32, 38, 56), 0.90) };
         let ink = Color::WHITE.readable_on(&[board], 7.0);
-        let how = Lettering { font: "Bahnschrift", size: 98.0, weight: 700, narrow: true, spacing: 0.0 };
+        let how = Lettering { font: self.face(), size: 98.0, weight: 700, narrow: true, spacing: 0.0 };
         for (text, left) in [(hour, x - w - 5.0), (minute, x + 5.0)] {
             let card = Rect::new(left, y - h / 2.0, w, h);
-            self.canvas.fill(card, 14.0, board);
-            let light = [(0.0, Color::WHITE.fade(0.14)), (1.0, Color::WHITE.fade(0.02))];
-            let upper = Rect { h: h / 2.0, ..card };
-            self.canvas.clipped(upper, || {
-                self.canvas.gradient(card, 14.0, &light, (0.0, upper.y), (0.0, upper.bottom()));
-            });
+            self.canvas.fill(card, 4.0, board);
             self.sign(&text, &how, (left + w / 2.0, y + 2.0), Align::Center, ink);
-            self.canvas.fill(Rect::new(left, y - 1.2, w, 2.4), 0.0, board.mix(Color::BLACK, 0.55));
-            for side in [left, left + w - 5.0] {
-                self.canvas.fill(Rect::new(side, y - 8.0, 5.0, 16.0), 2.0, board.mix(Color::BLACK, 0.45));
-            }
+            self.canvas.fill(Rect::new(left, y - 0.8, w, 1.6), 0.0, board.mix(Color::BLACK, 0.6));
         }
     }
 
@@ -183,7 +179,7 @@ impl Pen<'_> {
     pub(super) fn dots(&self, now: &Now) {
         let (hour, minute) = now.parts();
         let text: Vec<char> = format!("{hour:0>2}:{minute}").chars().collect();
-        let (one, two) = self.pair();
+        let (one, _) = self.pair();
         let columns = text.iter().map(|c| if *c == ':' { 2 } else { 6 }).sum::<usize>() - 1;
         let step = ((self.card.w - 36.0) / columns as f32).min(13.0);
         let (x, y) = self.middle();
@@ -200,11 +196,7 @@ impl Pen<'_> {
                         continue;
                     }
                     let place = (left + step * (column + dx) as f32, top + step * dy as f32);
-                    let color = if lit {
-                        one.mix(two, (column + dx) as f32 / columns as f32)
-                    } else {
-                        self.ink.fade(0.09)
-                    };
+                    let color = if lit { one } else { self.ink.fade(0.12) };
                     self.canvas.circle(place.0, place.1, step * 0.38, color);
                 }
             }
@@ -223,39 +215,33 @@ impl Pen<'_> {
         let size = self.fitting(&name, wide, most);
         let line = Lettering { size, spacing: 12.0 * size / wide.size, ..wide };
         self.sign(&name, &line, (x, y - 28.0), Align::Center, self.ink);
-        let (one, two) = self.pair();
-        let rule = Rect::new(x - 70.0, y + 1.0, 140.0, 1.6);
-        let stops = [(0.0, one.fade(0.0)), (0.3, one), (0.7, two), (1.0, two.fade(0.0))];
-        self.canvas.gradient(rule, 0.8, &stops, (rule.x, 0.0), (rule.right(), 0.0));
+        self.canvas.fill(Rect::new(x - 14.0, y + 1.0, 28.0, 2.0), 0.0, self.pair().0);
         let below = format!("{}   ·   {} {}", now.time, now.day, now.month_name);
         let small = Lettering { font: "Segoe UI", size: 16.0, weight: 400, narrow: false, spacing: 2.5 };
         let size = self.fitting(&below, small, most);
         self.sign(&below, &Lettering { size, ..small }, (x, y + 30.0), Align::Center, self.quiet);
     }
 
-    /// Round, heavy numbers filled with a gradient.
+    /// Heavy numbers: the hour in one colour, the minutes in the other.
     pub(super) fn colour(&self, now: &Now) {
-        let (x, y) = self.middle();
         let (one, two) = self.pair();
         let (hour, minute) = now.parts();
-        let how = Lettering { font: "Segoe UI Black", size: 92.0, weight: 900, narrow: false, spacing: -3.0 };
-        let text = format!("{hour}:{minute}");
-        let size = self.fitting(&text, how, self.card.w - 36.0);
-        if let Some(block) = self.canvas.try_make(|| self.res.letters(&text, &Lettering { size, ..how })) {
-            let (left, top) = (x - block.width / 2.0, y - 16.0 - block.height / 2.0);
-            let stops = [(0.0, one), (0.55, two), (1.0, one.mix(two, 0.4))];
-            let to = (left + block.width, top + block.height);
-            self.canvas.gradient_block(&block, left, top, &stops, (left, top), to);
-        }
-        let below = Rect::new(self.card.x + 16.0, self.card.bottom() - 40.0, self.card.w - 32.0, 22.0);
-        self.canvas.text(below, &now.date, Text::Label, self.quiet, Align::Center);
+        let how =
+            Lettering { font: "Segoe UI Black", size: 104.0, weight: 900, narrow: false, spacing: -5.0 };
+        let left = self.card.x + 16.0;
+        let size = self.fitting(&format!("{hour}{minute}"), how, self.card.w - 34.0);
+        let how = Lettering { size, ..how };
+        let y = self.card.y + 64.0;
+        let first = self.sign(&hour, &how, (left, y), Align::Left, one);
+        self.sign(&minute, &how, (first.right() - 2.0, y), Align::Left, two);
+        self.capitals(&now.date, left + 4.0, self.card.bottom() - 23.0);
     }
 
     /// Hours above minutes, as large as the card allows.
     pub(super) fn stack(&self, now: &Now) {
         let (x, _) = self.middle();
         let (hour, minute) = now.parts();
-        let how = Lettering { font: "Bahnschrift", size: 124.0, weight: 700, narrow: false, spacing: -4.0 };
+        let how = Lettering { font: self.face(), size: 124.0, weight: 700, narrow: false, spacing: -4.0 };
         let (one, _) = self.pair();
         self.sign(&format!("{hour:0>2}"), &how, (x, self.card.y + 86.0), Align::Center, self.ink);
         self.sign(&minute, &how, (x, self.card.y + 190.0), Align::Center, one);
@@ -283,13 +269,11 @@ impl Pen<'_> {
             let (from, to) = (at(f32::from(quarter) / 4.0, 66.0), at(f32::from(quarter) / 4.0, 70.0));
             self.canvas.line(from, to, 2.0, self.ink.fade(0.6));
         }
-        self.canvas.light(x, y, 24.0, one.fade(0.45));
         self.canvas.circle(x, y, 8.0, one);
         let (hx, hy) = at(hour, 36.0);
         self.canvas.circle(hx, hy, 10.0, self.ink);
         let (mx, my) = at(minute, 61.0);
         self.canvas.circle(mx, my, 7.0, two);
-        self.canvas.circle(mx + 1.8, my - 1.8, 2.2, Color::WHITE.fade(0.6));
     }
 }
 

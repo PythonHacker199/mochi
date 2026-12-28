@@ -17,6 +17,8 @@ pub enum Skin {
     /// A soft card in the colours of the theme.
     #[default]
     Card,
+    /// A flat field with a heavy rule on top, like a part of a printed page.
+    Page,
     /// Dark glass with a bright edge.
     Glass,
     /// No panel at all, only white content with a shadow.
@@ -34,23 +36,29 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Skin {
-    pub const ALL: [Self; 6] = [Self::Card, Self::Glass, Self::Bare, Self::Neon, Self::Paper, Self::Terminal];
+    pub const ALL: [Self; 7] =
+        [Self::Card, Self::Page, Self::Glass, Self::Bare, Self::Neon, Self::Paper, Self::Terminal];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Card => "Soft card",
+            Self::Card => "Plain",
+            Self::Page => "Editorial",
             Self::Glass => "Glass",
-            Self::Bare => "No panel",
-            Self::Neon => "Neon",
+            Self::Bare => "Borderless",
+            Self::Neon => "Sign",
             Self::Paper => "Paper",
-            Self::Terminal => "Terminal",
+            Self::Terminal => "Instrument",
         }
     }
 
     /// The colours and font for this look, on top of the chosen theme.
     pub fn design(self, base: &Design) -> Design {
-        if self == Self::Card {
-            return base.clone();
+        if matches!(self, Self::Card | Self::Page) {
+            let mut design = base.clone();
+            if self == Self::Page {
+                design.corners = 0.0;
+            }
+            return design;
         }
         let mut design = base.clone();
         // The other looks do not change between light and dark themes.
@@ -105,7 +113,7 @@ impl Skin {
             (Effect::Auto, Self::Card | Self::Neon) => Effect::Acrylic,
             (Effect::Auto, Self::Glass) => Effect::Glass,
             (Effect::Auto, Self::Bare) => Effect::Clear,
-            (Effect::Auto, Self::Paper | Self::Terminal) => Effect::Opaque,
+            (Effect::Auto, Self::Page | Self::Paper | Self::Terminal) => Effect::Opaque,
             (chosen, _) => chosen,
         }
     }
@@ -114,8 +122,8 @@ impl Skin {
     pub fn halo(self, effect: Effect, design: &Design) -> Option<(Color, f32)> {
         let accent = design.theme.color.accent;
         match self {
-            Self::Neon => Some((accent.fade(0.85), 5.0)),
-            Self::Terminal => Some((accent.fade(0.55), 3.0)),
+            // Like the tube of a sign: light close around the line, and not a fog.
+            Self::Neon => Some((accent.fade(0.45), 3.0)),
             // Without a panel the text brings its own contrast.
             _ if self.material(effect) == Effect::Clear => {
                 let white = design.theme.color.text.luminance() > 0.5;
@@ -146,21 +154,21 @@ impl Skin {
             canvas.shadow(card, radius, Elevation::Resting, color.shadow);
         }
         // Opaque means opaque, whatever the look would do by itself.
-        let alpha = if effect == Effect::Opaque { 1.0 } else { style.fill.opacity() };
+        let alpha = if effect == Effect::Opaque || self == Self::Page { 1.0 } else { style.fill.opacity() };
         material.panel(canvas, behind, card, radius, color.surface_raised, color.text, alpha);
         match self {
             Self::Card | Self::Bare | Self::Glass if material == Effect::Opaque => {
                 canvas.outline(card, radius, style.border_width, style.border);
             }
             Self::Card | Self::Bare | Self::Glass => {}
+            Self::Page => canvas.fill(Rect { h: 5.0, ..card }, 0.0, color.text),
+            // The margin line of a notebook.
             Self::Paper => {
-                let (w, h) = (58.0, 15.0);
-                let x = card.x + card.w / 2.0;
-                let tape = Rect::new(x - w / 2.0, card.y - 8.0, w, h);
-                canvas.turned(x, card.y, -0.03, || canvas.fill(tape, 1.5, color.accent.fade(0.55)));
+                let line = Rect::new(card.x + 9.0, card.y, 1.0, card.h);
+                canvas.fill(line, 0.0, color.accent.fade(0.55));
             }
             Self::Neon => {
-                canvas.halo(color.accent, 4.5, || canvas.outline(card, radius, 1.6, color.accent));
+                canvas.outline(card, radius, 1.6, color.accent);
             }
             Self::Terminal => canvas.outline(card, radius, 1.0, color.accent.fade(0.55)),
         }
@@ -183,7 +191,7 @@ mod tests {
                 let c = &design.theme.color;
                 assert!(c.text.contrast(c.surface_raised) >= TEXT_RATIO, "{theme:?} {skin:?}");
                 assert!(c.text.contrast(c.accent) > 0.0 && design.on_accent.contrast(c.accent) >= TEXT_RATIO);
-                if skin != Skin::Card {
+                if !matches!(skin, Skin::Card | Skin::Page) {
                     assert!(c.accent.contrast(c.surface_raised) >= GRAPHIC_RATIO - 0.3, "{theme:?} {skin:?}");
                 }
             }

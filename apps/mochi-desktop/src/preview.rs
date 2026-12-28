@@ -2,7 +2,6 @@
 //! PNG files.
 
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use mochi_design::icons::Icon;
@@ -12,6 +11,7 @@ use mochi_design::tokens::Text;
 use mochi_design::{Color, Preferences, ThemeId};
 use mochi_music::{Lyrics, Style, Sync, Track};
 use mochi_paint::{Align, Canvas, PngWriter, Rect, Resources};
+use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use windows::core::Result;
 
 use crate::apps::Pixels;
@@ -20,27 +20,35 @@ use crate::colors::Gradient;
 use crate::dock::{self, Dock};
 use crate::effects::Effect;
 use crate::facts::{Battery, Focus, Load, Now};
-use crate::layout::Outside;
+use crate::history::{History, Thing};
+use crate::layout::{Outside, Screen};
 use crate::media::{Bell, Playing, Words};
 use crate::menu::Music;
 use crate::mixer::{App, Volume};
-use crate::notch::{self, Form, Mode, Notch, Notice, Paint, Tab};
+use crate::notch::{self, Form, Layout, Mode, Notch, Notice, Paint, Tab};
 use crate::pc::{CityTime, Drive, PAST, Pc};
 use crate::pocket::Pocket;
 use crate::scenes::{Painter, Scene as Wallpaper};
 use crate::settings::{Own, Settings, Task, TaskbarMode};
-use crate::setups::Setup;
+use crate::setups::{SceneFile, Setup};
 use crate::skins::Skin;
-use crate::sound::{BANDS, Bands};
+use crate::sound::{BANDS, Bands, Heard, PAST as PAST_ROWS, WAVE};
+use crate::studio::designer::{Layer as DeskLayer, Subject};
+use crate::studio::easel::{Source, Stroke};
 use crate::studio::music::Part;
+use crate::studio::options::Section;
 use crate::studio::{self, Page, Stage, Studio};
-use crate::taskbar;
+use crate::taskbar::{self, BarLook};
+use crate::touch::Action;
 use crate::touch::Touch;
+use crate::verse::piece::{Format, Kind as PieceKind, Layer, Light, Piece, Scheme, Start, Stuff};
 use crate::verse::players::Keep as Player;
+use crate::verse::stage::{Play, Props};
 use crate::verse::words::Words as Lines;
+use crate::verse::words::chance;
 use crate::verse::{self, Form as PlayerForm, Look, Mix, Preset, Visual, desk};
 use crate::weather::{Day, Forecast, Report, Sky};
-use crate::widgets::{self, Keep, Panel, Widget};
+use crate::widgets::{self, Group, Keep, Panel, Widget};
 
 const SCREEN: (f32, f32) = (1536.0, 960.0);
 /// Written for this preview.
@@ -148,6 +156,12 @@ impl Sample {
             ],
             memory: (9_300 << 20, 16_100 << 20),
             on_for: 183_900,
+            held: line(0.07, 0.7),
+            graphics: line(0.23, 0.8),
+            read: line(0.61, 38_000_000.0),
+            written: line(0.37, 9_000_000.0),
+            heat: Some(47.0),
+            every: 2.0,
             processor: "Sample Core 12".into(),
             windows: "Windows 11 25H2".into(),
         };
@@ -300,7 +314,7 @@ fn some_for(theme: ThemeId) -> [Widget; 8] {
 }
 
 /// The pages of the notch, its messages, shapes and colours.
-fn write_pages(folder: &Path, png: &PngWriter, res: &Resources, sample: &Sample) -> Result<()> {
+fn write_pages(folder: &Path, png: &Sheets, res: &Resources, sample: &Sample) -> Result<()> {
     let design = Preferences::default().resolve(true);
     let mut scenes = Vec::new();
     let texts = Settings { notch_texts: true, ..Default::default() };
@@ -342,7 +356,7 @@ fn write_pages(folder: &Path, png: &PngWriter, res: &Resources, sample: &Sample)
 }
 
 /// The four materials, over a light and a dark wallpaper.
-fn write_effects(folder: &Path, png: &PngWriter, res: &Resources, sample: &Sample) -> Result<()> {
+fn write_effects(folder: &Path, png: &Sheets, res: &Resources, sample: &Sample) -> Result<()> {
     let (w, h) = (540.0, 560.0);
     png.write(res, ((w * 4.0) as u32, (h * 2.0) as u32), 1.0, &folder.join("effects.png"), |target| {
         let design = Preferences::default().resolve(true);
@@ -379,10 +393,12 @@ fn write_effects(folder: &Path, png: &PngWriter, res: &Resources, sample: &Sampl
                     });
                 }
                 let top = h - 60.0;
-                at(0.0, top - taskbar::ABOVE, &|| {
-                    let bar = Rect::new(0.0, taskbar::ABOVE, w, 48.0);
-                    let behind: Behind = shown.behind(Rect::new(0.0, taskbar::ABOVE - top, w, h));
-                    taskbar::draw(&canvas, &design, bar, true, effect, Some(&behind));
+                at(0.0, top, &|| {
+                    let bar = Rect::new(0.0, 0.0, w, 48.0);
+                    let behind: Behind = shown.behind(Rect::new(0.0, -top, w, h));
+                    let look = Settings { bar_effect: effect, ..Default::default() }.bar_look();
+                    let style = taskbar::Style { look, ..Default::default() };
+                    taskbar::draw(&canvas, &design, bar, true, style, Some(&behind));
                 });
                 let label = Rect::new(0.0, 372.0, w, 30.0);
                 at(0.0, 0.0, &|| {
@@ -451,6 +467,8 @@ fn draw_cell(canvas: &Canvas, res: &Resources, design: &Design, cell: &Cell, (w,
         res,
         design,
         mix: &cell.mix,
+        piece: None,
+        heard: None,
         playing: Some(&playing),
         lyrics: Some(&cell.lyrics),
         now: cell.now,
@@ -491,7 +509,7 @@ fn draw_cell(canvas: &Canvas, res: &Resources, design: &Design, cell: &Cell, (w,
 }
 
 /// The players, looks, visuals and themes of MusicVerse.
-fn write_music(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
+fn write_music(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
     let design = |theme| Preferences { theme, ..Default::default() }.resolve(true);
     let (dark, light) = (design(ThemeId::CloudDark), design(ThemeId::CloudLight));
     let sample = Arc::new(verse::sample());
@@ -588,6 +606,292 @@ fn write_music(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
     sheet("music-full-small.png", &dark, (800.0, 600.0), 4, &full(12), Show::Full)
 }
 
+/// Artworks for the sheets: a warm evening, a head in the light of one lamp, and a
+/// picture that is wider than high.
+fn artwork(which: usize) -> Arc<Pixels> {
+    let (w, h) = if which == 2 { (640u32, 400u32) } else { (560, 560) };
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    let smooth = |a: f32, b: f32, v: f32| {
+        let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+            let grain = (chance(x as usize, y as usize) - 0.5) * 0.05;
+            let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+                std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+            };
+            let color = match which {
+                1 => {
+                    // A head, a neck and shoulders, lit from the right.
+                    let body = |cx: f32, cy: f32, rx: f32, ry: f32| -> Option<f32> {
+                        let (dx, dy) = ((u - cx) / rx, (v - cy) / ry);
+                        let far = dx * dx + dy * dy;
+                        (far < 1.0).then(|| {
+                            let z = (1.0 - far).sqrt();
+                            (dx * 0.78 - dy * 0.38 + z * 0.32).max(0.0)
+                        })
+                    };
+                    let head = body(0.52, 0.38, 0.19, 0.25);
+                    let neck = body(0.50, 0.66, 0.095, 0.22);
+                    let trunk = body(0.48, 1.12, 0.46, 0.40);
+                    let light = head.or(neck.map(|v| v * 0.7)).or(trunk.map(|v| v * 0.55));
+                    let wall = 0.10 + 0.16 * smooth(0.2, 1.0, u) * (1.0 - v * 0.5);
+                    let value = light.map_or(wall, |light| 0.03 + light.powf(0.9) * 0.95);
+                    [value, value * 0.96, value * 0.92]
+                }
+                2 => {
+                    let sea = smooth(0.0, 1.0, (v - 0.55) * 3.0);
+                    let sky = mix([0.10, 0.35, 0.52], [0.98, 0.74, 0.40], smooth(0.0, 0.6, v));
+                    let wave = ((v * 90.0).sin() * 0.5 + 0.5) * 0.08;
+                    let water = mix([0.06, 0.42, 0.50], [0.02, 0.16, 0.26], v).map(|c| c + wave);
+                    let sun = (u - 0.62).hypot((v - 0.46) * 0.62);
+                    let sky = mix(sky, [1.0, 0.95, 0.80], 1.0 - smooth(0.055, 0.065, sun));
+                    if v > 0.56 { mix(sky, water, sea.min(1.0)) } else { sky }
+                }
+                _ => {
+                    let sky = mix([0.93, 0.36, 0.24], [0.99, 0.80, 0.52], smooth(0.0, 0.75, v));
+                    let sun = (u - 0.64).hypot(v - 0.40);
+                    let mut color = mix(sky, [1.0, 0.94, 0.78], 1.0 - smooth(0.155, 0.16, sun));
+                    for (level, tone, speed) in [
+                        (0.66, [0.60, 0.20, 0.30], 5.0),
+                        (0.77, [0.30, 0.12, 0.27], 8.0),
+                        (0.88, [0.11, 0.07, 0.17], 6.0),
+                    ] {
+                        let hill = level + 0.05 * (u * speed + level * 9.0).sin();
+                        color = mix(color, tone, smooth(hill, hill + 0.004, v));
+                    }
+                    color
+                }
+            };
+            let [r, g, b] = color.map(|c| ((c + grain).clamp(0.0, 1.0) * 255.0) as u8);
+            data.extend([b, g, r, 255]);
+        }
+    }
+    Arc::new(Pixels { width: w, height: h, data })
+}
+
+/// A measurement that nobody made, only for pictures: a few tones and a beat.
+fn heard() -> Heard {
+    let bands = |time: f32| -> Bands {
+        std::array::from_fn(|i| {
+            let place = i as f32 / BANDS as f32;
+            let tone = |at: f32, wide: f32, speed: f32| {
+                let near = (-((place - at) / wide).powi(2)).exp();
+                near * (0.55 + 0.45 * (time * speed).sin().abs())
+            };
+            (tone(0.12, 0.08, 4.0)
+                + 0.7 * tone(0.36, 0.05, 2.3)
+                + 0.55 * tone(0.52, 0.07, 3.1)
+                + 0.45 * tone(0.78, 0.10, 5.7)
+                + 0.06)
+                .min(1.0)
+        })
+    };
+    let now = bands(9.6);
+    Heard {
+        wave: std::array::from_fn(|i| {
+            let t = i as f32 / WAVE as f32;
+            0.30 * (t * 41.0).sin() + 0.13 * (t * 103.0 + 1.0).sin() + 0.05 * (t * 311.0).sin()
+        }),
+        db: now.map(|v| -66.0 + v * 56.0),
+        peaks: now.map(|v| -60.0 + v * 56.0),
+        parts: [0.74, 0.46, 0.33],
+        level: -14.2,
+        beat: 0.7,
+        past: (0..PAST_ROWS).map(|i| bands(i as f32 * 0.1)).collect(),
+        minute: (0..200).map(|i| 0.52 + 0.24 * (i as f32 * 0.06).sin() + 0.10 * chance(i, 3)).collect(),
+    }
+}
+
+/// How a composition is shown on a sheet.
+#[derive(Clone)]
+struct Staged {
+    piece: Piece,
+    art: Option<usize>,
+    title: (&'static str, &'static str),
+    lyrics: Option<Arc<Lyrics>>,
+    now: f64,
+    heard: bool,
+    still: bool,
+}
+
+/// Every composition, with everything that songs and screens can bring.
+fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
+    let design = Preferences::default().resolve(true);
+    let measured = heard();
+    let sample = Arc::new(verse::sample());
+    let covers = [artwork(0), artwork(1), artwork(2)];
+    let trios = covers.each_ref().map(|cover| crate::colors::of_cover(cover));
+    let sheet = |name: &str, (w, h): (f32, f32), columns: usize, scale: f32, all: &[Staged]| {
+        let rows = all.len().div_ceil(columns);
+        let size = (((w + 12.0) * columns as f32) as u32, ((h + 12.0) * rows as f32) as u32);
+        png.write(res, size, scale, &folder.join(format!("stage-{name}.png")), |target| {
+            let canvas = Canvas::begin(target, res, &design)?;
+            canvas.clear(Color::rgb(120, 120, 124));
+            for (index, one) in all.iter().enumerate() {
+                let (x, y) = ((index % columns) as f32 * (w + 12.0), (index / columns) as f32 * (h + 12.0));
+                let mut playing = verse::sample_song(one.now);
+                (playing.track.title, playing.track.artist) = (one.title.0.into(), one.title.1.into());
+                playing.art = one.art.map(|art| covers[art].clone());
+                let area = Rect::new(x, y, w, h);
+                if one.piece.scheme == Scheme::Clear {
+                    canvas.clipped(area, || {
+                        canvas.placed(x, y, 1.0, || {
+                            Painter::default().draw(
+                                Wallpaper::Dusk,
+                                &canvas,
+                                res,
+                                &design,
+                                (w, h),
+                                48.4,
+                                &bands(),
+                            );
+                        });
+                    });
+                }
+                let play = Play {
+                    canvas: &canvas,
+                    res,
+                    design: &design,
+                    piece: &one.piece,
+                    area,
+                    playing: Some(&playing),
+                    lyrics: one.lyrics.as_ref(),
+                    now: one.now,
+                    page: 0,
+                    keys: "Ctrl + Alt + Page Down",
+                    trio: one.art.and_then(|art| trios[art]),
+                    heard: one.heard.then_some(&measured),
+                    light: false,
+                    still: one.still,
+                    quality: verse::Quality::Balanced,
+                    time: 0.0,
+                };
+                Props::default().draw(&play);
+            }
+            canvas.finish()
+        })
+    };
+    let names =
+        [("Patch of Sky", "The Quiet Clouds"), ("Afterglow", "Mara Lind"), ("Low Tide", "Northern Post")];
+    let one = |start: Start, index: usize| Staged {
+        piece: start.piece(),
+        art: Some(if start == Start::Noir { 1 } else { index % 3 }),
+        title: names[index % 3],
+        lyrics: Some(sample.clone()),
+        now: 5.0,
+        heard: true,
+        still: false,
+    };
+    let all: Vec<Start> = Start::ALL.iter().copied().filter(|start| *start != Start::Empty).collect();
+    let every = |change: &dyn Fn(&mut Staged)| -> Vec<Staged> {
+        let made = all.iter().enumerate().map(|(index, start)| {
+            let mut one = one(*start, index);
+            change(&mut one);
+            one
+        });
+        made.collect()
+    };
+    let wide = (960.0, 540.0);
+    for (index, start) in all.iter().enumerate() {
+        let size = if *start == Start::Poster { (560.0, 740.0) } else { wide };
+        sheet(&format!("one-{}", format!("{start:?}").to_lowercase()), size, 1, 1.5, &[one(*start, index)])?;
+    }
+    sheet("all", wide, 3, 0.75, &every(&|_| {}))?;
+    // Another line, with times for its words, in the middle of it.
+    sheet("words", wide, 3, 0.75, &every(&|one| one.now = 9.95))?;
+    sheet("without", wide, 3, 0.75, &every(&|one| (one.art, one.heard) = (None, false)))?;
+    sheet("nolyrics", wide, 3, 0.75, &every(&|one| one.lyrics = None))?;
+    sheet("still", wide, 3, 0.75, &every(&|one| one.still = true))?;
+    sheet("tall", (540.0, 960.0), 6, 0.75, &every(&|one| one.now = 9.95))?;
+    sheet("band", (1240.0, 340.0), 2, 0.75, &every(&|_| {}))?;
+    sheet("ultra", (1680.0, 720.0), 2, 0.6, &every(&|_| {}))?;
+    sheet("small", (480.0, 270.0), 4, 1.0, &every(&|_| {}))?;
+    for (index, (name, lyrics)) in hard_lyrics().into_iter().enumerate() {
+        let title = [
+            (
+                "A Very Long Title That Somebody Thought Was a Good Idea at the Time (Deluxe Edition)",
+                "An Orchestra With Many Names and Guests",
+            ),
+            ("O", "X"),
+            ("\u{4f60}\u{597d}\u{4e16}\u{754c}", "\u{6771}\u{4eac}"),
+        ][index % 3];
+        let name = format!("hard-{}", name.replace(' ', "-"));
+        let lyrics = Some(lyrics);
+        sheet(
+            &name,
+            wide,
+            3,
+            0.75,
+            &every(&|one| (one.lyrics, one.title, one.now) = (lyrics.clone(), title, 9.0)),
+        )?;
+    }
+    // On the whole screen, while the pointer is moved.
+    png.write(res, (1280, 720), 1.0, &folder.join("stage-full.png"), |target| {
+        let canvas = Canvas::begin(target, res, &design)?;
+        let mut playing = verse::sample_song(5.0);
+        playing.art = Some(covers[0].clone());
+        let piece = Start::Universe.piece();
+        let show = verse::Show {
+            res,
+            design: &design,
+            mix: &Mix::default(),
+            piece: Some(&piece),
+            heard: None,
+            playing: Some(&playing),
+            lyrics: Some(&sample),
+            now: 5.0,
+            page: 0,
+            keys: "",
+            time: 1.0,
+            volume: Some(crate::mixer::Volume { level: 0.6, muted: false }),
+            bands: &bands(),
+            listens: false,
+            still: false,
+            quality: verse::Quality::Balanced,
+            elapsed: 16.0,
+        };
+        let mut touch = Touch { pointer: Some((640.0, 300.0)), ..Touch::default() };
+        let area = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        show.full(&canvas, area, &mut Player::default(), &mut Lines::default(), &mut touch);
+        canvas.finish()
+    })?;
+    // Every scheme and every form of the layers that have several.
+    let mut schemes = Vec::new();
+    for scheme in Scheme::ALL {
+        for start in [Start::Monument, Start::Editorial, Start::Geometry] {
+            let mut one = one(start, schemes.len());
+            one.piece.scheme = *scheme;
+            schemes.push(one);
+        }
+    }
+    sheet("schemes", wide, 3, 0.75, &schemes)?;
+    let mut forms = Vec::new();
+    for kind in PieceKind::ALL.iter().filter(|kind| kind.forms().len() > 1) {
+        for form in 0..kind.forms().len() as u8 {
+            let mut one = one(Start::Empty, forms.len());
+            let mut layer = Layer::new(*kind, [80, 80, 840, 840]);
+            (layer.form, layer.words) = (form, "Own words".into());
+            one.piece = Piece { layers: vec![layer], ..one.piece };
+            one.piece.scheme = if forms.len() % 2 == 0 { Scheme::Paper } else { Scheme::Night };
+            forms.push(one);
+        }
+    }
+    sheet("forms", (640.0, 400.0), 5, 0.8, &forms)?;
+    let mut stuffs = Vec::new();
+    for light in Light::ALL {
+        for stuff in Stuff::ALL {
+            let mut one = one(Start::Monument, 0);
+            one.piece.layers.truncate(1);
+            (one.piece.layers[0].stuff, one.piece.layers[0].light) = (*stuff, *light);
+            stuffs.push(one);
+        }
+    }
+    sheet("stuff", (640.0, 360.0), 5, 0.8, &stuffs)
+}
+
 /// A plain icon: a round tile with a soft change of colour.
 fn icon(from: [f32; 3], to: [f32; 3]) -> Pixels {
     let side = 60u32;
@@ -608,15 +912,18 @@ fn icon(from: [f32; 3], to: [f32; 3]) -> Pixels {
 }
 
 /// The dock on the lower part of a screen, above the taskbar, in each theme.
-fn write_dock(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
-    let (w, h) = (760.0, 230.0);
+fn write_dock(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
+    let (w, h) = (760.0, 270.0);
     let first = Preferences::default().resolve(true);
-    png.write(res, (w as u32 * 2, h as u32 * 2), 1.5, &folder.join("dock.png"), |target| {
+    let styles = dock::Shape::ALL;
+    png.write(res, (w as u32 * 2, h as u32 * 3), 1.5, &folder.join("dock.png"), |target| {
         let canvas = Canvas::begin(target, res, &first)?;
-        for (index, theme) in ThemeId::ALL.into_iter().enumerate() {
+        for (index, style) in styles.iter().enumerate() {
+            let theme = ThemeId::ALL[index % ThemeId::ALL.len()];
+            let options = dock::Options { style: *style, ..Default::default() };
             let design = Preferences { theme, ..Default::default() }.resolve(true);
             let corner = ((index % 2) as f32 * w, (index / 2) as f32 * h);
-            let scene = [Wallpaper::Waves, Wallpaper::Aurora, Wallpaper::Petals, Wallpaper::Rain][index];
+            let scene = [Wallpaper::Court, Wallpaper::Aurora, Wallpaper::Petals, Wallpaper::Rain][index % 4];
             let shown = Shown::sample(&canvas, scene, &design, (w, h));
             let at = |x: f32, y: f32, draw: &dyn Fn()| {
                 canvas.posed(0.0, 0.0, 1.0, (corner.0 + x, corner.1 + y), draw);
@@ -627,16 +934,9 @@ fn write_dock(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
                 });
                 canvas.fill(Rect::new(0.0, h - 48.0, w, 48.0), 0.0, Color::rgb(30, 32, 40).fade(0.8));
             });
-            let icons = vec![
-                ("Browser", icon([96.0, 170.0, 240.0], [60.0, 110.0, 220.0])),
-                ("Notes", icon([250.0, 206.0, 110.0], [240.0, 150.0, 80.0])),
-                ("Drawing", icon([244.0, 150.0, 180.0], [214.0, 90.0, 150.0])),
-                ("Mail", icon([120.0, 210.0, 180.0], [50.0, 150.0, 140.0])),
-                ("Photos", icon([180.0, 150.0, 240.0], [120.0, 90.0, 210.0])),
-            ];
+            let icons = sample_icons();
             let free = Rect::new(0.0, 0.0, w, h - 48.0);
-            let Some(spot) = dock::arrange(free, None, &dock::Options::default(), icons.len() + 1, 1.0)
-            else {
+            let Some(spot) = dock::arrange(free, None, &options, icons.len() + 1, 1.0) else {
                 continue;
             };
             let window = spot.window(1.0);
@@ -645,18 +945,39 @@ fn write_dock(folder: &Path, png: &PngWriter, res: &Resources) -> Result<()> {
             let behind = shown.as_ref().map(|s| s.behind(Rect::new(-window.x, -window.y, w, h)));
             at(window.x, window.y, &|| {
                 let mut touch = Touch { pointer: Some(on), ..Default::default() };
-                let effect = Effect::Acrylic;
-                dock.borrow_mut().draw(&canvas, &design, effect, behind.as_ref(), 1.0, &mut touch);
+                let effect = Effect::Auto;
+                let behind = behind.as_ref();
+                dock.borrow_mut().draw(&canvas, &design, &options, effect, behind, 1.0, &mut touch);
             });
         }
         canvas.finish()
     })
 }
 
-pub fn write(folder: &Path) -> Result<()> {
+/// Writes the sheets whose file has `only` in its name. All of them take a while.
+struct Sheets {
+    png: PngWriter,
+    only: String,
+}
+
+impl Sheets {
+    fn write(
+        &self,
+        res: &Resources,
+        size: (u32, u32),
+        scale: f32,
+        file: &Path,
+        draw: impl FnOnce(&ID2D1RenderTarget) -> Result<()>,
+    ) -> Result<()> {
+        let name = file.file_stem().unwrap_or_default().to_string_lossy();
+        if name.contains(&self.only) { self.png.write(res, size, scale, file, draw) } else { Ok(()) }
+    }
+}
+
+pub fn write(folder: &Path, only: &str) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let res = Resources::new()?;
-    let png = PngWriter::new()?;
+    let png = Sheets { png: PngWriter::new()?, only: only.to_owned() };
     let sample = Sample::new();
     let at = |canvas: &Canvas, x: f32, y: f32, draw: &dyn Fn()| canvas.posed(0.0, 0.0, 1.0, (x, y), draw);
 
@@ -702,11 +1023,11 @@ pub fn write(folder: &Path) -> Result<()> {
                 sample.notch(&canvas, &res, &design, &scene);
             });
             let top = SCREEN.1 - 48.0;
-            let bar = Rect::new(0.0, taskbar::ABOVE, SCREEN.0, 48.0);
-            at(&canvas, 0.0, top - taskbar::ABOVE, &|| {
-                let whole = Rect::new(0.0, taskbar::ABOVE - top, SCREEN.0, SCREEN.1);
+            let bar = Rect::new(0.0, 0.0, SCREEN.0, 48.0);
+            at(&canvas, 0.0, top, &|| {
+                let whole = Rect::new(0.0, -top, SCREEN.0, SCREEN.1);
                 let behind = shown.as_ref().map(|shown| shown.behind(whole));
-                taskbar::draw(&canvas, &design, bar, true, Effect::Auto, behind.as_ref());
+                taskbar::draw(&canvas, &design, bar, true, taskbar::Style::default(), behind.as_ref());
             });
             sample_buttons(&canvas, &design, top);
             canvas.finish()
@@ -747,6 +1068,7 @@ pub fn write(folder: &Path) -> Result<()> {
     write_effects(folder, &png, &res, &sample)?;
     write_dock(folder, &png, &res)?;
     write_music(folder, &png, &res)?;
+    write_stages(folder, &png, &res)?;
 
     // Every widget, with and without content, and a few of them in every look.
     let sheets: [(&str, &[Skin], bool); 3] = [
@@ -761,12 +1083,13 @@ pub fn write(folder: &Path) -> Result<()> {
         Wallpaper::Rain,
         Wallpaper::Snow,
         Wallpaper::Code,
+        Wallpaper::Court,
     ];
     let some =
         [Widget::Today, Widget::Weather, Widget::Clock, Widget::Countdown, Widget::System, Widget::Network];
     for (name, skins, full) in sheets {
         let all = skins.len() == 1;
-        let (width, height) = if all { (2820.0, 1440.0) } else { (372.0 * 6.0, 892.0) };
+        let (width, height) = if all { (2820.0, 1440.0) } else { (372.0 * Skin::ALL.len() as f32, 892.0) };
         let file = folder.join(format!("{name}.png"));
         png.write(&res, (width as u32, height as u32), 1.0, &file, |target| {
             let canvas = Canvas::begin(target, &res, &design)?;
@@ -802,59 +1125,55 @@ pub fn write(folder: &Path) -> Result<()> {
         })?;
     }
 
-    // The pages of the gallery, in a light and in a dark theme.
-    let first = [Page::Setups, Page::Wallpapers, Page::Widgets, Page::Look, Page::Taskbar, Page::Notch];
-    let parts = Part::ALL.map(|(part, _)| part).into_iter().chain([Part::Timing]).collect::<Vec<_>>();
-    let pages: Vec<_> = first.into_iter().chain(parts.iter().map(|_| Page::Music)).collect();
-    for (index, page) in pages.into_iter().enumerate() {
-        let theme = ThemeId::ALL[index % 2];
-        let design = Preferences { theme, ..Default::default() }.resolve(true);
-        let looks: Vec<_> = Skin::ALL.iter().map(|skin| Rc::new(skin.design(&design))).collect();
-        let mut settings = Settings { theme, wallpaper: "aurora".into(), ..Default::default() };
-        if page == Page::Setups {
-            Setup::Night.apply(&mut settings);
+    // Every look of the panel behind the taskbar, for white and for black signs.
+    let (w, h) = (720.0, 120.0);
+    let size = (w as u32 * 2, h as u32 * BarLook::ALL.len() as u32);
+    png.write(&res, size, 1.0, &folder.join("taskbar.png"), |target| {
+        let canvas = Canvas::begin(target, &res, &design)?;
+        for (index, look) in BarLook::ALL.iter().enumerate() {
+            for (column, dark) in [(0.0, true), (1.0, false)] {
+                let scene = if dark { Wallpaper::Aurora } else { Wallpaper::Court };
+                let (x, y) = (w * column, h * index as f32);
+                let shown = Shown::sample(&canvas, scene, &design, (w, h));
+                at(&canvas, x, y, &|| {
+                    canvas.clipped(Rect::new(0.0, 0.0, w, h), || {
+                        Painter::default().draw(scene, &canvas, &res, &design, (w, h), 48.4, &bands());
+                    });
+                });
+                at(&canvas, x, y + h - 48.0, &|| {
+                    let behind = shown.as_ref().map(|s| s.behind(Rect::new(0.0, 48.0 - h, w, h)));
+                    let style = taskbar::Style { look: *look, ..Default::default() };
+                    let bar = Rect::new(0.0, 0.0, w, 48.0);
+                    taskbar::draw(&canvas, &design, bar, dark, style, behind.as_ref());
+                    let ink = if dark { Color::WHITE } else { Color::BLACK };
+                    canvas.text(Rect { x: 20.0, ..bar }, look.label(), Text::Heading, ink, Align::Left);
+                });
+            }
         }
-        if page == Page::Taskbar {
-            settings.taskbar = TaskbarMode::WithDock;
+        canvas.finish()
+    })?;
+
+    // The closed notch in each layout, without and with a song.
+    let (w, h) = (notch::SIZE.0, 76.0);
+    let size = (w as u32 * 2, h as u32 * Layout::ALL.len() as u32);
+    png.write(&res, size, 1.5, &folder.join("notch-layouts.png"), |target| {
+        let canvas = Canvas::begin(target, &res, &design)?;
+        canvas.clear(Color::rgb(196, 206, 224));
+        for (index, layout) in Layout::ALL.iter().enumerate() {
+            for (column, playing) in [(0.0, None), (1.0, Some(sample.playing.clone()))] {
+                let settings = Settings { notch_layout: *layout, ..Default::default() };
+                let scene = Scene { mode: Mode::Closed, playing, settings, ..Default::default() };
+                at(&canvas, w * column, h * index as f32, &|| {
+                    canvas.clipped(Rect::new(0.0, 0.0, w, h), || {
+                        sample.notch(&canvas, &res, &design, &scene);
+                    });
+                });
+            }
         }
-        let outside = Outside {
-            switches: [Some(true), Some(true), Some(false), Some(true), Some(false)],
-            windows_11: true,
-            ..Default::default()
-        };
-        let view = sample.view(true);
-        let mut studio = Studio::default();
-        if let Some(part) = index.checked_sub(first.len()).map(|index| parts[index]) {
-            studio.verse.part = part;
-            settings.verse.use_mix(Preset::ALL[index].mix());
-        }
-        let mine = vec![("My evening".to_owned(), Preset::CosmicDrift.mix())];
-        let music = Music { song: Some((Some(Sync::Lines), 100)), mine, away: false };
-        let track = song(16.3, false).track;
-        let mut work = desk::Desk::open("none.lrc".into(), track, SONG, 0.0);
-        work.sheet.set_time(4, None);
-        work.sheet.choose(3);
-        // The timing page twice: with the correction, and with the editor.
-        let editing = index == first.len() + Part::ALL.len();
-        (studio.page, studio.focus) = (page, Some(6));
-        let size = (studio::SIZE.0 as u32, studio::SIZE.1 as u32);
-        png.write(&res, size, 1.5, &folder.join(format!("gallery-{index}.png")), |target| {
-            let canvas = Canvas::begin(target, &res, &design)?;
-            let stage = Stage {
-                canvas: &canvas,
-                res: &res,
-                design: &design,
-                looks: &looks,
-                settings: &settings,
-                outside: &outside,
-                view: &view,
-                music: &music,
-                desk: editing.then_some(&work),
-            };
-            studio.draw(&stage, &mut Touch::default());
-            canvas.finish()
-        })?;
-    }
+        canvas.finish()
+    })?;
+
+    gallery(folder, &res, &png, &sample)?;
 
     // Every moving wallpaper, at one moment.
     let (w, h) = (640.0, 400.0);
@@ -889,6 +1208,237 @@ pub fn write(folder: &Path) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// What a picture needs before it is drawn.
+type Change = Box<dyn Fn(&mut Studio, &mut Settings)>;
+
+/// Every page of the gallery, with a short name for its file.
+fn pages() -> Vec<(String, Page, ThemeId, Change)> {
+    let mut all: Vec<(String, Page, ThemeId, Change)> = Vec::new();
+    let mut add = |name: &str, page, theme, change: Change| {
+        all.push((name.to_owned(), page, theme, change));
+    };
+    let (light, dark) = (ThemeId::CloudLight, ThemeId::CloudDark);
+    add("home", Page::Home, light, Box::new(|_, _| {}));
+    add(
+        "home-dark",
+        Page::Home,
+        dark,
+        Box::new(|studio, _| studio.desk.open(Subject::Setup(Setup::Midnight))),
+    );
+    for (name, by) in
+        [("home-2", 900.0), ("home-3", 1700.0), ("home-4", 2600.0), ("home-5", 3300.0), ("home-6", 9e5)]
+    {
+        add(name, Page::Home, light, Box::new(move |studio, _| studio.look_at(by)));
+    }
+    add(
+        "scenes",
+        Page::Scenes,
+        light,
+        Box::new(|studio, _| {
+            studio.desk.open(Subject::Setup(Setup::Studio));
+            studio.desk.layer = DeskLayer::Widget(Widget::Album);
+        }),
+    );
+    add("scenes-add", Page::Scenes, dark, Box::new(|studio, _| studio.desk.adding = true));
+    add("wallpapers", Page::Wallpapers, light, Box::new(|studio, _| studio.looked = Some(Wallpaper::Court)));
+    add(
+        "wallpapers-large",
+        Page::Wallpapers,
+        dark,
+        Box::new(|studio, _| {
+            (studio.looked, studio.large) = (Some(Wallpaper::Dusk), true);
+        }),
+    );
+    for (index, group) in Group::ALL.into_iter().enumerate() {
+        let theme = if index % 2 == 0 { light } else { dark };
+        add(
+            &format!("widgets-{index}"),
+            Page::Widgets,
+            theme,
+            Box::new(move |studio, _| studio.group = group),
+        );
+    }
+    for (index, section) in Section::ALL.into_iter().enumerate() {
+        let theme = if index % 2 == 0 { light } else { dark };
+        add(
+            &format!("settings-{index}"),
+            Page::Settings,
+            theme,
+            Box::new(move |studio, settings| {
+                studio.section = section;
+                settings.taskbar = match section {
+                    Section::Taskbar => TaskbarMode::Enhanced,
+                    Section::Dock => TaskbarMode::WithDock,
+                    _ => TaskbarMode::Native,
+                };
+            }),
+        );
+    }
+    add("settings-search", Page::Settings, light, Box::new(|studio, _| studio.query = "colour".into()));
+    let parts = Part::ALL.map(|(part, _)| part).into_iter().chain([Part::Timing]);
+    for (index, part) in parts.enumerate() {
+        let theme = if index % 2 == 0 { light } else { dark };
+        add(
+            &format!("music-{index}"),
+            Page::Music,
+            theme,
+            Box::new(move |studio, settings| {
+                studio.verse.part = part;
+                settings.verse.use_mix(Preset::ALL[index].mix());
+            }),
+        );
+    }
+    // The library and the canvas, with compositions in use.
+    add("stages", Page::Music, light, Box::new(|_, settings| settings.verse.use_piece(Start::Noir.piece())));
+    add("stages-2", Page::Music, dark, Box::new(|studio, _| studio.look_at(1300.0)));
+    add(
+        "canvas",
+        Page::Music,
+        light,
+        Box::new(|studio, _| {
+            studio.act(Action::Paint(Stroke::Open(Source::Start(Start::Monument))));
+            studio.act(Action::Paint(Stroke::Choose(Some(0))));
+        }),
+    );
+    add(
+        "canvas-words",
+        Page::Music,
+        dark,
+        Box::new(|studio, settings| {
+            settings.verse.use_piece(Start::Editorial.piece());
+            studio.act(Action::Paint(Stroke::Open(Source::Used)));
+            studio.act(Action::Paint(Stroke::Choose(Some(5))));
+        }),
+    );
+    add(
+        "canvas-add",
+        Page::Music,
+        light,
+        Box::new(|studio, _| {
+            studio.act(Action::Paint(Stroke::Open(Source::Start(Start::Poster))));
+            studio.act(Action::Paint(Stroke::Adding));
+        }),
+    );
+    add(
+        "canvas-band",
+        Page::Music,
+        dark,
+        Box::new(|studio, _| {
+            studio.act(Action::Paint(Stroke::Open(Source::Start(Start::Data))));
+            studio.act(Action::Paint(Stroke::Format(Format::Band)));
+        }),
+    );
+    add(
+        "music-staged",
+        Page::Music,
+        light,
+        Box::new(|studio, settings| {
+            studio.verse.part = Part::Lyrics;
+            settings.verse.use_piece(Start::Universe.piece());
+        }),
+    );
+    all
+}
+
+/// The pages of the gallery, in a light and in a dark theme.
+fn gallery(folder: &Path, res: &Resources, png: &Sheets, sample: &Sample) -> Result<()> {
+    let scenes = vec![SceneFile { name: "Late shift".into(), scene: Setup::Data.scene() }];
+    let mut history = History::default();
+    for (day, thing) in [
+        (12, Thing::Wallpaper(Wallpaper::Snow)),
+        (15, Thing::Look(Skin::Page)),
+        (15, Thing::Widget(Widget::BigDay)),
+        (18, Thing::Music(Preset::VelvetCinema)),
+        (20, Thing::Setup(Setup::Midnight)),
+        (20, Thing::Wallpaper(Wallpaper::Court)),
+    ] {
+        history.add(thing.kind(), thing.value(), &Now { day, ..sample.now.clone() });
+    }
+    let whole = Rect::new(0.0, 0.0, 1920.0, 1200.0);
+    let screen = |name: &str, main, whole: Rect| Screen {
+        name: name.to_owned(),
+        main,
+        whole,
+        free: Rect { h: whole.h - 60.0, ..whole },
+        scale: 1.25,
+        hidden_bar: None,
+    };
+    for (name, page, theme, change) in pages() {
+        let design = Preferences { theme, ..Default::default() }.resolve(true);
+        let wallpaper = if theme == ThemeId::CloudLight { "court" } else { "aurora" };
+        let mut settings = Settings { theme, wallpaper: wallpaper.into(), ..Default::default() };
+        settings.favourites = vec!["snow".into()];
+        let screens = vec![
+            screen(r"\\.\DISPLAY1", true, whole),
+            screen(r"\\.\DISPLAY2", false, Rect { x: 1920.0, w: 2560.0, h: 1440.0, ..whole }),
+        ];
+        let outside = Outside {
+            screens,
+            switches: [Some(true), Some(true), Some(false), Some(true), Some(false)],
+            windows_11: true,
+        };
+        let view = sample.view(true);
+        let mut studio = Studio::default();
+        studio.page = page;
+        change(&mut studio, &mut settings);
+        let icons = sample_icons();
+        settings.dock.items = icons.iter().map(|(name, _)| (*name).to_owned()).collect();
+        if let Some(spot) = dock::arrange(whole, None, &settings.dock, icons.len() + 1, 1.0) {
+            studio.mini.icons = Some(Dock::sample(spot, icons, Bell::new(Default::default(), 0)));
+        }
+        let mine =
+            vec![verse::Saved { name: "My evening".to_owned(), mix: Preset::CosmicDrift.mix(), stage: None }];
+        let music = Music { song: Some((Some(Sync::Lines), 100)), mine, away: false };
+        let track = song(16.3, false).track;
+        let mut work = desk::Desk::open("none.lrc".into(), track, SONG, 0.0);
+        work.sheet.set_time(4, None);
+        work.sheet.choose(3);
+        // The timing page twice: with the correction, and with the editor.
+        let editing = name == format!("music-{}", Part::ALL.len());
+        let size = (studio::SIZE.0 as u32, studio::SIZE.1 as u32);
+        png.write(res, size, 1.25, &folder.join(format!("gallery-{name}.png")), |target| {
+            let canvas = Canvas::begin(target, res, &design)?;
+            let stage = Stage {
+                canvas: &canvas,
+                res,
+                design: &design,
+                settings: &settings,
+                outside: &outside,
+                view: &view,
+                music: &music,
+                heard: None,
+                desk: editing.then_some(&work),
+                history: &history,
+                scenes: &scenes,
+                number: None,
+                screen: (1536.0, 960.0),
+                free: Rect::new(0.0, 0.0, 1536.0, 912.0),
+                dark: true,
+                startup: true,
+                backdrop: None,
+            };
+            // Twice, because a page knows its length only after it was drawn. The library
+            // makes one picture each time.
+            for _ in 0..if name.starts_with("stages") { 8 } else { 1 } {
+                studio.draw(&stage, &mut Touch::default());
+            }
+            studio.draw(&stage, &mut Touch::default());
+            canvas.finish()
+        })?;
+    }
+    Ok(())
+}
+
+fn sample_icons() -> Vec<(&'static str, Pixels)> {
+    vec![
+        ("Browser", icon([96.0, 170.0, 240.0], [60.0, 110.0, 220.0])),
+        ("Notes", icon([250.0, 206.0, 110.0], [240.0, 150.0, 80.0])),
+        ("Drawing", icon([244.0, 150.0, 180.0], [214.0, 90.0, 150.0])),
+        ("Mail", icon([120.0, 210.0, 180.0], [50.0, 150.0, 140.0])),
+        ("Photos", icon([180.0, 150.0, 240.0], [120.0, 90.0, 210.0])),
+    ]
 }
 
 #[cfg(test)]
@@ -933,6 +1483,220 @@ mod tests {
         })
         .expect("draws");
         let _ = std::fs::remove_file(file);
+    }
+
+    /// Goes through the gallery as somebody would who clicks on everything, on odd screens
+    /// too. What would leave the gallery is not done.
+    #[test]
+    fn every_page_can_be_used_on_any_screen() {
+        on_canvas("walk", |res, canvas, design| {
+            let sample = Sample::new();
+            let view = sample.view(true);
+            let history = History::default();
+            let music = Music { song: None, mine: Vec::new(), away: false };
+            let screen = |name: &str, main, x: f32, w: f32, h: f32, scale| Screen {
+                name: name.to_owned(),
+                main,
+                whole: Rect::new(x, 0.0, w, h),
+                free: Rect::new(x, 0.0, w, h - 48.0 * scale),
+                scale,
+                hidden_bar: None,
+            };
+            let first = screen(r"\\.\DISPLAY1", true, 0.0, 1366.0, 768.0, 1.0);
+            let sets = [
+                Vec::new(),
+                vec![first.clone()],
+                vec![first, screen(r"\\.\DISPLAY3", false, -1080.0, 1080.0, 1920.0, 1.5)],
+            ];
+            let mut seed = 7u32;
+            for screens in sets {
+                let (size, free) =
+                    screens.first().map_or(((1536.0, 960.0), Rect::new(0.0, 0.0, 1536.0, 912.0)), |screen| {
+                        ((screen.whole.w, screen.whole.h), screen.free)
+                    });
+                let outside = Outside { screens, ..Default::default() };
+                let scenes = vec![SceneFile { name: "One".into(), scene: Setup::Neon.scene() }];
+                let settings = Settings { wallpaper: "rain".into(), ..Default::default() };
+                let mut studio = Studio::default();
+                let mut seen = std::collections::HashSet::new();
+                for step in 0..110 {
+                    let mut touch = Touch::default();
+                    let stage = Stage {
+                        canvas,
+                        res,
+                        design,
+                        settings: &settings,
+                        outside: &outside,
+                        view: &view,
+                        music: &music,
+                        heard: None,
+                        desk: None,
+                        history: &history,
+                        scenes: &scenes,
+                        number: None,
+                        screen: size,
+                        free,
+                        dark: step % 2 == 0,
+                        startup: false,
+                        backdrop: None,
+                    };
+                    studio.draw(&stage, &mut touch);
+                    assert!(!touch.targets.is_empty());
+                    for (rect, action) in &touch.targets {
+                        let whole = [rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite());
+                        assert!(whole && rect.w > 0.0 && rect.h > 0.0, "{action:?} {rect:?}");
+                    }
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let index = (seed >> 16) as usize % touch.targets.len();
+                    let (rect, action) = touch.targets[index];
+                    if let Action::Page(page) = action {
+                        studio.turn(page);
+                    } else {
+                        studio.act(action);
+                    }
+                    studio.focus = Some(index);
+                    studio.reveal(&touch.targets);
+                    if studio.desk.grab((rect.x + 4.0, rect.y + 4.0)) {
+                        studio.desk.drag((rect.x + 90.0, rect.y - 60.0));
+                        studio.desk.drop();
+                    }
+                    if studio.paints() && studio.easel.grab((rect.x + 4.0, rect.y + 4.0)) {
+                        studio.easel.drag((rect.x + 90.0, rect.y - 60.0));
+                        studio.easel.drop(None);
+                    }
+                    studio.scroll_by(if step % 3 == 0 { 400.0 } else { -150.0 });
+                    seen.insert(format!("{:?}", studio.page));
+                }
+                assert_eq!(seen.len(), Page::ALL.len(), "{seen:?}");
+            }
+        });
+    }
+
+    /// The window is drawn many times while something is held. It must stay with the pointer.
+    #[test]
+    fn what_is_held_stays_with_the_pointer_while_the_window_is_drawn() {
+        on_canvas("held", |res, canvas, design| {
+            let sample = Sample::new();
+            let view = sample.view(true);
+            let (history, outside) = (History::default(), Outside::default());
+            let music = Music { song: None, mine: Vec::new(), away: false };
+            let mut settings = Settings::default();
+            settings.verse.use_piece(Start::Monument.piece());
+            settings.widgets = vec![crate::settings::Placed::new(Widget::BigDay)];
+            let stage = Stage {
+                canvas,
+                res,
+                design,
+                settings: &settings,
+                outside: &outside,
+                view: &view,
+                music: &music,
+                heard: None,
+                desk: None,
+                history: &history,
+                scenes: &[],
+                number: None,
+                screen: (1536.0, 960.0),
+                free: Rect::new(0.0, 0.0, 1536.0, 912.0),
+                dark: true,
+                startup: false,
+                backdrop: None,
+            };
+            let mut studio = Studio::default();
+            studio.turn(Page::Music);
+            studio.act(Action::Part(Part::Canvas));
+            studio.draw(&stage, &mut Touch::default());
+            assert!(studio.easel.grab((640.0, 290.0)));
+            for step in 1..6 {
+                studio.easel.drag((640.0 + 12.0 * step as f32, 290.0));
+                studio.draw(&stage, &mut Touch::default());
+            }
+            assert!(studio.easel.drop(None) && studio.easel.changed);
+            studio.draw(&stage, &mut Touch::default());
+            let layers = &studio.easel.draft.as_ref().expect("a draft").layers;
+            assert!(layers[0].place[0] > 80, "{:?}", layers[0].place);
+            // The same for a widget of the desktop as it is.
+            studio.turn(Page::Scenes);
+            studio.desk.open(Subject::Desktop);
+            let mut touch = Touch::default();
+            studio.draw(&stage, &mut touch);
+            let widget =
+                Action::Draft(crate::studio::designer::Edit::Layer(DeskLayer::Widget(Widget::BigDay)));
+            let (rect, _) = touch.targets.iter().find(|(_, action)| *action == widget).expect("is there");
+            let at = (rect.x + 5.0, rect.y + 5.0);
+            assert!(studio.desk.grab(at) && studio.desk.drag((at.0 + 90.0, at.1 + 120.0)));
+            studio.draw(&stage, &mut touch);
+            assert!(studio.desk.drop() && studio.desk.changed);
+            let widgets = &studio.desk.draft.as_ref().expect("a draft").widgets;
+            assert!(widgets[0].spot.is_some());
+        });
+    }
+
+    /// Compositions on stages of any form, with songs that are hard to set, with and without
+    /// artwork and sound, and with nothing at all.
+    #[test]
+    fn every_composition_can_draw_any_song() {
+        let measured = heard();
+        let mut silent = heard();
+        (silent.wave, silent.level) = ([0.0; WAVE], crate::sound::FLOOR);
+        silent.past.clear();
+        silent.minute.clear();
+        let sizes =
+            [(960.0, 540.0), (270.0, 480.0), (1240.0, 340.0), (3440.0, 1440.0), (90.0, 60.0), (3.0, 2.0)];
+        let covers = [artwork(0), artwork(2)];
+        let mut number = 0usize;
+        let mut all: Vec<Piece> = Start::ALL.iter().map(|start| start.piece()).collect();
+        // One with every element there is, in each of its forms.
+        let each = |form: u8| Piece {
+            layers: PieceKind::ALL
+                .iter()
+                .map(|kind| Layer {
+                    form: form % kind.forms().len() as u8,
+                    ..Layer::new(*kind, [100, 100, 700, 700])
+                })
+                .collect(),
+            ..Start::Empty.piece()
+        };
+        all.extend([each(0), each(1), each(2)]);
+        // One frame for each, as on a screen: the graphics card gives up on endless ones.
+        for piece in &all {
+            on_canvas("stage", |res, canvas, design| {
+                let mut keep = Props::default();
+                for lyrics in odd_songs() {
+                    for now in [-1.0, 3.005, 9.05, 4e3] {
+                        number += 1;
+                        let mut playing = verse::sample_song(now);
+                        playing.track.duration = if number.is_multiple_of(3) { 0.0 } else { 24.0 };
+                        playing.art = (number % 4 > 1).then(|| covers[number % 2].clone());
+                        if number.is_multiple_of(5) {
+                            (playing.track.title, playing.track.artist) = ("T ".repeat(200), String::new());
+                        }
+                        let (w, h) = sizes[number % sizes.len()];
+                        let mut piece = piece.clone();
+                        piece.motion = verse::Motion::ALL[number % 3];
+                        piece.scheme = Scheme::ALL[number % Scheme::ALL.len()];
+                        keep.draw(&Play {
+                            canvas,
+                            res,
+                            design,
+                            piece: &piece,
+                            area: Rect::new(0.0, 0.0, w, h),
+                            playing: (!number.is_multiple_of(7)).then_some(&playing),
+                            lyrics: (!number.is_multiple_of(11)).then_some(&lyrics),
+                            now,
+                            page: number % 90,
+                            keys: "",
+                            trio: None,
+                            heard: [None, Some(&measured), Some(&silent)][number % 3],
+                            light: number.is_multiple_of(2),
+                            still: number.is_multiple_of(9),
+                            quality: verse::Quality::ALL[number % 4],
+                            time: number as f32 * 0.1,
+                        });
+                    }
+                }
+            });
+        }
     }
 
     /// While it opens there is less than no room for the lyrics.
@@ -1016,6 +1780,8 @@ mod tests {
                             res,
                             design,
                             mix: &mix,
+                            piece: None,
+                            heard: None,
                             playing: Some(&playing),
                             lyrics: Some(lyrics),
                             now,

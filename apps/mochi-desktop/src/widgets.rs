@@ -10,11 +10,12 @@ use mochi_design::prefs::{Design, IconStyle};
 use mochi_design::theme::Appearance;
 use mochi_design::tokens::Text;
 use mochi_music::Style;
-use mochi_paint::{Align, Canvas, Picture, Rect, Resources};
+use mochi_paint::{Align, Canvas, Lettering, Picture, Rect, Resources};
 use serde::{Deserialize, Serialize};
 
 use crate::apps::Pixels;
 use crate::backdrop::Behind;
+use crate::counters::Wanted;
 use crate::effects::Effect;
 use crate::facts::{Battery, Focus, Load, Now};
 use crate::media::{Playing, Words};
@@ -82,10 +83,16 @@ pub enum Widget {
     Album,
     Arch,
     Links,
+    Figures,
+    Dial,
+    Board,
+    Graphics,
+    Activity,
+    Heat,
 }
 
 impl Widget {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 48] = [
         Self::Clock,
         Self::Today,
         Self::Calendar,
@@ -128,6 +135,12 @@ impl Widget {
         Self::Album,
         Self::Arch,
         Self::Links,
+        Self::Figures,
+        Self::Dial,
+        Self::Board,
+        Self::Graphics,
+        Self::Activity,
+        Self::Heat,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -174,6 +187,12 @@ impl Widget {
             Self::Album => "Album cover",
             Self::Arch => "Sound arch",
             Self::Links => "Words to click",
+            Self::Figures => "Large numbers",
+            Self::Dial => "Dial",
+            Self::Board => "All readings",
+            Self::Graphics => "Graphics card",
+            Self::Activity => "Drives at work",
+            Self::Heat => "Temperature",
         }
     }
 
@@ -183,10 +202,12 @@ impl Widget {
             Self::Clock | Self::Calendar | Self::Battery | Self::Focus | Self::Countdown | Self::Moon => {
                 (UNIT, UNIT)
             }
-            Self::Rings | Self::Ticks | Self::Orbit => (UNIT, UNIT),
+            Self::Rings | Self::Ticks | Self::Orbit | Self::Dial => (UNIT, UNIT),
             Self::Stack => (UNIT, UNIT * 2.0 + GAP),
             Self::Sidebar => (UNIT, UNIT * 3.0 + GAP * 2.0),
-            Self::Tasks | Self::Photo | Self::Month | Self::Album => (UNIT * 2.0 + GAP, UNIT * 2.0 + GAP),
+            Self::Tasks | Self::Photo | Self::Month | Self::Album | Self::Board => {
+                (UNIT * 2.0 + GAP, UNIT * 2.0 + GAP)
+            }
             _ => (UNIT * 2.0 + GAP, UNIT),
         }
     }
@@ -210,7 +231,23 @@ impl Widget {
                 | Self::ThisPc
                 | Self::Sidebar
                 | Self::Hive
+                | Self::Figures
+                | Self::Dial
+                | Self::Board
+                | Self::Graphics
+                | Self::Activity
+                | Self::Heat
         )
+    }
+
+    /// What it needs from the performance counters.
+    pub const fn wants(self) -> Wanted {
+        let board = matches!(self, Self::Board);
+        Wanted {
+            graphics: board || matches!(self, Self::Graphics),
+            drives: board || matches!(self, Self::Activity),
+            heat: board || matches!(self, Self::Heat),
+        }
     }
 
     /// Whether it dances to the sound of the PC.
@@ -265,7 +302,13 @@ impl Widget {
             | Self::Processor
             | Self::Drives
             | Self::ThisPc
-            | Self::Hive => Group::Pc,
+            | Self::Hive
+            | Self::Figures
+            | Self::Dial
+            | Self::Board
+            | Self::Graphics
+            | Self::Activity
+            | Self::Heat => Group::Pc,
             Self::Music | Self::Album | Self::Sound | Self::Arch => Group::Music,
             Self::Focus
             | Self::Mochi
@@ -496,6 +539,12 @@ impl Pen<'_> {
             Widget::Album => return self.album(view, &mut keep.player, touch, radius),
             Widget::Arch => return self.arch(view),
             Widget::Links => self.links(touch),
+            Widget::Figures => self.figures(view.load),
+            Widget::Dial => self.dial(view.load),
+            Widget::Board => self.board(view),
+            Widget::Graphics => self.graphics(view.pc),
+            Widget::Activity => self.activity(view.pc),
+            Widget::Heat => self.heat(view.pc),
         }
         Next::Never
     }
@@ -514,6 +563,14 @@ impl Pen<'_> {
         (self.card.x + self.card.w / 2.0, self.card.y + self.card.h / 2.0)
     }
 
+    /// The font for large numbers: narrow, unless the look brings a font of its own.
+    fn face(&self) -> &str {
+        match self.design.font.as_str() {
+            own @ ("Georgia" | "Cascadia Mono") => own,
+            _ => "Bahnschrift",
+        }
+    }
+
     fn accent(&self) -> Color {
         self.design.theme.color.accent
     }
@@ -521,14 +578,13 @@ impl Pen<'_> {
     fn clock(&self, now: &Now) {
         let (x, y) = self.middle();
         let face = self.card.w / 2.0 - 12.0;
-        self.canvas.circle(x, y, face, self.ink.fade(0.05));
         for mark in 0..12u8 {
             let angle = f32::from(mark) * std::f32::consts::TAU / 12.0;
             let (dx, dy) = (angle.sin(), -angle.cos());
             let hour = mark % 3 == 0;
-            let (from, width) = if hour { (face - 13.0, 3.0) } else { (face - 9.0, 1.5) };
-            let color = if hour { self.ink } else { self.ink.fade(0.45) };
-            let to = face - 6.0;
+            let (from, width) = if hour { (face - 13.0, 2.4) } else { (face - 6.0, 1.2) };
+            let color = if hour { self.ink } else { self.ink.fade(0.6) };
+            let to = face;
             self.canvas.line((x + dx * from, y + dy * from), (x + dx * to, y + dy * to), width, color);
         }
         let hand = |part: f32, length: f32, width: f32, color: Color| {
@@ -537,16 +593,19 @@ impl Pen<'_> {
             self.canvas.line((x, y), end, width, color);
         };
         let minutes = f32::from(now.minute) / 60.0;
-        hand((f32::from(now.hour % 12) + minutes) / 12.0, face * 0.50, 6.0, self.ink);
-        hand(minutes, face * 0.74, 4.0, self.ink);
-        self.canvas.circle(x, y, 6.5, self.ink);
-        self.canvas.circle(x, y, 3.5, self.accent());
+        hand((f32::from(now.hour % 12) + minutes) / 12.0, face * 0.52, 4.0, self.ink);
+        hand(minutes, face * 0.80, 2.2, self.ink);
+        self.canvas.circle(x, y, 4.5, self.pair().0);
     }
 
     fn today(&self, now: &Now) {
-        let x = self.card.x + 22.0;
-        self.big(&now.time, 62.0, x - 2.0, self.card.y + 64.0, Align::Left);
-        let below = Rect::new(x, self.card.bottom() - 46.0, self.card.w - 44.0, 22.0);
+        let left = self.card.x + 20.0;
+        let how =
+            Lettering { font: &self.design.font, size: 92.0, weight: 600, narrow: false, spacing: -4.0 };
+        let size = self.fitting(&now.time, how, self.card.w - 44.0);
+        let how = Lettering { size, spacing: how.spacing * size / how.size, ..how };
+        self.sign(&now.time, &how, (left - 4.0, self.card.y + 62.0), Align::Left, self.ink);
+        let below = Rect::new(left, self.card.bottom() - 40.0, self.card.w - 40.0, 22.0);
         self.canvas.text(below, &now.date, Text::Heading, self.quiet, Align::Left);
     }
 
@@ -567,21 +626,20 @@ impl Pen<'_> {
             let rect = cell(at % 7, at / 7 + 1);
             let today = day == now.day;
             if today {
-                let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-                self.canvas.circle(x, y, 9.5, self.accent());
+                self.canvas.fill(rect.inset(0.3), 0.0, self.accent());
             }
             let color = if today { self.design.on_accent } else { self.ink };
             self.canvas.text(rect, &day.to_string(), Text::Caption, color, Align::Center);
         }
     }
 
-    /// A ring that fills up, with a number inside.
+    /// A thin ring that fills up, with a number inside.
     fn gauge(&self, x: f32, y: f32, radius: f32, part: f32, color: Color, text: &str) {
         // The colour must be visible on the panel on its own.
         let panel = self.design.theme.color.surface_raised;
-        self.canvas.ring(x, y, radius, 8.0, 1.0, self.ink.fade(0.12));
-        self.canvas.ring(x, y, radius, 8.0, part, color.readable_on(&[panel], 3.0));
-        self.big(text, radius * 0.5, x, y, Align::Center);
+        self.canvas.ring(x, y, radius, 1.2, 1.0, self.ink.fade(0.35));
+        self.canvas.ring(x, y, radius, 4.0, part, color.readable_on(&[panel], 3.0));
+        self.big(text, radius * 0.54, x, y, Align::Center);
     }
 
     /// The livelier colour of a status. `gauge` darkens it if it has to.
@@ -607,10 +665,12 @@ impl Pen<'_> {
         }
     }
 
+    /// The number, and a cell that is as full as the battery.
     fn battery(&self, battery: Option<Battery>) {
-        let (x, y) = self.middle();
-        let below = Rect::new(self.card.x, self.card.bottom() - 34.0, self.card.w, 20.0);
+        let left = self.card.x + 18.0;
+        let below = Rect::new(left, self.card.bottom() - 32.0, self.card.w - 30.0, 18.0);
         let Some(Battery { percent, charging }) = battery else {
+            let (x, y) = self.middle();
             self.canvas.icon(Icon::Battery, x, y - 12.0, 44.0, self.ink, self.accent(), self.design.icons);
             self.canvas.text(below, "No battery", Text::Label, self.quiet, Align::Center);
             return;
@@ -618,14 +678,25 @@ impl Pen<'_> {
         let part = f32::from(percent) / 100.0;
         // A low battery is the same kind of warning as a high load.
         let tone = if charging || part > 0.25 { Tone::Success } else { load_tone(1.0 - part) };
-        self.gauge(x, y - 12.0, 42.0, part, self.status(tone), &format!("{percent}%"));
+        let how = Lettering { font: self.face(), size: 66.0, weight: 300, narrow: true, spacing: -1.0 };
+        let place = (left - 2.0, self.card.y + 48.0);
+        let number = self.sign(&percent.to_string(), &how, place, Align::Left, self.ink);
+        let unit = Rect::new(number.right() + 3.0, self.card.y + 24.0, 20.0, 18.0);
+        self.canvas.text(unit, "%", Text::Label, self.quiet, Align::Left);
+        let cell = Rect::new(left, self.card.y + 92.0, self.card.w - 42.0, 20.0);
+        self.canvas.outline(cell, 0.0, 1.4, self.ink.fade(0.75));
+        self.canvas.fill(Rect::new(cell.right() + 1.0, cell.y + 6.0, 3.0, 8.0), 0.0, self.ink.fade(0.75));
+        let inner = cell.inset(3.0);
+        let panel = self.design.theme.color.surface_raised;
+        let color = self.status(tone).readable_on(&[panel], 3.0);
+        self.canvas.fill(Rect { w: inner.w * part, ..inner }, 0.0, color);
         let text = match (charging, percent) {
             (true, 100) => "Full",
             (true, _) => "Plugged in",
             (false, 0..=20) => "Running low",
             _ => "On battery",
         };
-        self.canvas.text(below, text, Text::Label, self.quiet, Align::Center);
+        self.canvas.text(below, text, Text::Label, self.quiet, Align::Left);
     }
 
     fn focus(&self, focus: &Focus, touch: &mut Touch) -> Next {
@@ -732,7 +803,7 @@ mod tests {
     #[test]
     fn all_widgets_find_places_without_overlap() {
         // All of them on a large screen, and as many as people would use on a small one.
-        for (screen, count) in [((3840.0, 2160.0), 42), (SCREEN, 12), ((1280.0, 720.0), 8)] {
+        for (screen, count) in [((3840.0, 2160.0), 48), (SCREEN, 12), ((1280.0, 720.0), 8)] {
             let mut taken = vec![notch_area(screen, 1.0)];
             for kind in Widget::ALL.into_iter().take(count) {
                 let size = kind.size();

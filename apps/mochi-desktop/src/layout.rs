@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, w};
 
 use crate::native::{self, Switches};
+use crate::setups::Room;
 
 /// Rounding may let neighbours share a pixel.
 const SLACK: f32 = 1.5;
@@ -27,6 +28,14 @@ pub struct Screen {
     pub scale: f32,
     /// The part that a taskbar needs which hides by itself now.
     pub hidden_bar: Option<Rect>,
+}
+
+impl Screen {
+    /// The 2 of `\\.\DISPLAY2`. Windows keeps it for a screen at the same socket.
+    pub fn number(&self) -> u8 {
+        let digits: String = self.name.chars().skip_while(|c| !c.is_ascii_digit()).collect();
+        digits.parse().unwrap_or(0)
+    }
 }
 
 /// What the program knows about the screens and about Windows.
@@ -45,6 +54,33 @@ impl Outside {
     /// The screen with this name, or else the main one.
     pub fn screen(&self, name: &str) -> Option<&Screen> {
         self.screens.iter().find(|screen| screen.name == name).or(self.screens.first())
+    }
+
+    /// The screen with this number, or the main one for `None`. A number whose screen is
+    /// not there gives nothing.
+    pub fn numbered(&self, number: Option<u8>) -> Option<&Screen> {
+        match number {
+            Some(number) => self.screens.iter().find(|screen| screen.number() == number),
+            None => self.screens.first(),
+        }
+    }
+
+    /// The room for widgets on each screen.
+    pub fn rooms(&self) -> Vec<Room> {
+        let mut rooms = Vec::new();
+        for screen in &self.screens {
+            let (free, scale) = (screen.free, screen.scale);
+            rooms.push(Room { screen: Some(screen.number()), free, scale });
+            if screen.main {
+                rooms.push(Room { screen: None, free, scale });
+            }
+        }
+        rooms
+    }
+
+    /// The screen that a point lies on.
+    pub fn screen_at(&self, x: f32, y: f32) -> Option<&Screen> {
+        self.screens.iter().find(|screen| screen.whole.contains(x, y))
     }
 }
 

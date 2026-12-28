@@ -1,6 +1,8 @@
 //! Draws MOCHI Design primitives with Direct2D. All coordinates are DIPs.
 
+mod outline;
 mod png;
+pub mod solid;
 mod surface;
 mod video;
 
@@ -17,7 +19,8 @@ use mochi_design::mascot::{self, Expression};
 use mochi_design::prefs::{DEFAULT_FONT, Design, IconStyle};
 use mochi_design::shape::{Path, Point, Segment, Shape};
 use mochi_design::theme::{MascotPalette, Scene};
-use mochi_design::tokens::{Elevation, Text, Weight, size};
+use mochi_design::tokens::{Elevation, Sign, Text, Weight, size};
+use mochi_design::wordmark;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -674,6 +677,17 @@ impl<'a> Canvas<'a> {
         self.placed(x * (1.0 - scale) + shift.0, y * (1.0 - scale) + shift.1, scale, draw);
     }
 
+    /// How many pixels there are for one unit here.
+    pub fn pixels(&self) -> f32 {
+        let (mut place, mut dpi, mut same) = (Matrix3x2::identity(), 96.0, 96.0);
+        // SAFETY: valid out pointers.
+        unsafe {
+            self.target.GetTransform(&mut place);
+            self.target.GetDpi(&mut dpi, &mut same);
+        }
+        place.m11.hypot(place.m12) * dpi / 96.0
+    }
+
     /// Runs `draw` with the origin moved to `(x, y)` and everything scaled.
     pub fn placed(&self, x: f32, y: f32, scale: f32, draw: impl FnOnce()) {
         let mut before = Matrix3x2::identity();
@@ -911,6 +925,60 @@ impl<'a> Canvas<'a> {
                 self.shape(&stroke.shape, self.paint(ink), Some(width));
             }
         });
+    }
+
+    /// Large type with its top-left corner at `(x, y)`. It gets smaller if it would be wider
+    /// than `most`. Returns the room it took.
+    pub fn sign(&self, text: &str, sign: Sign, (x, y): (f32, f32), most: f32, color: Color) -> Rect {
+        let spec = sign.spec();
+        let font = self.font.borrow();
+        let how = |size: f32| Lettering {
+            font: &font,
+            size,
+            weight: spec.weight,
+            narrow: false,
+            spacing: spec.spacing * size / spec.size,
+        };
+        let made = self.try_make(|| {
+            let block = self.res.wrapped(text, 10_000.0, Align::Left, &how(spec.size), spec.leading)?;
+            if block.width <= most {
+                return Ok(block);
+            }
+            self.res.wrapped(text, 10_000.0, Align::Left, &how(spec.size * most / block.width), spec.leading)
+        });
+        let Some(block) = made else { return Rect::new(x, y, 0.0, 0.0) };
+        self.block(&block, x, y, color);
+        Rect::new(x, y, block.width, block.height)
+    }
+
+    /// The word MOCHI, `height` DIPs high. With a palette the O is Mochi itself, and
+    /// without one it is only the cloud in the colour of the letters. Returns its width.
+    pub fn wordmark(
+        &self,
+        (x, y): (f32, f32),
+        height: f32,
+        ink: Color,
+        mochi: Option<(&MascotPalette, Expression, f32)>,
+    ) -> f32 {
+        let scale = height / wordmark::HEIGHT;
+        let (left, width) = wordmark::CLOUD;
+        let part = width / mascot::WIDTH;
+        // The base of the cloud stands where the letters stand.
+        let top = wordmark::HEIGHT - 88.0 * part;
+        self.placed(x, y, scale, || {
+            for stroke in wordmark::strokes() {
+                self.shape(&stroke, self.paint(ink), Some(wordmark::LINE));
+            }
+            match mochi {
+                Some((palette, face, blink)) => self.mascot(left, top, width, face, blink, palette),
+                None => self.placed(left, top, part, || {
+                    for blob in mascot::silhouette() {
+                        self.shape(&blob, self.paint(ink), None);
+                    }
+                }),
+            }
+        });
+        wordmark::WIDTH * scale
     }
 
     /// Mochi, `width` DIPs wide with the top-left corner at `(x, y)`.

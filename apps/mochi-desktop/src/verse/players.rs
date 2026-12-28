@@ -70,14 +70,30 @@ pub struct Stage<'a> {
 #[derive(Default)]
 pub struct Keep {
     pub player: Player,
+    /// The composition, if there is one instead of a player.
+    pub stage: super::stage::Props,
     /// How far the capsule is open.
     open: f32,
+    /// Where the pointer was moved to last, and when.
+    hand: Option<((f32, f32), f32)>,
 }
 
 impl Keep {
     /// The graphics device is gone.
     pub fn forget(&mut self) {
         self.player.forget();
+        self.stage.forget();
+    }
+
+    /// For how many more seconds controls should be seen. They go when the pointer rests.
+    pub fn hand(&mut self, pointer: Option<(f32, f32)>, time: f32) -> Option<f32> {
+        let at = pointer?;
+        let moved = self.hand.is_none_or(|(old, _)| (old.0 - at.0).hypot(old.1 - at.1) > 2.0);
+        if moved {
+            self.hand = Some((at, time));
+        }
+        let left = self.hand.map_or(0.0, |(_, since)| since + 2.8 - time);
+        (left > 0.0).then_some(left)
     }
 
     /// The capsule is on its way.
@@ -518,12 +534,8 @@ impl Stage<'_> {
         let dark =
             [(0.0, Color::BLACK.fade(0.18)), (0.6, Color::BLACK.fade(0.24)), (1.0, Color::BLACK.fade(0.52))];
         canvas.gradient(r, 0.0, &dark, (0.0, r.y), (0.0, r.bottom()));
+        self.closing(touch);
         let look = Look::ON_DARK;
-        let close = Rect::new(r.right() - 64.0, r.y + 24.0, 40.0, 40.0);
-        let state = touch.target(close, Action::Choose(Choice::Music(Change::Full)));
-        canvas.circle(close.x + 20.0, close.y + 20.0, 20.0, Color::WHITE.fade(0.14 * state.hover));
-        let ink = look.ink.fade(0.8);
-        canvas.icon(Icon::Close, close.x + 20.0, close.y + 20.0, 18.0, ink, ink, IconStyle::Line);
         let Some(playing) = self.playing else {
             self.text(r, "Play a song in any app", Text::Title, look.ink, Align::Center);
             return Rect::default();
@@ -537,6 +549,36 @@ impl Stage<'_> {
             self.artwork(p, Rect::new(x, foot, 76.0, 76.0), 4.0, &look);
             x += 76.0 + GRID * 2.5;
         }
+        self.buttons(p, touch, playing, (x, foot));
+        Rect::new(r.x, r.y + 72.0, r.w, (foot - r.y - 104.0).max(1.0))
+    }
+
+    /// The controls over a composition that fills the screen: a dark strip at the foot.
+    pub fn console(&self, p: &mut Player, touch: &mut Touch) {
+        let r = self.area;
+        self.closing(touch);
+        if let Some(playing) = self.playing {
+            let foot = r.bottom() - 104.0;
+            self.canvas.fill(Rect::new(r.x, foot, r.w, 104.0), 0.0, Color::rgb(14, 14, 16).fade(0.94));
+            self.buttons(p, touch, playing, (r.x + GRID * 5.0, foot + 6.0));
+        }
+    }
+
+    /// The button that ends the full screen.
+    fn closing(&self, touch: &mut Touch) {
+        let (canvas, r) = (self.canvas, self.area);
+        let look = Look::ON_DARK;
+        let close = Rect::new(r.right() - 64.0, r.y + 24.0, 40.0, 40.0);
+        let state = touch.target(close, Action::Choose(Choice::Music(Change::Full)));
+        canvas.circle(close.x + 20.0, close.y + 20.0, 20.0, Color::rgb(24, 24, 28).fade(0.7));
+        canvas.circle(close.x + 20.0, close.y + 20.0, 20.0, Color::WHITE.fade(0.14 * state.hover));
+        let ink = look.ink.fade(0.8);
+        canvas.icon(Icon::Close, close.x + 20.0, close.y + 20.0, 18.0, ink, ink, IconStyle::Line);
+    }
+
+    /// Names, buttons, time and volume in one row that begins at `x`.
+    fn buttons(&self, p: &mut Player, touch: &mut Touch, playing: &Playing, (x, foot): (f32, f32)) {
+        let (canvas, r, look, pad) = (self.canvas, self.area, Look::ON_DARK, GRID * 5.0);
         let (title, by) = names(playing);
         let w = (r.w / 2.0 - 220.0 - (x - r.x)).max(60.0);
         self.text(Rect::new(x, foot + 14.0, w, 30.0), title, Text::Title, look.ink, Align::Left);
@@ -546,6 +588,5 @@ impl Stage<'_> {
         self.toggles(playing, touch, (middle - 112.0, foot + 22.0), (middle + 112.0, foot + 22.0), look.ink);
         p.progress(canvas, touch, &look, playing, Rect::new(middle - 180.0, foot + 56.0, 360.0, 18.0), true);
         self.volume(touch, Rect::new(r.right() - pad - 160.0, foot + 28.0, 160.0, 20.0), look.ink);
-        Rect::new(r.x, r.y + 72.0, r.w, (foot - r.y - 104.0).max(1.0))
     }
 }

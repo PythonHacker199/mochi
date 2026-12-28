@@ -104,6 +104,11 @@ fn body(grow: f32) -> [Shape; 6] {
     ]
 }
 
+/// Only the shape of Mochi, for one flat colour.
+pub fn silhouette() -> [Shape; 6] {
+    body(0.0)
+}
+
 /// Mochi's parts in paint order.
 ///
 /// `blink` closes the eyes from 0.0 (open) to 1.0 (shut).

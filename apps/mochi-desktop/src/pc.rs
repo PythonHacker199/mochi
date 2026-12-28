@@ -18,6 +18,7 @@ use windows::Win32::System::Time::*;
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::counters::{Counters, Wanted};
 use crate::facts::clock_text;
 
 /// How many readings the graphs show.
@@ -37,6 +38,17 @@ pub struct Pc {
     pub up: VecDeque<f32>,
     /// From 0 to 1, newest last.
     pub busy: VecDeque<f32>,
+    /// The memory in use, from 0 to 1.
+    pub held: VecDeque<f32>,
+    /// How busy the graphics card is, and what the drives read and write. Empty while
+    /// nobody wants to see it, or if Windows does not know.
+    pub graphics: VecDeque<f32>,
+    pub read: VecDeque<f32>,
+    pub written: VecDeque<f32>,
+    /// Degrees Celsius.
+    pub heat: Option<f32>,
+    /// Seconds between two readings.
+    pub every: f32,
     pub cores: Vec<f32>,
     pub drives: Vec<Drive>,
     /// Used and total, in bytes.
@@ -51,6 +63,7 @@ pub struct Pc {
 pub struct PcMeter {
     traffic: Option<(u64, u64, u64)>,
     cores: Vec<(i64, i64)>,
+    counters: Counters,
 }
 
 fn push(list: &mut VecDeque<f32>, value: f32) {
@@ -60,8 +73,44 @@ fn push(list: &mut VecDeque<f32>, value: f32) {
     list.push_back(value);
 }
 
+impl Pc {
+    /// How much time the graphs show.
+    pub fn window(&self) -> String {
+        let seconds = self.every.max(0.1) * (PAST - 1) as f32;
+        if seconds < 119.0 {
+            format!("last {seconds:.0} s")
+        } else {
+            format!("last {:.0} min", seconds / 60.0)
+        }
+    }
+}
+
 impl PcMeter {
-    pub fn read(&mut self, pc: &mut Pc) {
+    /// `every` is the time between two readings in seconds, and `wanted` what somebody
+    /// looks at besides the usual.
+    pub fn read(&mut self, pc: &mut Pc, every: f32, wanted: Wanted) {
+        if pc.every != every {
+            // A line whose points are not equally far apart would be a wrong one.
+            for list in [&mut pc.down, &mut pc.up, &mut pc.busy, &mut pc.held] {
+                list.clear();
+            }
+        }
+        if self.counters.want(wanted) || pc.every != every {
+            for list in [&mut pc.graphics, &mut pc.read, &mut pc.written] {
+                list.clear();
+            }
+            pc.heat = None;
+        }
+        pc.every = every;
+        let counted = self.counters.read();
+        if let Some(part) = counted.graphics {
+            push(&mut pc.graphics, part);
+        }
+        if let Some((read, written)) = counted.drives {
+            push(&mut pc.read, read);
+            push(&mut pc.written, written);
+        }
+        pc.heat = counted.heat;
         // SAFETY: plain query.
         let now = unsafe { GetTickCount64() };
         pc.on_for = now / 1000;
@@ -83,6 +132,7 @@ impl PcMeter {
         // SAFETY: the out pointer is to a local with its size filled in.
         if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
             pc.memory = (memory.ullTotalPhys - memory.ullAvailPhys, memory.ullTotalPhys);
+            push(&mut pc.held, pc.memory.0 as f32 / pc.memory.1.max(1) as f32);
         }
         if pc.processor.is_empty() {
             let cpu = w!(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
@@ -268,9 +318,11 @@ mod tests {
     #[test]
     fn this_pc_tells_about_itself() {
         let (mut meter, mut pc) = (PcMeter::default(), Pc::default());
-        meter.read(&mut pc);
+        meter.read(&mut pc, 2.0, Wanted::default());
         std::thread::sleep(std::time::Duration::from_millis(60));
-        meter.read(&mut pc);
+        meter.read(&mut pc, 2.0, Wanted::default());
+        assert_eq!(pc.window(), "last 94 s");
+        assert!(pc.graphics.is_empty() && pc.heat.is_none(), "nobody wants to see it");
         assert!(!pc.cores.is_empty() && pc.cores.iter().all(|core| (0.0..=1.0).contains(core)), "{pc:?}");
         assert!(pc.drives.iter().any(|drive| drive.used > 0 && drive.used < drive.total));
         assert!(pc.memory.0 > 0 && pc.memory.0 < pc.memory.1 && pc.on_for > 0 && pc.down.len() == 1);

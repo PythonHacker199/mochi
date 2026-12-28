@@ -16,13 +16,14 @@ use crate::ask::{self, Field};
 use crate::media::{Command, lyrics_file};
 use crate::menu::{self, Choice};
 use crate::studio::Page;
+use crate::studio::easel::{Easel, Source};
 use crate::studio::music::Part as Tab;
 use crate::touch::Action;
 use crate::verse::desk;
 use crate::verse::players::Keep as Player;
 use crate::verse::visuals::SILENCE;
 use crate::verse::words::Words as Lines;
-use crate::verse::{self, Change, Desk, Keys, MOST_DELAY, Quality, Saved, Show};
+use crate::verse::{self, Change, Desk, Keys, MOST_DELAY, Quality, Saved, Show, Work};
 
 /// How long a player stays after the music has stopped, in milliseconds.
 const REST_TIME: u32 = 20_000;
@@ -115,7 +116,7 @@ impl Verse {
 }
 
 /// Where the own mixes are kept.
-fn mixes(file: &std::path::Path) -> PathBuf {
+pub(super) fn mixes(file: &std::path::Path) -> PathBuf {
     file.with_file_name("music-themes")
 }
 
@@ -167,7 +168,8 @@ impl Shell {
         let mut taken: Vec<Rect> =
             self.notch_place().into_iter().chain(self.dock_place()).chain(cards).collect();
         let verse = &mut self.verse;
-        if mix.show_player {
+        let piece = options.piece();
+        if mix.show_player && piece.is_none() {
             let moved = options.player_moved;
             match verse::arrange(mix.player.size(), mix.player_at, moved, &taken, free, scale) {
                 Some((rect, scale)) => {
@@ -183,15 +185,20 @@ impl Shell {
                 None => crowded.push("the music player".to_owned()),
             }
         }
-        if mix.lyrics || verse::has_visuals(&mix) {
-            let moved = options.lyrics_moved;
-            match verse::arrange(mix.look.size(), mix.lyrics_at, moved, &taken, free, scale) {
+        if piece.is_some() || mix.lyrics || verse::has_visuals(&mix) {
+            let (spot, moved) = (mix.lyrics_at, options.lyrics_moved);
+            let place = match piece {
+                Some(piece) => verse::place_piece(piece, spot, moved, &taken, free, (scale, screen.scale)),
+                None => verse::arrange(mix.look.size(), spot, moved, &taken, free, scale),
+            };
+            match place {
                 Some((rect, scale)) => {
                     verse.words.dpi = scale * 96.0;
                     let (at, size) = ((rect.x as i32, rect.y as i32), (rect.w as i32, rect.h as i32));
                     verse.words.put(&self.gpu, at, size, None)?;
                     verse.words_at = Some(rect);
                 }
+                None if piece.is_some() => crowded.push("the composition".to_owned()),
                 None => crowded.push("the large lyrics".to_owned()),
             }
         }
@@ -235,9 +242,10 @@ impl Shell {
             && !self.settings.gaming
             && !full_screen
             && self.verse.full.is_none();
-        let sings = options.mix.lyrics && matches!(self.words, Words::Found(_));
+        let sings = options.sings() && matches!(self.words, Words::Found(_));
+        let whole = options.piece().is_some();
         let busy = self.verse.moving;
-        let words = busy || (music && (sings || verse::has_visuals(&options.mix)));
+        let words = busy || (music && (whole || sings || verse::has_visuals(&options.mix)));
         let player = may
             && options.mix.show_player
             && (music || !options.only_playing)
@@ -245,6 +253,9 @@ impl Shell {
         let words = may && words && self.verse.words_at.is_some();
         self.verse.player.show(player);
         self.verse.words.show(words);
+        if !words && self.verse.full.is_none() {
+            self.verse.keep.stage.forget();
+        }
         let_clicks_through(self.verse.words.hwnd, !busy);
         self.follow_pages((words && sings) || self.verse.in_front);
         self.refresh_sound();
@@ -254,7 +265,8 @@ impl Shell {
     pub(super) fn verse_listens(&self) -> bool {
         let seen = self.verse.player.shown || self.verse.words.shown;
         let seen = (seen && !self.verse_hidden()) || self.verse.in_front;
-        seen && self.settings.verse.dances() && self.playing.as_ref().is_some_and(Playing::runs)
+        let seen = (seen && self.settings.verse.dances()) || self.easel_listens();
+        seen && self.playing.as_ref().is_some_and(Playing::runs)
     }
 
     /// The music has started, stopped or changed.
@@ -335,11 +347,14 @@ impl Shell {
         // Without permission, or without sound, everything that follows it stands still.
         let listens = self.verse_listens();
         let bands = if listens { self.sound.bands() } else { SILENCE };
+        let heard = if listens { self.sound.heard() } else { None };
         let lyrics = if let Words::Found(lyrics) = &self.words { Some(lyrics) } else { None };
         let show = Show {
             res: &self.res,
             design: &self.design,
             mix: &options.mix,
+            piece: options.piece(),
+            heard: heard.as_deref(),
             playing: self.playing.as_ref(),
             lyrics,
             now: self.playing.as_ref().map_or(0.0, Playing::sung),
@@ -353,16 +368,16 @@ impl Shell {
             quality,
             elapsed,
         };
-        // Only the wallpaper of the main screen is known.
-        let main = self.verse_screen().is_some_and(|screen| screen.main);
+        let number = self.verse_screen().filter(|screen| !screen.main).map(Screen::number);
+        let known = self.knows_wall(number);
         let corner = |at: Option<Rect>, margin: f32| {
             at.map_or((0, 0), |r| ((r.x - margin) as i32, (r.y - margin) as i32))
         };
         let scale = self.verse.player.dpi / 96.0;
         let margin = (widgets::MARGIN * scale).round();
-        let player_whole = self.around(corner(self.verse.player_at, margin), scale);
+        let player_whole = self.around(number, corner(self.verse.player_at, margin), scale);
         let words_scale = self.verse.words.dpi / 96.0;
-        let words_whole = self.around(corner(self.verse.words_at, 0.0), words_scale);
+        let words_whole = self.around(number, corner(self.verse.words_at, 0.0), words_scale);
         let (gpu, res, design) = (&self.gpu, &self.res, &self.design);
         let verse = &mut self.verse;
         let mut more = false;
@@ -390,7 +405,7 @@ impl Shell {
         }
         if let Some(rect) = verse.player_at.filter(|_| desktop && verse.player.shown && verse.player.dirty) {
             let area = Rect::new(margin / scale, margin / scale, rect.w / scale, rect.h / scale);
-            let behind = self.backdrop.behind(player_whole).filter(|_| main);
+            let behind = self.backdrop.behind(player_whole).filter(|_| known);
             let (keep, upwards) = (&mut verse.keep, verse.upwards);
             let mut next = Next::Never;
             verse.player.draw(gpu, res, design, |canvas, touch| {
@@ -408,13 +423,16 @@ impl Shell {
         }
         if let Some(rect) = verse.words_at.filter(|_| desktop && verse.words.shown && verse.words.dirty) {
             let area = Rect::new(0.0, 0.0, rect.w / words_scale, rect.h / words_scale);
-            let behind = self.backdrop.behind(words_whole).filter(|_| main);
+            let behind = self.backdrop.behind(words_whole).filter(|_| known);
             let (keep, lines) = (&mut verse.keep, &mut verse.lines);
             let moving = verse.moving;
             let mut next = Next::Never;
             verse.words.draw(gpu, res, design, |canvas, touch| {
                 touch.targets.clear();
-                next = show.words(canvas, behind.as_ref(), area, keep, lines);
+                next = match show.piece {
+                    Some(piece) => show.piece(piece, canvas, behind.as_ref(), area, keep),
+                    None => show.words(canvas, behind.as_ref(), area, keep, lines),
+                };
                 if moving {
                     draw_moving(canvas, design, area, touch);
                 }
@@ -545,20 +563,29 @@ impl Shell {
             let sync = if let Words::Found(lyrics) = &self.words { Some(lyrics.sync) } else { None };
             (sync, by)
         });
-        let mine = self.verse.mine.iter().map(|(_, saved)| (saved.name.clone(), saved.mix)).collect();
+        let mine = self.verse.mine.iter().map(|(_, saved)| saved.clone()).collect();
         menu::Music { song, mine, away: self.verse.away }
     }
 
     /// Reads the list of own mixes again.
     pub(super) fn refresh_mine(&mut self) {
+        let easel = self.gallery.as_mut().map(|gallery| &mut gallery.studio.easel);
+        // The canvas counts them too. It must never save into another one.
+        let name = easel.as_ref().and_then(|easel| match easel.source {
+            Source::Mine(index) => self.verse.mine.get(index).map(|(_, saved)| saved.name.clone()),
+            _ => None,
+        });
         self.verse.mine = verse::mine(&mixes(&self.file));
+        if let Some((easel, name)) = easel.zip(name) {
+            easel.belongs_to(self.verse.mine.iter().position(|(_, saved)| saved.name == name));
+        }
     }
 
     /// Everything about MusicVerse that needs no window for an answer.
     pub(super) fn change_music(&mut self, change: Change) -> Result<()> {
         if self.settings.verse.apply(change) {
             // Whoever switches it on wants to see it.
-            if matches!(change, Change::On | Change::Preset(_)) {
+            if matches!(change, Change::On | Change::Preset(_) | Change::Stage(_) | Change::Staged) {
                 self.verse.away = false;
             }
             self.refresh_backdrop();
@@ -587,7 +614,7 @@ impl Shell {
             }
             Change::Mine(index) => {
                 if let Some((_, saved)) = self.verse.mine.get(index) {
-                    self.settings.verse.use_mix(saved.mix);
+                    self.settings.verse.use_saved(saved);
                     self.verse.away = false;
                 }
                 self.refresh_backdrop();
@@ -712,16 +739,14 @@ impl Shell {
     }
 
     pub(super) fn scroll_desk(&mut self, by: isize) {
-        if self.desk_is_open()
-            && let Some(desk) = &mut self.verse.desk
-        {
+        if let Some(desk) = &mut self.verse.desk {
             desk.scroll(by);
             self.animate_gallery();
         }
     }
 
     /// Whether the editor can be seen.
-    fn desk_is_open(&self) -> bool {
+    pub(super) fn desk_is_open(&self) -> bool {
         let studio = self.gallery.as_ref().map(|gallery| &gallery.studio);
         self.verse.desk.is_some()
             && studio.is_some_and(|studio| studio.page == Page::Music && studio.verse.part == Tab::Timing)
@@ -882,7 +907,7 @@ pub(super) fn desk_key(code: VIRTUAL_KEY) -> bool {
     true
 }
 
-fn tell(title: &str, text: &str) {
+pub(super) fn tell(title: &str, text: &str) {
     let (title, text) = (HSTRING::from(title), HSTRING::from(text));
     // SAFETY: the strings outlive the call.
     unsafe { MessageBoxW(Some(MAIN.get()), &text, &title, MB_OK | MB_ICONINFORMATION) };
@@ -904,6 +929,7 @@ pub(super) fn chosen(change: Change) {
         Change::Rename(index) => rename_mix(index),
         Change::Copy(index) => copy_mix(index),
         Change::Export => export_mix(),
+        Change::Work(work) => work_on(work),
         Change::Desk(Desk::Open) => open_desk(None),
         Change::Desk(Desk::Close) => {
             if may_replace(w!("The lyrics in the editor are not saved. Close it anyway?")) {
@@ -930,7 +956,7 @@ pub(super) fn chosen(change: Change) {
 }
 
 /// Asks for one thing in one row. `None` if it was cancelled or is empty.
-fn ask_line(title: &str, name: &str, text: &str, note: &str) -> Option<String> {
+pub(super) fn ask_line(title: &str, name: &str, text: &str, note: &str) -> Option<String> {
     let mut fields = [(name, Field::Line(text.to_owned()))];
     asking(|owner| ask::form(owner, title, &mut fields, note).then_some(()))?;
     let [(_, Field::Line(text))] = fields else { return None };
@@ -964,19 +990,86 @@ fn free_name(name: &str) -> String {
 fn save_mix() {
     let note = "It is kept as a small file that you can also give to somebody else.";
     let name = ask_line("Save this theme", "Name of your theme", &free_name("My theme"), note);
-    if let Some((name, mix)) = name.zip(with(|s| s.settings.verse.mix)) {
-        keep_mix(&Saved { name: name.chars().take(40).collect(), mix });
+    let now = with(|s| (s.settings.verse.mix, s.settings.verse.piece().cloned()));
+    if let Some((name, (mix, stage))) = name.zip(now) {
+        keep_mix(&Saved { name: name.chars().take(40).collect(), mix, stage });
     }
+}
+
+/// The canvas in the gallery.
+fn on_easel<T>(work: impl FnOnce(&mut Easel) -> T) -> Option<T> {
+    with(|s| s.gallery.as_mut().map(|gallery| work(&mut gallery.studio.easel))).flatten()
+}
+
+/// Does what the canvas cannot do alone.
+fn work_on(work: Work) {
+    let Some(Some(piece)) = on_easel(|easel| easel.draft.clone()) else { return };
+    let mix = with(|s| s.settings.verse.mix).unwrap_or_default();
+    match work {
+        Work::Use => {
+            on_easel(Easel::settle);
+            report(with(|s| {
+                s.settings.verse.use_piece(piece);
+                s.verse.away = false;
+                s.refresh_backdrop();
+                s.redraw_gallery();
+                s.save();
+                s.place()
+            }));
+        }
+        Work::Save => {
+            let mine = on_easel(|easel| easel.source);
+            let saved = mine.and_then(|source| match source {
+                Source::Mine(index) => with(|s| s.verse.mine.get(index).cloned()).flatten(),
+                _ => None,
+            });
+            let Some((_, saved)) = saved else { return work_on(Work::SaveAs) };
+            if keep_mix(&Saved { stage: Some(piece), ..saved }) {
+                on_easel(Easel::settle);
+            }
+        }
+        Work::SaveAs => {
+            let note = "It is kept as a small file that you can also give to somebody else.";
+            let suggested = free_name(piece.from.label());
+            let Some(name) = ask_line("Save this composition", "Name", &suggested, note) else { return };
+            let name = free_name(&name.chars().take(40).collect::<String>());
+            if keep_mix(&Saved { name: name.clone(), mix, stage: Some(piece) }) {
+                let index = with(|s| s.verse.mine.iter().position(|(_, saved)| saved.name == name)).flatten();
+                on_easel(|easel| {
+                    easel.source = index.map_or(easel.source, Source::Mine);
+                    easel.settle();
+                });
+            }
+        }
+        Work::Export => export(Saved { name: piece.from.label().to_owned(), mix, stage: Some(piece) }),
+        Work::Words => {
+            let Some(Some(old)) = on_easel(|easel| easel.words()) else { return };
+            if let Some(words) = ask_line("Words on the canvas", "Words", &old, "") {
+                on_easel(|easel| easel.write(words));
+            }
+        }
+    }
+    with(Shell::animate_gallery);
 }
 
 fn rename_mix(index: usize) {
     let Some((file, saved)) = with(|s| s.verse.mine.get(index).cloned()).flatten() else { return };
     let Some(name) = ask_line("Rename this theme", "New name", &saved.name, "") else { return };
     let name: String = name.chars().take(40).collect();
-    if name != saved.name && keep_mix(&Saved { name: free_name(&name), ..saved }) {
+    let new = free_name(&name);
+    if name != saved.name && keep_mix(&Saved { name: new.clone(), ..saved.clone() }) {
         // Only when the new one is there.
         let _ = std::fs::remove_file(file);
         with(|s| {
+            let place = |s: &Shell, name: &str| s.verse.mine.iter().position(|(_, saved)| saved.name == name);
+            let old = place(s, &saved.name);
+            let new = place(s, &new);
+            if let Some(gallery) = &mut s.gallery {
+                let easel = &mut gallery.studio.easel;
+                if matches!(easel.source, Source::Mine(index) if Some(index) == old) {
+                    easel.belongs_to(new);
+                }
+            }
             s.refresh_mine();
             s.redraw_gallery();
         });
@@ -991,20 +1084,27 @@ fn copy_mix(index: usize) {
 
 /// Writes the theme that is shown to a place of the person's choice.
 fn export_mix() {
-    let Some((mix, name)) = with(|s| {
-        let mix = s.settings.verse.mix;
-        let own =
-            s.verse.mine.iter().find(|(_, saved)| saved.mix == mix).map(|(_, saved)| saved.name.clone());
-        (mix, own.unwrap_or_else(|| "My theme".to_owned()))
-    }) else {
-        return;
-    };
+    let now = with(|s| {
+        let options = &s.settings.verse;
+        let mut mine = s.verse.mine.iter().map(|(_, saved)| saved);
+        let own = mine.find(|saved| options.uses(&saved.mix, saved.stage.as_ref())).cloned();
+        let name = "My theme".to_owned();
+        own.unwrap_or_else(|| Saved { name, mix: options.mix, stage: options.piece().cloned() })
+    });
+    if let Some(saved) = now {
+        export(saved);
+    }
+}
+
+/// Writes a theme to a place of the person's choice.
+fn export(saved: Saved) {
+    let Saved { name, mix, stage } = saved;
     let Some(file) = asking(|owner| ask::place(owner, "Export this theme", &name, ("Themes", "toml"))) else {
         return;
     };
     let file = PathBuf::from(file);
     let name = file.file_stem().map_or(name, |stem| stem.to_string_lossy().into_owned());
-    let text = toml::to_string(&Saved { name, mix }).map_err(std::io::Error::other);
+    let text = toml::to_string(&Saved { name, mix, stage }).map_err(std::io::Error::other);
     if let Err(error) = text.and_then(|text| std::fs::write(&file, text)) {
         tell("The theme was not exported", &error.to_string());
     }
@@ -1018,7 +1118,7 @@ fn bring_mix() {
     let brought = Saved::read(std::path::Path::new(&file)).and_then(|saved| {
         with(|s| {
             saved.write(&mixes(&s.file)).map_err(|error| error.to_string())?;
-            s.settings.verse.use_mix(saved.mix);
+            s.settings.verse.use_saved(&saved);
             s.verse.away = false;
             s.refresh_mine();
             s.refresh_backdrop();
@@ -1181,7 +1281,7 @@ fn draw_moving(canvas: &Canvas, design: &Design, area: Rect, touch: &mut Touch) 
     let words = Rect::new(area.x + 18.0, area.y + 12.0, area.w - 130.0, 28.0);
     canvas.fill(Rect { w: 236.0, ..words }, 14.0, color.surface_raised);
     let inner = Rect { x: words.x + 14.0, w: 220.0, ..words };
-    canvas.text(inner, "Drag the lyrics where you like", Text::Label, color.text, Align::Left);
+    canvas.text(inner, "Drag it where you like", Text::Label, color.text, Align::Left);
     let done = Rect::new(area.right() - 92.0, area.y + 10.0, 78.0, 32.0);
     let choice = Choice::Music(Change::MoveLyrics);
     chip(canvas, design, touch, done, "Done", choice);

@@ -9,7 +9,7 @@ use std::f32::consts::TAU;
 use mochi_design::Color;
 use mochi_design::mascot::Expression;
 use mochi_design::prefs::Design;
-use mochi_design::shape::{Path, Shape};
+use mochi_design::shape::{Path, Point, Shape};
 use mochi_paint::{Align, Block, Canvas, Rect, Resources};
 
 use crate::sound::{BANDS, Bands};
@@ -26,10 +26,54 @@ pub enum Scene {
     Waves,
     Code,
     Sound,
+    /// Compositions of flat planes. They change so slowly that nobody sees it happen.
+    Court,
+    Dusk,
+    Room,
+    Grid,
+    Letters,
+}
+
+/// Wallpapers that belong together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collection {
+    Architecture,
+    Nature,
+    Sky,
+    Graphic,
+}
+
+impl Collection {
+    pub const ALL: [Self; 4] = [Self::Architecture, Self::Nature, Self::Sky, Self::Graphic];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Architecture => "Architecture",
+            Self::Nature => "Nature",
+            Self::Sky => "Sky",
+            Self::Graphic => "Graphic",
+        }
+    }
+
+    pub const fn about(self) -> &'static str {
+        match self {
+            Self::Architecture => "Walls, light and long shadows",
+            Self::Nature => "Water, snow, petals and trees",
+            Self::Sky => "Clouds by day, stars by night",
+            Self::Graphic => "Type, shapes and signs",
+        }
+    }
+
+    pub fn scenes(self) -> impl Iterator<Item = Scene> {
+        Scene::ALL.into_iter().filter(move |scene| scene.collection() == self)
+    }
 }
 
 impl Scene {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 15] = [
+        Self::Court,
+        Self::Dusk,
+        Self::Room,
         Self::Clouds,
         Self::Stars,
         Self::Aurora,
@@ -38,9 +82,41 @@ impl Scene {
         Self::Petals,
         Self::Fireflies,
         Self::Waves,
+        Self::Grid,
+        Self::Letters,
         Self::Code,
         Self::Sound,
     ];
+
+    pub const fn collection(self) -> Collection {
+        match self {
+            Self::Court | Self::Dusk | Self::Room => Collection::Architecture,
+            Self::Snow | Self::Petals | Self::Fireflies | Self::Waves | Self::Rain => Collection::Nature,
+            Self::Clouds | Self::Stars | Self::Aurora => Collection::Sky,
+            Self::Grid | Self::Letters | Self::Code | Self::Sound => Collection::Graphic,
+        }
+    }
+
+    /// About the darkest and the lightest colour of it, to choose an ink before it is drawn.
+    pub const fn tones(self, dark: bool) -> (Color, Color) {
+        match (self, dark) {
+            (Self::Clouds | Self::Court | Self::Grid | Self::Letters | Self::Room, false)
+            | (Self::Petals, _) => (Color::rgb(190, 205, 226), Color::rgb(250, 248, 246)),
+            (Self::Waves | Self::Dusk, _) => (Color::rgb(28, 30, 60), Color::rgb(214, 142, 132)),
+            (Self::Snow, _) => (Color::rgb(44, 62, 110), Color::rgb(170, 190, 226)),
+            _ => (Color::rgb(10, 14, 30), Color::rgb(70, 82, 118)),
+        }
+    }
+
+    /// Milliseconds between two pictures. What hardly moves needs few of them.
+    pub const fn pace(self) -> u32 {
+        match self {
+            Self::Court | Self::Dusk | Self::Room | Self::Grid => 1000,
+            // Only Mochi blinks there.
+            Self::Letters => 100,
+            _ => 33,
+        }
+    }
 
     /// The name in the settings file.
     pub const fn slug(self) -> &'static str {
@@ -55,6 +131,11 @@ impl Scene {
             Self::Waves => "waves",
             Self::Code => "code",
             Self::Sound => "sound",
+            Self::Court => "court",
+            Self::Dusk => "dusk",
+            Self::Room => "room",
+            Self::Grid => "grid",
+            Self::Letters => "letters",
         }
     }
 
@@ -70,6 +151,11 @@ impl Scene {
             Self::Waves => "Evening sea",
             Self::Code => "Falling code",
             Self::Sound => "Dancing Mochi",
+            Self::Court => "White court",
+            Self::Dusk => "City at dusk",
+            Self::Room => "Grey room",
+            Self::Grid => "Open grid",
+            Self::Letters => "Big letters",
         }
     }
 
@@ -131,11 +217,187 @@ impl Painter {
             Scene::Waves => stage.waves(),
             Scene::Code => stage.code(res, &self.signs),
             Scene::Sound => stage.sound(design, bands),
+            Scene::Court => stage.court(design),
+            Scene::Dusk => stage.dusk(),
+            Scene::Room => stage.room(design),
+            Scene::Grid => stage.grid(design),
+            Scene::Letters => stage.letters(design),
         });
     }
 }
 
 impl Stage<'_> {
+    fn plane(&self, points: &[(f32, f32)], color: Color) {
+        let at = |(x, y): (f32, f32)| (x * self.w, y * self.h);
+        let first = at(points[0]);
+        let path = points[1..].iter().fold(Path::start(first.0, first.1), |path, point| {
+            let (x, y) = at(*point);
+            path.to(x, y)
+        });
+        self.canvas.fill_shape(&Shape::Path(path.close()), color);
+    }
+
+    /// An opening with a round top. `x` is its middle; everything is in heights of the screen.
+    fn arch(&self, x: f32, top: f32, half: f32, foot: f32, color: Color) {
+        let (x, half, top, foot) = (x, half * self.h, top * self.h, foot * self.h);
+        let round = Path::arc(Point(x, top + half), half, half, 180.0, 180.0);
+        self.canvas.fill_shape(&Shape::Path(round.to(x + half, foot).to(x - half, foot).close()), color);
+    }
+
+    /// Two walls, a stair and an opening to the sky. The shadow goes with the sun.
+    fn court(&self, design: &Design) {
+        let night = design.theme.is_dark();
+        let [sky, wall, shade, floor, deep, step] = if night {
+            [0x26315A, 0x4A5070, 0x363B58, 0x2C3048, 0x1C2036, 0x5B6284].map(rgb)
+        } else {
+            [0xA8D8F0, 0xF4F2EC, 0xDDD9D0, 0xE9E6DE, 0xB9C3CE, 0xFFFFFF].map(rgb)
+        };
+        let (w, h) = (self.w, self.h);
+        let ratio = h / w;
+        self.canvas.fill(Rect::new(0.0, 0.0, w, h), 0.0, sky);
+        // The low wall on the right, with the sky above it.
+        self.plane(&[(0.56, 0.46), (1.0, 0.40), (1.0, 1.0), (0.56, 1.0)], shade);
+        self.plane(&[(0.56, 0.46), (1.0, 0.40), (1.0, 0.415), (0.56, 0.478)], step);
+        // The high wall on the left, and a way through it.
+        self.plane(&[(0.0, 0.0), (0.56, 0.0), (0.56, 1.0), (0.0, 1.0)], wall);
+        let middle = w * 0.27;
+        self.arch(middle, 0.20, 0.17, 0.80, deep);
+        self.arch(middle + 0.045 * h, 0.235, 0.135, 0.80, sky);
+        // The sun needs an hour from one side to the other.
+        let sun = (self.t / 3600.0 * TAU).sin() * 0.05;
+        let dark = rgb(0x1B2440).fade(if night { 0.30 } else { 0.10 });
+        self.plane(&[(0.40 + sun, 0.0), (0.56, 0.0), (0.56, 0.80), (0.47 + sun, 0.80)], dark);
+        self.plane(&[(0.56, 0.478), (0.70 + sun, 0.458), (0.86 + sun, 0.80), (0.56, 0.80)], dark);
+        self.plane(&[(0.0, 0.80), (1.0, 0.80), (1.0, 1.0), (0.0, 1.0)], floor);
+        self.plane(
+            &[(0.12 + sun, 0.80), (0.42 + sun, 0.80), (0.60 + sun * 2.0, 1.0), (0.24 + sun * 2.0, 1.0)],
+            dark,
+        );
+        let count = 7usize;
+        for i in 0..count {
+            let (left, rise) = (0.60 + 0.05 * i as f32, 0.8 - 0.044 * (i + 1) as f32);
+            let edge = left + 0.05 * (count - i) as f32;
+            self.plane(&[(left, rise), (edge, rise), (edge, rise + 0.044), (left, rise + 0.044)], wall);
+            self.plane(&[(left, rise), (edge, rise), (edge, rise + 0.010), (left, rise + 0.010)], step);
+        }
+        // Somebody has found the best seat.
+        let size = 0.085 * h;
+        let seat = (0.60 + 0.05 * 4.0 + 0.004) * w;
+        let top = (0.8 - 0.044 * 5.0) * h - size * 88.0 / 120.0;
+        let face = if night { Expression::Sleepy } else { Expression::Calm };
+        if size * ratio > 0.0 {
+            self.canvas.mascot(seat, top, size, face, 0.0, &design.theme.mascot);
+        }
+    }
+
+    /// Flat bands of an evening sky behind three rows of houses.
+    fn dusk(&self) {
+        let bands = [0x141832, 0x1F2347, 0x3A2F5E, 0x6A4270, 0xA85B72, 0xE08B70, 0xF4B98A];
+        let mut top = 0.0;
+        for (i, color) in bands.into_iter().enumerate() {
+            let tall = 0.20 - 0.018 * i as f32;
+            self.canvas.fill(Rect::new(0.0, top * self.h, self.w, self.h), 0.0, rgb(color));
+            top += tall;
+        }
+        self.canvas.circle(self.w * 0.30, self.h * 0.66, self.h * 0.13, rgb(0xFBE0B4));
+        let rows = [(0x4A2F58, 26, 0.60, 0.20), (0x2A2145, 19, 0.70, 0.22), (0x12122A, 13, 0.80, 0.20)];
+        for (row, (color, count, level, spread)) in rows.into_iter().enumerate() {
+            let mut x = -0.01f32;
+            for i in 0..count * 2 {
+                if x > 1.0 {
+                    break;
+                }
+                let key = row * 100 + i;
+                let wide = (0.6 + 0.9 * chance(key, 1)) / count as f32;
+                let tall = level - spread * chance(key, 2).powi(2);
+                let house = Rect::new(x * self.w, tall * self.h, wide * self.w + 1.0, self.h);
+                self.canvas.fill(house, 0.0, rgb(color));
+                if row > 0 {
+                    self.windows(house, key, row);
+                }
+                x += wide;
+            }
+        }
+    }
+
+    /// Lit windows. Now and then somebody comes home, or goes to bed.
+    fn windows(&self, house: Rect, key: usize, row: usize) {
+        let step = self.h * (0.016 + 0.006 * row as f32);
+        let (columns, floors) =
+            (((house.w - step) / step) as usize, ((self.h - house.y) / (step * 1.5)) as usize);
+        for column in 0..columns.min(24) {
+            for floor in 0..floors.min(22) {
+                let window = key * 577 + column * 31 + floor;
+                let round = (self.t / 90.0 + chance(window, 5)).floor() as u32;
+                if chance(window, 7 + round % 64) > 0.17 {
+                    continue;
+                }
+                let place =
+                    (house.x + step * (column as f32 + 0.75), house.y + step * 1.5 * (floor as f32 + 0.6));
+                let light = if chance(window, 6) > 0.8 { rgb(0xA8D8F0) } else { rgb(0xF6CF94) };
+                let lit = Rect::new(place.0, place.1, step * 0.45, step * 0.62);
+                self.canvas.fill(lit, 0.0, light.fade(0.45 + 0.4 * chance(window, 8)));
+            }
+        }
+    }
+
+    /// A disc behind a slab, in greys only.
+    fn room(&self, design: &Design) {
+        let dark = design.theme.is_dark();
+        let [wall, floor, disc, slab, side, shadow] = if dark {
+            [0x1C1C20, 0x141417, 0x3A3A41, 0x2A2A2F, 0x222226, 0x0C0C0E].map(rgb)
+        } else {
+            [0xDEDEE1, 0xCDCDD2, 0xF6F6F7, 0xEAEAEC, 0xC2C2C8, 0xAFAFB6].map(rgb)
+        };
+        let (w, h) = (self.w, self.h);
+        self.canvas.fill(Rect::new(0.0, 0.0, w, h), 0.0, wall);
+        self.canvas.fill(Rect::new(0.0, h * 0.78, w, h * 0.22), 0.0, floor);
+        let slow = (self.t / 1800.0 * TAU).sin();
+        let x = w * (0.36 + 0.02 * slow);
+        self.canvas.circle(x, h * 0.44, h * 0.30, disc);
+        self.plane(
+            &[(0.40, 0.78), (0.56, 0.78), (0.80 + 0.05 * slow, 1.0), (0.56 + 0.05 * slow, 1.0)],
+            shadow,
+        );
+        self.plane(&[(0.40, 0.14), (0.54, 0.14), (0.54, 0.78), (0.40, 0.78)], slab);
+        self.plane(&[(0.54, 0.14), (0.56, 0.17), (0.56, 0.775), (0.54, 0.78)], side);
+    }
+
+    /// The working drawing of a poster: columns, one circle, one bar.
+    fn grid(&self, design: &Design) {
+        let color = &design.theme.color;
+        let (w, h) = (self.w, self.h);
+        self.canvas.fill(Rect::new(0.0, 0.0, w, h), 0.0, color.background);
+        let line = color.text.fade(0.10);
+        for column in 1..12u8 {
+            self.canvas.fill(Rect::new(w / 12.0 * f32::from(column), 0.0, 1.0, h), 0.0, line);
+        }
+        for row in 1..8u8 {
+            self.canvas.fill(Rect::new(0.0, h / 8.0 * f32::from(row), w, 1.0), 0.0, line);
+        }
+        let slow = (self.t / 2400.0 * TAU).sin();
+        let unit = w / 12.0;
+        self.canvas.circle(unit * 3.0, h * (0.80 + 0.03 * slow), h * 0.46, color.accent);
+        self.canvas.fill(Rect::new(unit * 4.0, h / 8.0 * 2.0, unit * 3.0, h / 8.0), 0.0, color.companion);
+        self.canvas.fill(Rect::new(unit, h / 8.0, unit * 2.0, 14.0 * self.s), 0.0, color.text);
+        self.canvas.fill(Rect::new(unit * 6.0, h / 8.0 * 5.0, unit, h / 8.0 * 3.0), 0.0, color.text);
+    }
+
+    /// The word MOCHI, larger than the screen.
+    fn letters(&self, design: &Design) {
+        let color = &design.theme.color;
+        let (ground, ink) = if design.theme.is_dark() {
+            (color.background, color.surface_raised)
+        } else {
+            (color.accent, color.accent.mix(Color::WHITE, 0.42))
+        };
+        self.canvas.fill(Rect::new(0.0, 0.0, self.w, self.h), 0.0, ground);
+        let height = (self.h * 0.60).max(self.w * 0.30);
+        let blink = if self.t.rem_euclid(6.1) < 0.2 { 1.0 } else { 0.0 };
+        let mochi = Some((&design.theme.mascot, Expression::Calm, blink));
+        self.canvas.wordmark((-height * 0.30, self.h * 0.96 - height), height, ink, mochi);
+    }
+
     fn sky(&self, colors: &[Color]) {
         let last = (colors.len() - 1).max(1) as f32;
         let stops: Vec<_> = colors.iter().enumerate().map(|(i, c)| (i as f32 / last, *c)).collect();

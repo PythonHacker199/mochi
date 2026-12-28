@@ -5,8 +5,13 @@ use mochi_paint::Rect;
 
 use crate::menu::Choice;
 use crate::notch::Tab;
+use crate::scenes::Scene;
 use crate::studio::Page;
+use crate::studio::designer::Edit;
+use crate::studio::easel::Stroke;
 use crate::studio::music::Part;
+use crate::studio::options::Section;
+use crate::studio::shelves::Shelf;
 use crate::widgets::{Group, Widget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +68,22 @@ pub enum Action {
     Page(Page),
     /// Another part of the page about music.
     Part(Part),
-    /// Other widgets in the gallery.
+    /// Other widgets in the gallery, and the page with them.
     Group(Group),
+    Widgets(Group),
+    /// Another part of the settings, and other wallpapers.
+    Section(Section),
+    Shelf(Shelf),
+    /// Look at a wallpaper without using it, and as large as possible.
+    Look(Scene),
+    Large,
+    /// A step in the scene designer.
+    Draft(Edit),
+    /// A step on the canvas for compositions.
+    Paint(Stroke),
+    /// Another screen in the settings, and the designer for it.
+    Screen(Option<u8>),
+    Arrange(Option<u8>),
     /// Something that is also in the menu.
     Choose(Choice),
     /// The whole closed notch.

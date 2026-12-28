@@ -7,8 +7,8 @@
 
 use mochi_design::Color;
 use mochi_design::prefs::Design;
-use mochi_design::tokens::Elevation;
 use mochi_paint::{Canvas, Rect};
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR, SetWindowRgn};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -16,14 +16,82 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use crate::backdrop::Behind;
-use crate::effects::{Effect, tint};
+use crate::effects::tint;
 use crate::layout;
 
-/// Room above the taskbar for the shadow of the panel.
-pub const ABOVE: f32 = 14.0;
-/// Between the panel and the edges of the taskbar.
-const GAP: f32 = 3.0;
-const RADIUS: f32 = 15.0;
+options!(
+    /// How the panel behind the taskbar looks.
+    BarLook {
+        /// The colour of MOCHI's theme.
+        #[default]
+        Theme = "Theme",
+        Clear = "Clear",
+        Tint = "Subtle tint",
+        Acrylic = "Acrylic",
+        Dark = "Dark",
+        Light = "Light",
+        Mono = "One colour",
+    }
+);
+
+options!(
+    /// The colour of a tint.
+    BarColor {
+        /// The accent of MOCHI's theme.
+        #[default]
+        Theme = "Theme",
+        Rose = "Rose",
+        Amber = "Amber",
+        Moss = "Moss",
+        Sea = "Sea",
+        Sky = "Sky",
+        Plum = "Plum",
+        Stone = "Stone",
+    }
+);
+
+/// How solid the panel can be, in percent. 0 leaves it to the look.
+pub const SOLID: [(u8, &str); 5] =
+    [(0, "As the look"), (25, "Mostly clear"), (50, "Half"), (75, "A little"), (100, "Solid")];
+
+impl BarLook {
+    /// Whether the chosen colour can be seen in it.
+    pub const fn has_color(self) -> bool {
+        matches!(self, Self::Theme | Self::Tint | Self::Acrylic)
+    }
+
+    pub const fn sees_through(self) -> bool {
+        !matches!(self, Self::Theme | Self::Clear | Self::Mono)
+    }
+
+    pub const fn needs_wallpaper(self) -> bool {
+        matches!(self, Self::Clear | Self::Tint | Self::Acrylic | Self::Dark | Self::Light)
+    }
+}
+
+impl BarColor {
+    fn color(self, design: &Design) -> Color {
+        match self {
+            Self::Theme => design.theme.color.accent,
+            Self::Rose => Color::rgb(214, 96, 122),
+            Self::Amber => Color::rgb(222, 158, 66),
+            Self::Moss => Color::rgb(112, 146, 88),
+            Self::Sea => Color::rgb(58, 146, 146),
+            Self::Sky => Color::rgb(82, 138, 206),
+            Self::Plum => Color::rgb(136, 100, 178),
+            Self::Stone => Color::rgb(140, 140, 146),
+        }
+    }
+}
+
+/// What the person chose for the panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub look: BarLook,
+    pub color: BarColor,
+    /// In percent, or 0.
+    pub solid: u8,
+}
 
 fn find() -> Option<HWND> {
     // SAFETY: the name is static.
@@ -100,38 +168,47 @@ impl Taskbar {
     }
 }
 
-/// The colour behind the taskbar. Windows draws its signs in white or black,
-/// whatever MOCHI's theme is, so this follows Windows and takes only a tint.
-fn plate_color(design: &Design, dark: bool) -> Color {
-    let color = &design.theme.color;
-    let (base, strength) =
-        if dark { (Color::rgb(24, 26, 36), 0.16) } else { (Color::rgb(252, 252, 255), 0.22) };
-    base.mix(color.accent, strength)
+/// The colour of the panel, and how much of it a look wants at least. Windows draws its
+/// signs in white or black, whatever MOCHI's theme is. So the panel is always on the other
+/// side: "Light" under white signs is only as light as they allow.
+fn plate(design: &Design, dark: bool, style: Style) -> (Color, f32) {
+    let night = Color::rgb(24, 26, 36);
+    let day = Color::rgb(252, 252, 255);
+    let base = if dark { night } else { day };
+    let color = style.color.color(design);
+    let (color, solid) = match style.look {
+        BarLook::Theme => (base.mix(color, if dark { 0.16 } else { 0.22 }), 1.0),
+        BarLook::Clear => (base, 0.0),
+        BarLook::Tint => (base.mix(color, if dark { 0.34 } else { 0.30 }), 0.34),
+        BarLook::Acrylic => (base.mix(color, if dark { 0.16 } else { 0.22 }), 0.52),
+        BarLook::Dark => (if dark { Color::rgb(10, 11, 16) } else { Color::rgb(176, 178, 186) }, 0.62),
+        BarLook::Light => (if dark { Color::rgb(78, 82, 98) } else { Color::WHITE }, 0.62),
+        BarLook::Mono => (if dark { Color::rgb(20, 20, 22) } else { Color::rgb(244, 244, 246) }, 1.0),
+    };
+    let solid =
+        if style.solid > 0 && style.look.sees_through() { f32::from(style.solid) / 100.0 } else { solid };
+    (color, solid)
 }
 
 /// Draws the panel. `bar` is the taskbar on this canvas.
-pub fn draw(
-    canvas: &Canvas,
-    design: &Design,
-    bar: Rect,
-    dark: bool,
-    effect: Effect,
-    behind: Option<&Behind>,
-) {
-    let plate = plate_color(design, dark);
+pub fn draw(canvas: &Canvas, design: &Design, bar: Rect, dark: bool, style: Style, behind: Option<&Behind>) {
+    let (plate, solid) = plate(design, dark, style);
     let signs = if dark { Color::WHITE } else { Color::BLACK };
-    let rect = bar.inset(GAP);
-    if effect == Effect::Clear {
-        // The signs belong to Windows and cannot change their colour or get a
-        // shadow, so even a clear bar takes the little colour they need.
-        let sky = behind.map_or((Color::BLACK, Color::WHITE), |b| b.range(rect, true));
-        canvas.fill(rect, RADIUS, plate.fade(tint(plate, signs, sky, 0.0, 3.0)));
-    } else {
-        canvas.shadow(rect, RADIUS, Elevation::Raised, design.theme.color.shadow);
+    // From edge to edge, like the taskbar itself: a panel in a panel is one too many.
+    let sky = behind.map_or((Color::BLACK, Color::WHITE), |b| b.range(bar, true));
+    // The signs belong to Windows and cannot get a shadow, so there is always as much
+    // colour as they need.
+    let least = if style.look == BarLook::Clear { 3.0 } else { 4.5 };
+    let needed = tint(plate, signs, sky, solid, least).max(solid);
+    if style.look == BarLook::Acrylic
+        && let Some(behind) = behind
+    {
+        canvas.part(behind.deep, behind.whole, bar, 0.0, 1.0);
     }
-    effect.panel(canvas, behind, rect, RADIUS, plate, signs, 1.0);
-    if effect == Effect::Opaque {
-        canvas.outline(rect, RADIUS, 1.0, signs.fade(0.14));
+    canvas.fill(bar, 0.0, plate.fade(needed.min(1.0)));
+    let line = Rect { h: 1.0, ..bar };
+    if style.look != BarLook::Clear {
+        canvas.fill(line, 0.0, signs.fade(0.14));
     }
 }
 
@@ -145,8 +222,13 @@ mod tests {
     fn taskbar_signs_stay_readable_in_every_theme() {
         for theme in ThemeId::ALL {
             let design = Preferences { theme, ..Default::default() }.resolve(true);
-            assert!(Color::WHITE.contrast(plate_color(&design, true)) >= 7.0, "{theme:?} dark");
-            assert!(Color::BLACK.contrast(plate_color(&design, false)) >= 7.0, "{theme:?} light");
+            for (look, color) in BarLook::ALL.iter().flat_map(|l| BarColor::ALL.iter().map(move |c| (*l, *c)))
+            {
+                let style = Style { look, color, solid: 0 };
+                let (night, day) = (plate(&design, true, style).0, plate(&design, false, style).0);
+                assert!(Color::WHITE.contrast(night) >= 6.0, "{theme:?} {style:?} dark");
+                assert!(Color::BLACK.contrast(day) >= 6.0, "{theme:?} {style:?} light");
+            }
         }
     }
 

@@ -11,11 +11,14 @@ use windows::Win32::UI::Shell::HDROP;
 
 use super::*;
 use crate::ask::{self, Field};
+use crate::history::{Kind as Used, Thing};
 use crate::media::Command;
 use crate::menu::{self, Choice};
 use crate::native;
 use crate::pocket;
+use crate::settings::{Part, Wall};
 use crate::setups;
+use crate::studio::designer::Subject;
 use crate::touch::Action;
 use crate::verse::Change;
 
@@ -187,7 +190,19 @@ impl Shell {
     /// Does what a click asks for. What needs other windows comes back as a choice.
     pub(super) fn act(&mut self, action: Action, rect: Rect, x: f32) -> Option<Choice> {
         match action {
-            Action::Page(_) | Action::Part(_) | Action::Group(_) | Action::Choose(_) => {
+            Action::Widgets(_)
+            | Action::Section(_)
+            | Action::Shelf(_)
+            | Action::Look(_)
+            | Action::Large
+            | Action::Draft(_)
+            | Action::Paint(_)
+            | Action::Screen(_)
+            | Action::Arrange(_)
+            | Action::Page(_)
+            | Action::Part(_)
+            | Action::Group(_)
+            | Action::Choose(_) => {
                 return self.gallery_action(action);
             }
             Action::Edit(kind) => return Some(Choice::Edit(kind)),
@@ -315,7 +330,7 @@ impl Shell {
     fn wheel(&mut self, kind: Kind, amount: i16, sideways: bool) {
         let turns = f32::from(amount) / 120.0;
         if kind == Kind::Gallery {
-            return self.scroll_desk(-(turns * 3.0) as isize);
+            return self.scroll_gallery(turns);
         }
         if !matches!(kind, Kind::Notch | Kind::Player | Kind::Full) {
             return;
@@ -432,6 +447,38 @@ impl Shell {
         report(Some(self.place_dock().map(|_| ())));
     }
 
+    /// Moves the icon that is held to the place under the pointer.
+    fn sort_dock(&mut self, at: (f32, f32)) {
+        let scale = self.dock_pane.dpi / 96.0;
+        let held = match (self.sorting, self.dock_pane.touch.pressed) {
+            (Some(index), _) => index,
+            (None, Some(Action::Dock(index))) if (at.0 - self.grip.0).hypot(at.1 - self.grip.1) > 8.0 => {
+                // It is not a click any more.
+                self.dock_pane.touch.pressed = None;
+                self.sorting = Some(index);
+                index
+            }
+            _ => return,
+        };
+        let items = &mut self.settings.dock.items;
+        if let Some(to) = self.dock.nearest(at, scale).filter(|to| *to < items.len() && held < items.len())
+            && to != held
+        {
+            let item = items.remove(held);
+            items.insert(to, item);
+            self.sorting = Some(to);
+            self.dock.read(&self.settings.dock);
+            self.dock_pane.dirty = true;
+        }
+    }
+
+    fn drop_sorted(&mut self) {
+        if self.sorting.take().is_some() {
+            self.save();
+            self.redraw_gallery();
+        }
+    }
+
     /// Lets go of the dock, and lets the widgets make room.
     fn drop_dock(&mut self) {
         if let Some((_, true)) = self.dock_grip.take() {
@@ -444,7 +491,9 @@ impl Shell {
 
     /// Starts moving a widget or the dock, unless a button was pressed.
     fn grab(&mut self, kind: Kind) {
-        if kind == Kind::Dock && self.settings.dock.place == dock::Place::Custom {
+        // Icons are sorted by dragging, so the dock itself is held anywhere else.
+        let icon = matches!(self.dock_pane.touch.pressed, Some(Action::Dock(_)));
+        if kind == Kind::Dock && self.settings.dock.place == dock::Place::Custom && !icon {
             let mut at = POINT::default();
             // SAFETY: the out pointer is to a local.
             if let Some(panel) = self.dock_place().filter(|_| unsafe { GetCursorPos(&mut at) }.is_ok()) {
@@ -471,7 +520,8 @@ impl Shell {
         if unsafe { GetCursorPos(&mut at) }.is_err() {
             return;
         }
-        let (free, others) = (self.free, self.others(kind));
+        let screen = self.outside.screen_at(at.x as f32, at.y as f32);
+        let (free, others) = (screen.map_or(self.free, |screen| screen.free), self.others(kind));
         let Some(card) = self.cards.iter_mut().find(|card| card.kind == kind) else { return };
         let scale = card.pane.dpi / 96.0;
         let wanted = Rect { x: (at.x - grab.0) as f32, y: (at.y - grab.1) as f32, ..layout::rect(card.rect) };
@@ -506,8 +556,14 @@ impl Shell {
         let Some((kind, _)) = self.drag.take() else { return };
         let Some(card) = self.cards.iter().find(|card| card.kind == kind) else { return };
         let (rect, gap) = (layout::rect(card.rect), widgets::GAP * card.pane.dpi / 96.0);
+        // It belongs to the screen that its middle is on.
+        let screen = self.outside.screen_at(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let screen = screen.or(self.outside.screens.first());
+        let number = screen.filter(|screen| !screen.main).map(Screen::number);
+        let free = screen.map_or(self.free, |screen| screen.free);
+        let moved = card.screen != number;
         // Let go on top of something else, it goes to the nearest free place.
-        let place = nearest_free(rect, &self.others(kind), self.free, gap);
+        let place = nearest_free(rect, &self.others(kind), free, gap);
         let Some((x, y)) = place.map(|(x, y)| (x.round() as i32, y.round() as i32)) else { return };
         if (x, y) != (card.rect.left, card.rect.top) {
             self.move_card(kind, (x, y));
@@ -516,12 +572,33 @@ impl Shell {
         if let Some(saved) = self.settings.widgets.iter_mut().find(|w| w.kind == kind)
             && saved.at != at
         {
-            saved.at = at;
+            // The person's own place counts from now on.
+            (saved.at, saved.spot, saved.screen) = (at, None, number);
             self.save();
+            if moved {
+                // Another screen can have other sizes.
+                report(Some(self.place()));
+            }
         }
     }
 
+    /// What a choice puts on the desktop, for the list of what was used.
+    fn note(&mut self, choice: Choice) {
+        let thing = match choice {
+            Choice::Setup(setup) => Thing::Setup(setup),
+            Choice::Wallpaper(Some(scene)) | Choice::Wall(_, Some(scene)) => Thing::Wallpaper(scene),
+            Choice::Skin(skin) => Thing::Look(skin),
+            // Only what was added.
+            Choice::Widget(kind) if !self.settings.widgets.iter().any(|w| w.kind == kind) => {
+                Thing::Widget(kind)
+            }
+            _ => return,
+        };
+        self.remember(thing.kind(), thing.value());
+    }
+
     fn choose(&mut self, choice: Choice) -> Result<()> {
+        self.note(choice);
         match choice {
             Choice::Taskbar(mode) => {
                 self.settings.taskbar = mode;
@@ -593,9 +670,76 @@ impl Shell {
                 }
                 self.place()?;
             }
+            Choice::DockStyle(style) => {
+                self.settings.dock.style = style;
+                self.place()?;
+            }
+            Choice::DockSpacing(spacing) => {
+                self.settings.dock.spacing = spacing;
+                self.place()?;
+            }
+            Choice::DockHover(hover) => {
+                (self.settings.dock.hover, self.dock_pane.dirty) = (hover, true);
+            }
+            Choice::DockPlain(index) => {
+                if let Some(item) = self.settings.dock.items.get(index) {
+                    self.settings.dock.icons.remove(item);
+                }
+                self.place()?;
+            }
+            Choice::BarLook(look) => {
+                // Whoever chooses a look wants to see it.
+                (self.settings.bar_look, self.plate.dirty) = (Some(look), true);
+                self.refresh_backdrop();
+            }
+            Choice::BarColor(color) => (self.settings.bar_color, self.plate.dirty) = (color, true),
+            Choice::BarSolid(solid) => (self.settings.bar_solid, self.plate.dirty) = (solid, true),
+            Choice::Wall(number, scene) => {
+                self.settings.walls.retain(|wall| wall.screen != number);
+                if let Some(scene) = scene {
+                    self.settings.walls.push(Wall { screen: number, wallpaper: scene.slug().to_owned() });
+                }
+                self.refresh_wallpaper();
+                self.redraw_all();
+            }
+            Choice::Fit(fit) => {
+                self.settings.wallpaper_fit = fit;
+                self.refresh_wallpaper();
+            }
+            Choice::Keep(keep) => {
+                self.settings.wallpaper_keep = keep;
+                self.refresh_wallpaper();
+            }
+            Choice::Favourite(scene) => self.settings.toggle_favourite(scene),
+            Choice::Smooth(smooth) => {
+                self.settings.smooth = smooth;
+                self.refresh_wallpaper();
+            }
+            Choice::Measure(every) => self.settings.measure = every,
+            Choice::Remember => {
+                self.settings.remember = !self.settings.remember;
+                if !self.settings.remember {
+                    self.history.clear();
+                }
+            }
+            Choice::ClearHistory => self.history.clear(),
+            Choice::NotchLayout(layout) => {
+                (self.settings.notch_layout, self.notch_pane.dirty) = (layout, true);
+            }
+            Choice::NotchScreen(number) => {
+                self.settings.notch_screen = number;
+                self.place()?;
+                self.refresh_cover();
+            }
+            Choice::WidgetScreen(kind, number) => {
+                if let Some(widget) = self.settings.widgets.iter_mut().find(|w| w.kind == kind) {
+                    (widget.screen, widget.at, widget.spot) = (number, None, None);
+                }
+                self.place()?;
+            }
             Choice::BarEffect(effect) => {
                 self.settings.bar_effect = effect;
-                (self.plate.dirty, self.dock_pane.dirty) = (true, true);
+                self.dock_pane.dirty = true;
                 self.refresh_backdrop();
             }
             Choice::Widget(kind) => {
@@ -610,6 +754,12 @@ impl Shell {
             Choice::Size(size) => {
                 self.settings.widget_size = size;
                 self.tidy()?;
+            }
+            Choice::WidgetSize(kind, size) => {
+                if let Some(widget) = self.settings.widgets.iter_mut().find(|w| w.kind == kind) {
+                    widget.size = size;
+                }
+                self.place()?;
             }
             Choice::Tidy => self.tidy()?,
             Choice::Lock => self.settings.widgets_locked = !self.settings.widgets_locked,
@@ -657,15 +807,20 @@ impl Shell {
                 self.settings.lyrics_style = style.name().to_lowercase();
                 self.redraw_all();
             }
-            Choice::Setup(_) | Choice::Undo => {
-                if let Choice::Setup(setup) = choice {
-                    setup.apply(&mut self.settings);
-                } else {
-                    setups::undo(&mut self.settings);
+            Choice::Setup(setup) => self.use_scene(&setup.scene())?,
+            Choice::Mine(index) => {
+                if let Some(file) = self.scenes.get(index).cloned() {
+                    self.remember(Used::Mine, file.name.clone());
+                    self.use_scene(&file.scene)?;
                 }
-                self.refresh_design();
-                self.make_cards()?;
-                self.place()?;
+            }
+            Choice::Undo => {
+                setups::undo(&mut self.settings);
+                self.show_scene()?;
+                // The pictures show the desktop that came back.
+                if let Some(gallery) = &mut self.gallery {
+                    gallery.studio.desk.open(Subject::Desktop);
+                }
             }
             Choice::Skin(skin) => {
                 self.settings.skin = skin;
@@ -708,8 +863,20 @@ impl Shell {
             }
             Choice::Online => self.allow_lyrics(!self.settings.lyrics_online),
             Choice::Startup => tray::set_start_with_windows(!tray::starts_with_windows()),
+            Choice::Reset(part) => {
+                self.settings.reset(part);
+                self.show_scene()?;
+                self.refresh_wallpaper();
+                self.rest_notch();
+            }
             // These have windows of their own and are handled before.
             Choice::Music(_)
+            | Choice::Scene(_)
+            | Choice::DockIcon(_)
+            | Choice::WallFile(_)
+            | Choice::Backup
+            | Choice::Restore
+            | Choice::Files
             | Choice::Edit(_)
             | Choice::Open(_)
             | Choice::DockOpen(_)
@@ -726,11 +893,11 @@ impl Shell {
     }
 
     fn tidy(&mut self) -> Result<()> {
-        self.settings.widgets.iter_mut().for_each(|w| w.at = None);
+        self.settings.widgets.iter_mut().for_each(|w| (w.at, w.spot) = (None, None));
         self.place()
     }
 
-    fn refresh_design(&mut self) {
+    pub(super) fn refresh_design(&mut self) {
         let preferences = Preferences { theme: self.settings.theme, ..Default::default() };
         let design = preferences.resolve(system_animations());
         self.looks = looks(&design);
@@ -755,7 +922,31 @@ pub(super) fn chosen(choice: Option<Choice>) {
         Some(Choice::Quit) => unsafe {
             let _ = DestroyWindow(MAIN.get());
         },
-        Some(Choice::Music(change)) => music::chosen(change),
+        Some(Choice::Music(change)) => {
+            if let Change::Preset(preset) = change {
+                let thing = Thing::Music(preset);
+                with(|s| s.remember(thing.kind(), thing.value()));
+            }
+            music::chosen(change);
+        }
+        Some(Choice::Scene(step)) => scenes::chosen(step),
+        Some(Choice::Backup) => scenes::backup(),
+        Some(Choice::Restore) => scenes::restore(),
+        Some(Choice::Reset(Part::All)) => {
+            let question = "Put all settings back to the first day?\n\nYour notes, tasks, scenes, themes and what is \
+                            in the dock stay. Everything else goes back.";
+            if scenes::sure(question) {
+                report(with(|s| s.choose(Choice::Reset(Part::All))));
+            }
+        }
+        Some(Choice::Files) => {
+            let folder = with(|s| s.file.parent().map(|folder| folder.to_string_lossy().into_owned()));
+            if let Some(folder) = folder.flatten() {
+                apps::open(&folder);
+            }
+        }
+        Some(Choice::DockIcon(index)) => choose_icon(index),
+        Some(Choice::WallFile(number)) => choose_wallpaper(Some(number)),
         Some(Choice::Edit(kind)) => edit(kind),
         Some(Choice::Open(index)) => open(index),
         Some(Choice::File(index)) => {
@@ -763,7 +954,7 @@ pub(super) fn chosen(choice: Option<Choice>) {
                 pocket::open(&file);
             }
         }
-        Some(Choice::WallpaperFile) => choose_wallpaper(),
+        Some(Choice::WallpaperFile) => choose_wallpaper(None),
         Some(Choice::DockOpen(index)) => {
             let item = with(|s| {
                 // It has done its work.
@@ -899,13 +1090,35 @@ fn edit(kind: Widget) {
     }
 }
 
-fn choose_wallpaper() {
+/// Another picture for something in the dock.
+fn choose_icon(index: usize) {
+    let kinds = ["ico", "png", "jpg", "jpeg", "bmp", "webp"];
+    if let Some(file) = asking(|owner| ask::file(owner, "Choose an icon", "Icons and pictures", &kinds)) {
+        report(with(|s| {
+            if let Some(item) = s.settings.dock.items.get(index).cloned() {
+                s.settings.dock.icons.insert(item, file);
+            }
+            s.redraw_gallery();
+            s.save();
+            s.place()
+        }));
+    }
+}
+
+/// For all screens, or for the one with this number.
+fn choose_wallpaper(number: Option<u8>) {
     let kinds: Vec<_> = wallpaper::VIDEOS.into_iter().chain(wallpaper::PICTURES).collect();
     if let Some(file) =
         asking(|owner| ask::file(owner, "Choose a film or a picture", "Films and pictures", &kinds))
     {
         with(|s| {
-            s.settings.wallpaper = file;
+            match number {
+                None => s.settings.wallpaper = file,
+                Some(screen) => {
+                    s.settings.walls.retain(|wall| wall.screen != screen);
+                    s.settings.walls.push(Wall { screen, wallpaper: file });
+                }
+            }
             s.refresh_wallpaper();
             s.redraw_gallery();
             s.save();
@@ -948,7 +1161,9 @@ fn timer(id: usize) {
             LOAD if s.measures() => {
                 if !s.hidden() || s.gallery.is_some() {
                     s.measure();
-                    s.redraw_gallery();
+                    if s.gallery.as_ref().is_some_and(|gallery| gallery.studio.measures()) {
+                        s.animate_gallery();
+                    }
                     s.cards.iter_mut().filter(|c| c.kind.measures()).for_each(|c| c.pane.dirty = true);
                 }
                 if s.notch_measures() {
@@ -957,7 +1172,7 @@ fn timer(id: usize) {
                     }
                     s.notch_pane.dirty = true;
                 }
-                set_timer(LOAD, 2000);
+                set_timer(LOAD, s.settings.measure.milliseconds());
             }
             REFRESH => {
                 s.refresh_cover();
@@ -1000,13 +1215,15 @@ fn timer(id: usize) {
 
 /// The menu of the small icon and of the notch.
 fn main_menu(at: POINT) -> Option<Choice> {
-    let (settings, outside, items, music) = with(|s| {
+    let (settings, outside, items, scenes, music) = with(|s| {
         s.outside.switches = native::switches();
         s.refresh_mine();
+        s.refresh_scenes();
+        let scenes = s.scenes.iter().map(|scene| scene.name.clone()).collect();
         let items = s.settings.dock.items.iter().map(|item| s.dock.name(item)).collect();
-        (s.settings.clone(), s.outside.clone(), items, s.menu_music())
+        (s.settings.clone(), s.outside.clone(), items, scenes, s.menu_music())
     })?;
-    let now = menu::Now { startup: tray::starts_with_windows(), outside: &outside, items, music };
+    let now = menu::Now { startup: tray::starts_with_windows(), outside: &outside, items, scenes, music };
     menu::main(MAIN.get(), at, &settings, &now)
 }
 
@@ -1037,6 +1254,11 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                     s.drag();
                     s.drag_dock();
                     s.drag_verse();
+                    match kind {
+                        Kind::Gallery => s.drag_draft(at),
+                        Kind::Dock => s.sort_dock(at),
+                        _ => {}
+                    }
                     s.pointer(kind, Some(at));
                     s.slide(kind, at);
                     if s.pane(kind).is_some_and(|pane| !std::mem::replace(&mut pane.tracking, true)) {
@@ -1074,6 +1296,9 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                     s.grip = at;
                     s.grab(kind);
                     s.grab_verse(kind);
+                    if kind == Kind::Gallery {
+                        s.grab_draft(at);
+                    }
                     s.slide(kind, at);
                 });
             }
@@ -1083,7 +1308,9 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                 let choice = with(|s| {
                     s.drop_card();
                     s.drop_dock();
+                    s.drop_sorted();
                     s.drop_verse();
+                    s.drop_draft();
                     s.pointer(kind, Some(at));
                     let pane = s.pane(kind)?;
                     let pressed = pane.touch.pressed.take();
@@ -1146,7 +1373,9 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
             with(|s| {
                 s.drop_card();
                 s.drop_dock();
+                s.drop_sorted();
                 s.drop_verse();
+                s.drop_draft();
                 if let Some(pane) = s.kind(hwnd).and_then(|kind| s.pane(kind)) {
                     pane.touch.pressed = None;
                 }
@@ -1159,8 +1388,10 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
             let _ = unsafe { ClientToScreen(hwnd, &mut at) };
             match with(|s| s.kind(hwnd)).flatten() {
                 Some(Kind::Widget(kind)) => {
-                    let settings = with(|s| s.settings.clone());
-                    chosen(settings.and_then(|settings| menu::widget(MAIN.get(), at, kind, &settings)));
+                    let known = with(|s| (s.settings.clone(), s.outside.clone()));
+                    chosen(known.and_then(|(settings, outside)| {
+                        menu::widget(MAIN.get(), at, kind, &settings, &outside)
+                    }));
                 }
                 Some(Kind::Notch) => chosen(main_menu(at)),
                 Some(Kind::Player | Kind::Words | Kind::Full) => {
@@ -1191,6 +1422,11 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
             }
         }
         WM_KEYDOWN if with(|s| s.kind(hwnd)) == Some(Some(Kind::Gallery)) && gallery::key(w.0 as u16) => {}
+        WM_CHAR if with(|s| s.kind(hwnd)) == Some(Some(Kind::Gallery)) => {
+            if let Some(letter) = char::from_u32(w.0 as u32) {
+                with(|s| s.type_in_gallery(letter));
+            }
+        }
         WM_KEYDOWN if with(|s| s.kind(hwnd)) == Some(Some(Kind::Full)) && music::key(w.0 as u16) => {}
         WM_HOTKEY if is_main => music::hotkey(w.0 as i32),
         // The player on the whole screen is in front now, or something else is.
@@ -1229,7 +1465,10 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
             });
         }
         ICONS => {
-            with(|s| s.dock_pane.dirty = true);
+            with(|s| {
+                s.dock_pane.dirty = true;
+                s.redraw_gallery();
+            });
         }
         RESET if is_main => {
             taskbar::heal();

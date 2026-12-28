@@ -41,7 +41,8 @@ pub mod size {
     pub const BAR_HEIGHT: f32 = 44.0;
 }
 
-/// Corner radii before the user's corner setting is applied.
+/// Corner radii before the user's corner setting is applied. Things have edges; the only
+/// soft shape is Mochi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Radius {
     /// Checkboxes and small chips.
@@ -59,10 +60,10 @@ impl Radius {
 
     pub const fn base(self) -> f32 {
         match self {
-            Self::Small => 7.0,
-            Self::Medium => 12.0,
-            Self::Large => 18.0,
-            Self::Panel => 22.0,
+            Self::Small => 2.0,
+            Self::Medium => 4.0,
+            Self::Large => 6.0,
+            Self::Panel => 10.0,
         }
     }
 }
@@ -108,6 +109,45 @@ impl Text {
     }
 }
 
+/// Large type. It carries a page the way a picture would, so there is at most one [`Sign`]
+/// of the two largest sizes in view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sign {
+    /// A page of its own.
+    Poster,
+    /// The name of a page.
+    Page,
+    /// The name of a part.
+    Section,
+    /// A large number.
+    Figure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignSpec {
+    pub size: f32,
+    /// From 100, thin, to 900, black.
+    pub weight: i32,
+    /// Between letters. Large type is set tight.
+    pub spacing: f32,
+    /// Height of a line, in sizes.
+    pub leading: f32,
+}
+
+impl Sign {
+    pub const ALL: [Self; 4] = [Self::Poster, Self::Page, Self::Section, Self::Figure];
+
+    pub const fn spec(self) -> SignSpec {
+        let (size, weight, spacing, leading) = match self {
+            Self::Poster => (96.0, 700, -3.4, 0.94),
+            Self::Page => (54.0, 700, -1.7, 1.0),
+            Self::Section => (32.0, 650, -0.7, 1.1),
+            Self::Figure => (76.0, 300, -3.0, 1.0),
+        };
+        SignSpec { size, weight, spacing, leading }
+    }
+}
+
 /// How far a surface floats above the one behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Elevation {
@@ -131,9 +171,9 @@ impl Elevation {
     pub const fn shadow(self) -> Shadow {
         let (offset_y, blur, strength) = match self {
             Self::Flat => (0.0, 0.0, 0.0),
-            Self::Resting => (1.0, 6.0, 0.45),
-            Self::Raised => (4.0, 16.0, 0.7),
-            Self::Floating => (10.0, 32.0, 1.0),
+            Self::Resting => (1.0, 4.0, 0.35),
+            Self::Raised => (3.0, 14.0, 0.6),
+            Self::Floating => (10.0, 36.0, 0.95),
         };
         Shadow { offset_y, blur, strength }
     }
@@ -190,6 +230,16 @@ mod tests {
             assert!(clock <= 200.0 + frame_ms, "{frame_ms}: took {clock} ms");
         }
         assert_eq!(approach(0.3, 1.0, 1.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn large_type_is_tighter_the_larger_it_is() {
+        let [poster, page, section, _] = Sign::ALL.map(Sign::spec);
+        for (large, small) in [(poster, page), (page, section)] {
+            assert!(large.size / small.size > 1.6 && large.leading < small.leading);
+            assert!(large.spacing / large.size < small.spacing / small.size);
+        }
+        assert!(section.size > Text::Title.spec().size * 1.4);
     }
 
     #[test]

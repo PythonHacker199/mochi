@@ -1,6 +1,6 @@
 //! The pages of the open notch.
 
-use mochi_design::shape::Point;
+use mochi_design::tokens::Sign;
 
 use super::*;
 use crate::facts::Focus;
@@ -53,7 +53,7 @@ impl Tab {
         match self {
             Self::Home if view.playing.is_some() && view.settings.notch_tall => 404.0,
             Self::Home if view.playing.is_some() => 244.0,
-            Self::Home => 158.0,
+            Self::Home => 194.0,
             Self::Sound => 64.0 + 36.0 * view.apps.len().max(1) as f32,
             Self::Shelf => match view.pocket.files.len() {
                 0 => 124.0,
@@ -107,7 +107,7 @@ impl Board<'_> {
         let w = self.canvas.measure(text, Text::Caption).ceil() + 22.0;
         let rect = Rect::new(x - w, middle - 12.0, w, 24.0);
         let state = touch.target(rect, action);
-        self.canvas.fill(rect, 12.0, self.ink.fade(0.12 + 0.10 * state.hover + 0.08 * state.press));
+        self.canvas.fill(rect, 3.0, self.ink.fade(0.12 + 0.10 * state.hover + 0.08 * state.press));
         self.canvas.text(rect, text, Text::Caption, self.ink, Align::Center);
     }
 
@@ -126,30 +126,25 @@ impl Board<'_> {
     /// A bar that can be dragged. The whole of `rect` takes the pointer.
     fn slider(&self, touch: &mut Touch, rect: Rect, part: f32, action: Action) {
         let state = touch.target(rect, action);
-        let thick = 8.0 + 2.0 * state.hover.max(state.press);
+        let thick = 5.0 + 2.0 * state.hover.max(state.press);
         let middle = rect.y + rect.h / 2.0;
         let bar = Rect::new(rect.x, middle - thick / 2.0, rect.w, thick);
-        self.canvas.fill(bar, thick / 2.0, self.ink.fade(0.20));
+        self.canvas.fill(bar, 0.0, self.ink.fade(0.20));
         let part = part.clamp(0.0, 1.0);
-        let full = Rect { w: (bar.w * part).max(thick), ..bar };
+        let full = Rect { w: (bar.w * part).max(2.0), ..bar };
         if part > 0.0 {
-            let colors = stops(self.marks, 0.0, self.alpha());
-            self.canvas.gradient(full, thick / 2.0, &colors, (bar.x, 0.0), (bar.right(), 0.0));
+            self.canvas.fill(full, 0.0, self.marks[0].fade(self.alpha()));
         }
-        if state.hover > 0.0 {
-            self.canvas.circle(full.right().min(bar.right() - 4.0), middle, 8.0, self.ink);
-        }
+        let knob = Rect::new(full.right().min(bar.right() - 2.0) - 2.0, middle - 8.0, 4.0, 16.0);
+        self.canvas.fill(knob, 0.0, self.ink);
     }
 
-    /// A ring in the colours of the gradient.
+    /// A thin ring.
     fn ring(&self, x: f32, y: f32, radius: f32, width: f32, part: f32) {
         self.canvas.ring(x, y, radius, width, 1.0, self.ink.fade(0.16));
         let part = part.clamp(0.0, 1.0);
         if part > 0.004 {
-            let arc = Path::arc(Point(x, y), radius, radius, -90.0, 359.9 * part);
-            let colors = stops(self.marks, 0.0, self.alpha());
-            let (from, to) = ((x - radius, y - radius), (x + radius, y + radius));
-            self.canvas.gradient_stroke(&Shape::Path(arc), width, &colors, from, to);
+            self.canvas.ring(x, y, radius, width, part, self.marks[0].fade(self.alpha()));
         }
     }
 
@@ -168,14 +163,10 @@ impl Board<'_> {
             let x = self.rect.x + 34.0 + 38.0 * index as f32;
             let place = Rect::new(x - 17.0, middle - 13.0, 34.0, 26.0);
             let state = touch.target(place, Action::Tab(tab));
-            let part = if tab == now { 0.20 } else { 0.10 * state.hover };
-            self.canvas.fill(place, 13.0, self.ink.fade(part));
             if tab == now {
-                let line = Rect::new(x - 7.0, place.bottom() - 3.5, 14.0, 2.0);
-                let colors = stops(self.marks, 0.0, self.alpha());
-                self.canvas.gradient(line, 1.0, &colors, (line.x, 0.0), (line.right(), 0.0));
+                self.canvas.fill(Rect::new(x - 9.0, place.bottom() - 1.0, 18.0, 3.0), 0.0, self.ink);
             }
-            let ink = self.ink.fade(if tab == now { 1.0 } else { 0.78 });
+            let ink = self.ink.fade(if tab == now { 1.0 } else { 0.66 + 0.34 * state.hover });
             self.canvas.icon(tab.icon(music), x, middle, 16.0, ink, ink.fade(0.0), IconStyle::Duotone);
         }
         let (_, right) = self.sides();
@@ -213,12 +204,13 @@ impl Board<'_> {
         let Self { canvas, view, ink, .. } = *self;
         let (left, right) = self.sides();
         let top = self.top();
-        canvas.text(Rect::new(left, top, 220.0, 42.0), &view.now.time, Text::Display, ink, Align::Left);
-        let date = Rect::new(left, top + 42.0, 220.0, 20.0);
-        canvas.text(date, &view.now.date, Text::Body, ink.fade(0.85), Align::Left);
+        // The time is the picture of this page.
+        canvas.sign(&view.now.time, Sign::Poster, (left - 3.0, top - 5.0), 290.0, ink);
+        let date = Rect::new(right - 200.0, top + 56.0, 200.0, 20.0);
+        canvas.text(date, &view.now.date, Text::Label, ink, Align::Right);
         if self.alpha() > 0.5 {
             let face = if view.focus.done() { Expression::Delighted } else { Expression::Calm };
-            canvas.mascot(right - 66.0, top - 2.0, 66.0, face, 0.0, &self.design.theme.mascot);
+            canvas.mascot(right - 50.0, top + 10.0, 50.0, face, 0.0, &self.design.theme.mascot);
         }
         let facts = match (view.weather, view.battery) {
             (Report::Found(sky), _) => format!("{:.0}° {}", sky.now, sky.sky.label()),
@@ -226,19 +218,18 @@ impl Board<'_> {
             (_, Some(battery)) => format!("{}% battery", battery.percent),
             _ => String::new(),
         };
-        let place = Rect::new(right - 236.0, top + 42.0, 160.0, 20.0);
+        let place = Rect::new(right - 200.0, top + 75.0, 200.0, 18.0);
         canvas.text(place, &facts, Text::Caption, ink.fade(0.85), Align::Right);
+        canvas.fill(Rect::new(left, top + 104.0, right - left, 1.0), 0.0, ink.fade(0.22));
 
         let column = (right - left) / 7.0;
         for (index, (weekday, day, today)) in view.now.week().into_iter().enumerate() {
             let x = left + column * (index as f32 + 0.5);
-            let place = Rect::new(x - 19.0, top + 73.0, 38.0, 46.0);
+            let place = Rect::new(x - 19.0, top + 108.0, 38.0, 46.0);
             if today {
-                let colors = stops(self.marks, 0.0, self.alpha());
-                canvas.gradient(place, 13.0, &colors, (place.x, place.y), (place.right(), place.bottom()));
+                canvas.fill(Rect { y: top + 103.0, h: 4.0, ..place }, 0.0, self.marks[0].fade(self.alpha()));
             }
-            // The gradient is light, so what lies on it is dark.
-            let ink = if today { Color::rgb(12, 12, 18).fade(self.alpha()) } else { ink.fade(0.8) };
+            let ink = ink.fade(if today { 1.0 } else { 0.66 });
             let name: String = view.now.days[weekday].chars().take(2).collect();
             canvas.text(
                 Rect { y: place.y + 4.0, h: 18.0, ..place },
@@ -257,7 +248,7 @@ impl Board<'_> {
         } else {
             "Scroll here for the volume, drop files to keep them".to_owned()
         };
-        self.centred(top + 128.0, &note, Text::Caption, 0.75);
+        self.centred(top + 162.0, &note, Text::Caption, 0.75);
         if view.focus.running() { Next::After(1.0) } else { Next::Never }
     }
 
@@ -309,7 +300,7 @@ impl Board<'_> {
             let x = left + (w + 8.0) * (index % 4) as f32;
             let tile = Rect::new(x, self.top() + 6.0 + 78.0 * (index / 4) as f32, w, 70.0);
             let state = touch.target(tile, Action::File(index));
-            canvas.fill(tile, 14.0, ink.fade(0.10 + 0.08 * state.hover + 0.06 * state.press));
+            canvas.fill(tile, 4.0, ink.fade(0.10 + 0.08 * state.hover + 0.06 * state.press));
             let tint = self.marks[index % 3].fade(self.alpha());
             canvas.icon(icon(file), x + w / 2.0, tile.y + 25.0, 26.0, ink, tint, IconStyle::Duotone);
             let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy();
@@ -353,7 +344,7 @@ impl Board<'_> {
         for (index, text) in texts.iter().enumerate() {
             let row = Rect::new(left, y + 6.0 + 34.0 * index as f32, right - left, 29.0);
             let state = touch.target(row, Action::CopyAgain(index));
-            canvas.fill(row, 10.0, ink.fade(0.09 + 0.10 * state.hover + 0.06 * state.press));
+            canvas.fill(row, 3.0, ink.fade(0.09 + 0.10 * state.hover + 0.06 * state.press));
             let start: String = text.trim_start().chars().take(120).collect();
             let line = start.split_whitespace().collect::<Vec<_>>().join(" ");
             let words = Rect { x: row.x + 12.0, w: row.w - 44.0, ..row };
@@ -377,7 +368,7 @@ impl Board<'_> {
         let focus = self.view.focus;
         let (left, right) = self.sides();
         let (x, y) = (left + 64.0, self.top() + 68.0);
-        self.ring(x, y, 54.0, 9.0, focus.left() / focus.length());
+        self.ring(x, y, 56.0, 3.0, focus.left() / focus.length());
         let text = if focus.done() { "Done".to_owned() } else { focus.text() };
         self.big(&text, 28.0, x, y);
 
@@ -390,8 +381,9 @@ impl Board<'_> {
             let chip = Rect::new(start + (w + 8.0) * index as f32, y - 28.0, w, 30.0);
             let state = touch.target(chip, Action::FocusFor(minutes));
             let on = focus.length() == f32::from(minutes) * 60.0;
-            canvas.fill(chip, 15.0, ink.fade(if on { 0.30 } else { 0.10 + 0.08 * state.hover }));
-            canvas.text(chip, &minutes.to_string(), Text::Label, ink, Align::Center);
+            canvas.fill(chip, 3.0, if on { ink } else { ink.fade(0.10 + 0.08 * state.hover) });
+            let words = if on { Color::rgb(12, 12, 18).fade(self.alpha()) } else { ink };
+            canvas.text(chip, &minutes.to_string(), Text::Label, words, Align::Center);
         }
         let icon = if focus.running() { Icon::Pause } else { Icon::Play };
         self.round(touch, icon, (start + 18.0, y + 36.0), 18.0, Action::FocusToggle, true);
@@ -406,12 +398,22 @@ impl Board<'_> {
         let (left, right) = self.sides();
         let y = self.top() + 50.0;
         let load = [("CPU", view.load.cpu), ("Memory", view.load.memory), ("Disk", view.load.disk)];
+        // Numbers that can be read from afar, each with its own thin bar.
         for (index, (name, part)) in load.into_iter().enumerate() {
-            let x = left + 42.0 + 98.0 * index as f32;
-            self.ring(x, y, 36.0, 8.0, part);
-            self.big(&format!("{:.0}%", part * 100.0), 18.0, x, y);
-            let below = Rect::new(x - 45.0, y + 48.0, 90.0, 20.0);
-            canvas.text(below, name, Text::Caption, ink.fade(0.85), Align::Center);
+            let x = left + 98.0 * index as f32;
+            let text = format!("{:.0}", part * 100.0);
+            let number = canvas.sign(&text, Sign::Page, (x - 2.0, y - 46.0), 70.0, ink);
+            let unit = Rect::new(number.right() + 3.0, y - 34.0, 20.0, 20.0);
+            canvas.text(unit, "%", Text::Label, ink.fade(0.8), Align::Left);
+            let bar = Rect::new(x, y + 22.0, 78.0, 3.0);
+            canvas.fill(bar, 0.0, ink.fade(0.22));
+            canvas.fill(
+                Rect { w: bar.w * part.clamp(0.0, 1.0), ..bar },
+                0.0,
+                self.marks[0].fade(self.alpha()),
+            );
+            let below = Rect::new(x, y + 30.0, 90.0, 20.0);
+            canvas.text(below, name, Text::Caption, ink.fade(0.85), Align::Left);
         }
         for (index, (name, list)) in [("Down", &view.pc.down), ("Up", &view.pc.up)].into_iter().enumerate() {
             let speed = format!("{}/s", bytes(f64::from(list.back().copied().unwrap_or(0.0))));

@@ -10,10 +10,12 @@ use crate::colors::Gradient;
 use crate::dock;
 use crate::effects::Effect;
 use crate::native::Changed;
-use crate::notch::{Form, Paint};
+use crate::notch::{Form, Layout, Paint};
 use crate::pc::CITIES;
+use crate::scenes::Scene;
 use crate::setups::Arrangement;
 use crate::skins::Skin;
+use crate::taskbar::{BarColor, BarLook};
 use crate::verse;
 use crate::widgets::Widget;
 
@@ -103,12 +105,114 @@ impl WidgetSize {
     }
 }
 
+options!(
+    /// For a film or picture that has another shape than the screen.
+    Fit {
+        #[default]
+        Fill = "Fill the screen",
+        Whole = "Show all of it",
+    }
+);
+
+options!(
+    /// Which part stays when something is cut off.
+    Keep {
+        Start = "The left or upper part",
+        #[default]
+        Middle = "The middle",
+        End = "The right or lower part",
+    }
+);
+
+impl Keep {
+    /// Where the visible part begins, from 0 to 1.
+    pub const fn part(self) -> f32 {
+        match self {
+            Self::Start => 0.0,
+            Self::Middle => 0.5,
+            Self::End => 1.0,
+        }
+    }
+}
+
+options!(
+    /// How many pictures of a wallpaper are drawn in each second.
+    Smooth {
+        High = "Smooth",
+        #[default]
+        Balanced = "Balanced",
+        Saver = "Saves energy",
+    }
+);
+
+impl Smooth {
+    /// How long one picture stays, for something that wants `pace` milliseconds.
+    pub const fn pace(self, pace: u32) -> u32 {
+        match self {
+            // Nothing is smoother than the screen, and slow scenes have no more to show.
+            Self::High => {
+                if pace <= 33 {
+                    16
+                } else {
+                    pace
+                }
+            }
+            Self::Balanced => pace,
+            Self::Saver => pace * 2,
+        }
+    }
+}
+
+options!(
+    /// How often numbers about this PC are read.
+    Every {
+        Second = "Every second",
+        #[default]
+        Two = "Every 2 seconds",
+        Five = "Every 5 seconds",
+    }
+);
+
+impl Every {
+    pub const fn milliseconds(self) -> u32 {
+        match self {
+            Self::Second => 1000,
+            Self::Two => 2000,
+            Self::Five => 5000,
+        }
+    }
+}
+
+/// Settings that go back to the first day together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Appearance,
+    Theme,
+    Widgets,
+    Wallpaper,
+    Notch,
+    Taskbar,
+    Dock,
+    Performance,
+    All,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Placed {
     pub kind: Widget,
     /// Top-left corner in pixels. `None` lets MOCHI find a free spot.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<(i32, i32)>,
+    /// Where a scene wants it, in ten-thousandths of the free room: 0 is at the left or
+    /// upper edge and 10 000 at the other one. So it fits on every screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<(u16, u16)>,
+    /// The number of the screen, if it is not the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<u8>,
+    /// A size of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<WidgetSize>,
     /// A look of its own. `None` follows the one for all widgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<Skin>,
@@ -119,8 +223,21 @@ pub struct Placed {
 
 impl Placed {
     pub const fn new(kind: Widget) -> Self {
-        Self { kind, at: None, skin: None, effect: None }
+        Self { kind, at: None, spot: None, screen: None, size: None, skin: None, effect: None }
     }
+
+    /// `all` is the size of those without one of their own.
+    pub fn scale(&self, all: WidgetSize) -> f32 {
+        self.size.unwrap_or(all).scale()
+    }
+}
+
+/// Another wallpaper for one screen. It stays here while that screen is not connected.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Wall {
+    pub screen: u8,
+    /// As in [`Settings::wallpaper`].
+    pub wallpaper: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -213,14 +330,33 @@ pub struct Settings {
     pub wallpaper: String,
     /// Keep it moving when the PC runs on its battery.
     pub wallpaper_on_battery: bool,
+    /// For films and pictures of the person.
+    pub wallpaper_fit: Fit,
+    pub wallpaper_keep: Keep,
+    pub smooth: Smooth,
+    /// The names of wallpapers.
+    pub favourites: Vec<String>,
+    pub measure: Every,
+    /// Keep a list of what was used, on this PC.
+    pub remember: bool,
     pub taskbar: TaskbarMode,
     /// What the panel behind the taskbar and the dock are made of.
     pub bar_effect: Effect,
+    /// How the panel behind the taskbar looks. Missing in files from before version 0.7.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_look: Option<BarLook>,
+    pub bar_color: BarColor,
+    /// How solid it is, in percent. 0 leaves it to the look.
+    pub bar_solid: u8,
     pub setup_bar: SetupBar,
     /// No notch, no dock and no moving wallpaper.
     pub gaming: bool,
     pub notch: bool,
+    /// The number of its screen, if it is not the main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notch_screen: Option<u8>,
     pub notch_form: Form,
+    pub notch_layout: Layout,
     pub notch_paint: Paint,
     pub notch_colors: Gradient,
     /// Light in the same colours around its edge.
@@ -249,6 +385,7 @@ pub struct Settings {
     pub dock: dock::Options,
     pub verse: verse::Options,
     pub widgets: Vec<Placed>,
+    pub walls: Vec<Wall>,
     /// The switches of Windows that MOCHI changed, to put them back.
     pub windows_changed: Vec<Changed>,
     /// What the person had before using a setup.
@@ -262,15 +399,26 @@ impl Default for Settings {
             theme: ThemeId::default(),
             wallpaper: String::new(),
             wallpaper_on_battery: true,
+            wallpaper_fit: Fit::default(),
+            wallpaper_keep: Keep::default(),
+            smooth: Smooth::default(),
+            favourites: Vec::new(),
+            measure: Every::default(),
+            remember: true,
             taskbar: TaskbarMode::default(),
             bar_effect: Effect::default(),
+            bar_look: None,
+            bar_color: BarColor::default(),
+            bar_solid: 0,
             setup_bar: SetupBar::default(),
             gaming: false,
             notch: true,
+            notch_screen: None,
             notch_form: Form::default(),
+            notch_layout: Layout::default(),
             notch_paint: Paint::default(),
             notch_colors: Gradient::default(),
-            notch_glow: true,
+            notch_glow: false,
             notch_notices: true,
             notch_texts: false,
             notch_always: false,
@@ -288,6 +436,7 @@ impl Default for Settings {
             widgets: [Widget::Today, Widget::Clock, Widget::Calendar, Widget::System, Widget::Mochi]
                 .map(Placed::new)
                 .into(),
+            walls: Vec::new(),
             windows_changed: Vec::new(),
             before: None,
         }
@@ -299,6 +448,82 @@ impl Settings {
         Style::from_name(&self.lyrics_style).unwrap_or_default()
     }
 
+    /// Files from before version 0.7 had one material for the panel and the dock.
+    pub fn bar_look(&self) -> BarLook {
+        self.bar_look.unwrap_or(match self.bar_effect {
+            Effect::Clear => BarLook::Clear,
+            Effect::Glass | Effect::Acrylic => BarLook::Acrylic,
+            Effect::Auto | Effect::Opaque => BarLook::Theme,
+        })
+    }
+
+    pub fn is_favourite(&self, scene: Scene) -> bool {
+        self.favourites.iter().any(|name| name == scene.slug())
+    }
+
+    pub fn toggle_favourite(&mut self, scene: Scene) {
+        let before = self.favourites.len();
+        self.favourites.retain(|name| name != scene.slug());
+        if self.favourites.len() == before {
+            self.favourites.push(scene.slug().to_owned());
+        }
+    }
+
+    /// Puts some of them back to the first day. What people wrote or collected stays.
+    pub fn reset(&mut self, part: Part) {
+        let first = Self::default();
+        match part {
+            Part::Appearance => {
+                (self.skin, self.effect) = (first.skin, first.effect);
+                self.widgets.iter_mut().for_each(|w| (w.skin, w.effect) = (None, None));
+            }
+            Part::Theme => self.theme = first.theme,
+            Part::Widgets => {
+                (self.widget_size, self.widgets_locked) = (first.widget_size, first.widgets_locked);
+                self.widgets.iter_mut().for_each(|w| w.size = None);
+            }
+            Part::Wallpaper => {
+                self.wallpaper_on_battery = first.wallpaper_on_battery;
+                (self.wallpaper_fit, self.wallpaper_keep) = (first.wallpaper_fit, first.wallpaper_keep);
+            }
+            Part::Notch => {
+                (self.notch, self.notch_form, self.notch_layout) =
+                    (first.notch, first.notch_form, first.notch_layout);
+                (self.notch_paint, self.notch_colors) = (first.notch_paint, first.notch_colors);
+                (self.notch_glow, self.notch_notices) = (first.notch_glow, first.notch_notices);
+                (self.notch_always, self.notch_tall) = (first.notch_always, first.notch_tall);
+            }
+            Part::Taskbar => {
+                (self.bar_look, self.bar_color, self.bar_solid) =
+                    (Some(BarLook::default()), first.bar_color, first.bar_solid);
+                self.taskbar = first.taskbar;
+            }
+            Part::Dock => {
+                let items = std::mem::take(&mut self.dock.items);
+                self.dock = dock::Options { items, ..first.dock };
+                // The panel behind the taskbar must not change with the dock.
+                self.bar_look = Some(self.bar_look());
+                self.bar_effect = first.bar_effect;
+            }
+            Part::Performance => {
+                (self.smooth, self.measure, self.gaming) = (first.smooth, first.measure, first.gaming);
+                self.wallpaper_on_battery = first.wallpaper_on_battery;
+                (self.verse.quality, self.verse.calm) = (first.verse.quality, first.verse.calm);
+            }
+            Part::All => {
+                let old = std::mem::take(self);
+                *self = Self {
+                    own: old.own,
+                    dock: dock::Options { items: old.dock.items, ..first.dock },
+                    favourites: old.favourites,
+                    windows_changed: old.windows_changed,
+                    welcomed: old.welcomed,
+                    ..first
+                };
+            }
+        }
+    }
+
     /// Reads the file. A missing file gives the defaults; a broken one is kept
     /// next to the new one, so nothing a person wrote by hand is lost.
     pub fn load(file: &Path) -> Self {
@@ -308,9 +533,18 @@ impl Settings {
             let _ = std::fs::copy(file, file.with_extension("toml.broken"));
             Self::default()
         });
+        settings.tame();
+        settings
+    }
+
+    /// A file edited by hand can hold anything.
+    pub fn tame(&mut self) {
+        let settings = self;
         settings.own.tame();
         settings.dock.items.truncate(dock::MOST);
         settings.verse.tame();
+        settings.bar_solid = settings.bar_solid.min(100);
+        settings.favourites.retain(|name| Scene::from_slug(name).is_some());
         // Each widget exists once.
         let mut seen = Vec::new();
         settings.widgets.retain(|w| {
@@ -319,7 +553,13 @@ impl Settings {
                 true
             }
         });
-        settings
+        let mut seen = Vec::new();
+        settings.walls.retain(|wall| {
+            !seen.contains(&wall.screen) && {
+                seen.push(wall.screen);
+                true
+            }
+        });
     }
 
     /// Writes to a second file first, so a crash cannot leave half a file.
@@ -396,7 +636,7 @@ mod tests {
         std::fs::write(&file, twice).expect("writes");
         assert_eq!(Settings::load(&file).widgets.len(), 1);
         let mut changed = settings.clone();
-        crate::setups::Setup::Neon.apply(&mut changed);
+        crate::setups::Setup::Neon.scene().apply(&mut changed, &[]);
         changed.save(&file).expect("saves");
         assert_eq!(Settings::load(&file), changed);
         // Version 0.3 knew nothing of effects.
