@@ -15,9 +15,9 @@ hidden icons: click the arrow (^), then the cloud.
  - Live wallpaper: fifteen scenes, or your own film or picture
  - Taskbar: it stays the one of Windows. You can add a panel of colour
    behind it, or a small dock for your own apps.
- - MusicVerse: large compositions, or a player and lyrics, on the desktop
-   while music plays. Choose one on its page, or make your own on the
-   canvas. Ctrl + Alt + M hides it and brings it back.
+ - MusicVerse: lyrics that fill your screen, or a small player. Enter the
+   lyrics on its page or with Ctrl + Alt + M; Esc leaves them. Move the
+   pointer to the lower edge for the controls.
    Lyrics too early or too late? Look at Timing on the same page.
  - Widgets: add, remove, resize, lock. Drag them anywhere on the desktop.
    Right-click one to change its look or what is in it.

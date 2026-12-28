@@ -107,6 +107,7 @@ const DOCK_LEAVE: usize = 20;
 const WAKE_PLAYER: usize = 21;
 const WAKE_WORDS: usize = 22;
 const WAKE_FULL: usize = 23;
+const LOOK_FULL: usize = 25;
 /// The music stopped a while ago.
 const VERSE_REST: usize = 24;
 /// One for each widget, in the order of [`Widget::ALL`].
@@ -713,7 +714,8 @@ impl Shell {
 
     /// Nobody can see the desktop.
     fn hidden(&self) -> bool {
-        self.all_covered || self.resting.0 || self.verse.in_front
+        let lyrics = self.is_opaque() && self.outside.screens.len() < 2;
+        self.all_covered || self.resting.0 || lyrics
     }
 
     /// Listens to the sound of the PC only while something on the desktop moves with it.
@@ -875,7 +877,8 @@ impl Shell {
         let Some((spot, screen)) = self.dock.spot.zip(self.dock_screen()) else {
             return self.dock_pane.show(false);
         };
-        let full = self.verse.in_front || apps::cover(&self.fronts, screen.whole, screen.free.y, 0.0).full;
+        let full = self.is_under_lyrics(Some(screen))
+            || apps::cover(&self.fronts, screen.whole, screen.free.y, 0.0).full;
         let covered = apps::covered(&self.fronts, spot.panel);
         let used = self.dock.called || self.dock_grip.is_some() || self.dock_pane.touch.pointer.is_some();
         // The pointer on the thin line does not count: it may only pass by.
@@ -993,8 +996,9 @@ impl Shell {
 
     /// Shows or hides each window. A full-screen app gets the whole screen.
     fn show(&mut self) {
-        let full = self.cover.full || self.verse.in_front;
-        self.notch_pane.show(self.has_notch() && !self.notch_cover.full && !self.verse.in_front);
+        let full = self.cover.full || self.is_under_lyrics(self.outside.screens.first());
+        let notch = !self.is_under_lyrics(self.notch_screen());
+        self.notch_pane.show(self.has_notch() && !self.notch_cover.full && notch);
         let plate = self.settings.taskbar == TaskbarMode::Enhanced && self.outside.windows_11;
         self.plate.show(plate && self.taskbar.shown && !full);
         self.cards.iter_mut().for_each(|card| card.pane.show(card.fits));
@@ -1271,6 +1275,7 @@ impl Shell {
             self.refresh_dock();
             self.show_verse();
         }
+        self.step_back();
     }
 
     /// Starts, changes, pauses or removes the moving wallpaper.

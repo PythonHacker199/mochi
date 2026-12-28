@@ -4,12 +4,13 @@
 //! their own as small files. The song, its lyrics and the sound come from the
 //! same places as for the notch and the widgets.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mochi_design::prefs::Design;
 use mochi_music::{Lyrics, Track};
-use mochi_paint::{Canvas, Rect, Resources};
+use mochi_paint::{Canvas, Picture, Rect, Resources};
 use serde::{Deserialize, Serialize};
 
 use crate::backdrop::Behind;
@@ -22,7 +23,8 @@ use crate::player::{Next, progress_wake};
 use crate::settings::WidgetSize;
 use crate::sound::{Bands, Heard};
 use crate::touch::Touch;
-use piece::{Piece, Shape, Start};
+use piece::{Back, Font, Piece, Shape, Start};
+use stage::Why;
 use style::{Moves, Palette};
 
 /// Something with a fixed list of values, each with a name for the person.
@@ -44,6 +46,7 @@ macro_rules! list {
 }
 
 pub mod colours;
+pub mod controls;
 pub mod desk;
 pub mod graphs;
 pub mod letters;
@@ -508,8 +511,19 @@ pub struct Options {
     /// The theme that the mix began as.
     pub from: Preset,
     pub mix: Mix,
-    /// A composition is shown instead of the player and the lyrics of the mix.
+    /// Which of the two MusicVerse is: immersive, lyrics that fill a screen, or compact, the
+    /// player and the lyrics of the mix. Files from before had no such word, and stay as
+    /// they were.
+    #[serde(default = "no")]
     pub staged: bool,
+    /// Compositions of 0.8.0 were panels only because there was nothing else.
+    #[serde(default = "no")]
+    pub grown: bool,
+    /// Artwork and graphs in every composition. `None` for as it is composed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub art: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphs: Option<bool>,
     /// The composition. It stays here while the mix is shown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<Piece>,
@@ -546,12 +560,20 @@ impl Default for Options {
             lyrics_moved: None,
             from: Preset::default(),
             mix: Preset::default().mix(),
-            staged: false,
-            stage: None,
+            staged: true,
+            grown: true,
+            art: None,
+            graphs: None,
+            stage: Some(Start::default().piece()),
             delay: 0,
             later: Vec::new(),
         }
     }
+}
+
+/// The answer of files that do not know the question.
+fn no() -> bool {
+    false
 }
 
 /// What the person can change about it.
@@ -560,8 +582,12 @@ pub enum Change {
     On,
     /// Out of sight until it is asked for again.
     Hide,
-    /// Fill the screen, or stop doing so.
+    /// Enter the immersive screen, or leave it.
     Full,
+    /// The player and the lyrics of the mix from now on.
+    Compact,
+    /// Something about the composition that is shown.
+    Dress(Dress),
     Front,
     OnlyPlaying,
     Calm,
@@ -596,6 +622,8 @@ pub enum Change {
     Preset(Preset),
     /// One of the ready-made compositions.
     Stage(Start),
+    /// The same, and the screen is filled with it.
+    Enter(Start),
     /// Show the composition, or the player and the lyrics again.
     Staged,
     /// The form of the composition on the desktop.
@@ -623,6 +651,25 @@ pub enum Change {
     Desk(Desk),
     /// Files and words of the composition on the canvas.
     Work(Work),
+}
+
+/// What can be changed while the lyrics fill the screen. Each click goes one further.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dress {
+    Next,
+    Previous,
+    Font,
+    Back,
+    Ground,
+    Motion,
+    Art,
+    Graphs,
+}
+
+/// The one after this, and then from the beginning.
+fn after<T: Copy + PartialEq>(all: &[T], now: T) -> T {
+    let at = all.iter().position(|one| *one == now).map_or(0, |at| at + 1);
+    all[at % all.len()]
 }
 
 /// What the canvas cannot do alone.
@@ -731,7 +778,9 @@ impl Options {
                 self.use_mix(preset.mix());
             }
             Change::Stage(start) => self.use_piece(start.piece()),
-            Change::Staged => self.staged = !self.staged && self.stage.is_some(),
+            Change::Compact => self.staged = false,
+            Change::Dress(dress) => self.dress(dress),
+            Change::Staged => self.staged = !self.staged,
             Change::Shape(shape) => {
                 if let Some(piece) = &mut self.stage {
                     piece.shape = shape;
@@ -748,6 +797,39 @@ impl Options {
     pub fn use_mix(&mut self, mix: Mix) {
         (self.mix, self.on, self.staged) = (mix, true, false);
         (self.player_moved, self.lyrics_moved) = (None, None);
+    }
+
+    fn dress(&mut self, dress: Dress) {
+        let art = self.dressed().is_some_and(|piece| piece.shows_art());
+        let graphs = self.dressed().is_some_and(|piece| piece.shows_graphs());
+        let piece = self.stage.get_or_insert_default();
+        match dress {
+            Dress::Next | Dress::Previous => {
+                let all = Start::READY;
+                let at = all.iter().position(|start| *start == piece.from).unwrap_or(0);
+                let by = if dress == Dress::Next { 1 } else { all.len() - 1 };
+                let shape = piece.shape;
+                *piece = Piece { shape, ..all[(at + by) % all.len()].piece() };
+            }
+            Dress::Font => {
+                let now =
+                    piece.seen().find(|layer| layer.kind.leads()).map_or(Font::Song, |layer| layer.font);
+                let new = after(Font::ALL, now);
+                for layer in piece.layers.iter_mut().filter(|layer| layer.kind.leads()) {
+                    (layer.font, layer.weight) = (new, 0);
+                }
+            }
+            Dress::Back => piece.back = Some(after(Back::ALL, piece.backing())),
+            Dress::Ground => piece.ground = after(&[100, 85, 70, 50], piece.ground),
+            Dress::Motion => piece.motion = after(Motion::ALL, piece.motion),
+            Dress::Art => self.art = Some(!art),
+            Dress::Graphs => self.graphs = Some(!graphs),
+        }
+    }
+
+    /// The composition as it is shown, with or without artwork and graphs.
+    pub fn dressed(&self) -> Option<Cow<'_, Piece>> {
+        self.piece().map(|piece| piece.dressed(self.art, self.graphs))
     }
 
     pub fn use_piece(&mut self, piece: Piece) {
@@ -788,7 +870,16 @@ impl Options {
     pub fn tame(&mut self) {
         self.mix.tame();
         self.stage.iter_mut().for_each(Piece::tame);
-        self.staged &= self.stage.is_some();
+        if !self.grown {
+            // Nobody chose the panel: it was the only way.
+            if let Some(piece) = &mut self.stage {
+                piece.shape = Shape::Whole;
+            }
+            self.grown = true;
+        }
+        if self.stage.is_none() {
+            self.stage = Some(Start::default().piece());
+        }
         self.delay = self.delay.clamp(-MOST_DELAY, MOST_DELAY);
         let extra = self.later.len().saturating_sub(MOST_LATER);
         self.later.drain(..extra);
@@ -810,7 +901,7 @@ impl Options {
 
     /// Whether anything moves with the sound.
     pub fn dances(&self) -> bool {
-        self.on && self.listen && self.piece().map_or(self.mix.dances(), Piece::measures)
+        self.on && self.listen && self.dressed().map_or(self.mix.dances(), |piece| piece.measures())
     }
 }
 
@@ -840,6 +931,12 @@ pub struct Show<'a> {
     /// A composition that is shown instead of the mix, and what is measured for it.
     pub piece: Option<&'a Piece>,
     pub heard: Option<&'a Heard>,
+    /// The part of the screen that is not for the taskbar, if it is not all of it.
+    pub safe: Option<Rect>,
+    /// Why there are no lyrics, if there are none.
+    pub why: Why,
+    /// The person's wallpaper, softly blurred.
+    pub wall: Option<&'a Picture>,
     pub playing: Option<&'a Playing>,
     pub lyrics: Option<&'a Arc<Lyrics>>,
     /// Where the lyrics are, in seconds. It comes from the song's clock and from nowhere
@@ -995,6 +1092,9 @@ impl Show<'_> {
             design: self.design,
             piece,
             area,
+            safe: self.safe.unwrap_or(Rect::new(0.0, 0.0, area.w, area.h)),
+            why: self.why,
+            wall: self.wall,
             playing: self.playing,
             lyrics: self.lyrics,
             now: self.now,
@@ -1009,51 +1109,31 @@ impl Show<'_> {
         })
     }
 
-    /// Player, sound and lyrics on the whole screen.
+    /// The immersive screen: the composition from edge to edge, and the controls while
+    /// somebody asks for them.
     pub fn full(
         &self,
+        piece: &Piece,
         canvas: &Canvas,
+        behind: Option<&Behind>,
         area: Rect,
         keep: &mut players::Keep,
-        words: &mut words::Words,
         touch: &mut Touch,
     ) -> Next {
-        if let Some(piece) = self.piece {
-            // There is no desktop to see through to.
-            canvas.fill(area, 0.0, mochi_design::Color::rgb(20, 21, 26));
-            let next = self.piece(piece, canvas, None, area, keep);
-            touch.targets.clear();
-            let Some(left) = keep.hand(touch.pointer, self.time) else { return next };
-            // The controls are only there while somebody moves the pointer.
-            let stage = self.stage(canvas, None, area, self.trio(keep));
-            stage.console(&mut keep.player, touch);
+        let mut next = self.piece(piece, canvas, behind, area, keep);
+        touch.targets.clear();
+        let safe = self.safe.unwrap_or(area);
+        if let Some(left) = keep.curtain.open(touch.pointer, safe, self.time) {
+            let trio = self.trio(keep);
+            let stage = self.stage(canvas, None, safe, trio);
+            controls::draw(&stage, &mut keep.player, piece, safe, touch);
             let playing = self.playing.map_or(Next::Never, progress_wake);
-            return next.sooner(playing).sooner(Next::After(left.max(0.02)));
+            next = next.sooner(playing).sooner(Next::After(left.max(0.02)));
+        } else if let Some(left) = keep.curtain.hint(self.time) {
+            controls::hint(canvas, safe, left);
+            next = next.sooner(Next::After(if left > 1.0 { left - 1.0 } else { 0.03 }));
         }
-        keep.player.take_cover(canvas, self.playing);
-        let trio = self.trio(keep);
-        let room = self.stage(canvas, None, area, trio).full(&mut keep.player, touch);
-        let Some(playing) = self.playing else { return Next::Never };
-        let mix = Mix { solid: 100, ..*self.mix };
-        let show = Show { mix: &mix, ..*self };
-        let next = progress_wake(playing);
-        if show.lyrics.is_none() || !mix.lyrics {
-            if mix.visual == Visual::None || !mix.show_sound {
-                let white = mochi_design::Color::WHITE.fade(0.7);
-                let text = "No lyrics for this song";
-                let style = mochi_design::tokens::Text::Heading;
-                canvas.text(room, text, style, white, mochi_paint::Align::Center);
-            }
-            return next.sooner(show.visuals(canvas, None, room, trio));
-        }
-        let (w, h) = mix.look.size();
-        let scale = (room.w * 0.86 / w).min(room.h / h).clamp(0.05, 2.4);
-        let at = (room.x + (room.w - w * scale) / 2.0, room.y + (room.h - h * scale) / 2.0);
-        let mut words_next = Next::Never;
-        canvas.placed(at.0, at.1, scale, || {
-            words_next = show.words(canvas, None, Rect::new(0.0, 0.0, w, h), keep, words);
-        });
-        next.sooner(words_next)
+        next
     }
 
     /// The whole mix on a small screen, for the gallery. It cannot be clicked.
@@ -1069,6 +1149,10 @@ impl Show<'_> {
         let mut taken = taken.to_vec();
         let mut next = Next::Never;
         let scale = self.mix.size.scale();
+        // Nothing of the immersive screen lies on the desktop.
+        if self.piece.is_some_and(|piece| piece.shape == Shape::Whole) {
+            return next;
+        }
         if let Some(piece) = self.piece {
             let place = place_piece(piece, self.mix.lyrics_at, None, &taken, free, (scale, 1.0));
             let Some((rect, scale)) = place else { return next };
@@ -1261,7 +1345,9 @@ mod tests {
         options.tame();
         assert!(options.piece().is_none() && options.uses(&options.mix, None) && options.dances());
         let mix = options.mix;
-        assert!(options.apply(Change::Staged) && !options.staged, "there is none yet");
+        // Somebody new gets the immersive lyrics, but they are off.
+        let new = Options::default();
+        assert!(!new.on && new.piece().is_some_and(|piece| piece.from == Start::Verse));
         assert!(options.apply(Change::Stage(Start::Pure)));
         assert!(options.sings() && !options.dances(), "only words, so nothing listens");
         assert!(options.apply(Change::Stage(Start::Data)) && options.dances());

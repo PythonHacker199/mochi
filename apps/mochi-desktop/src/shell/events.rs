@@ -1191,6 +1191,7 @@ fn timer(id: usize) {
             WAKE_PLAYER => s.verse.player.dirty = true,
             WAKE_WORDS => s.verse.words.dirty = true,
             WAKE_FULL => s.verse.full.iter_mut().for_each(|full| full.dirty = true),
+            LOOK_FULL => s.look_for_pointer(),
             VERSE_REST => s.rest_verse(),
             SETTLE => s.settle(),
             PLACE => return s.place(),
@@ -1427,26 +1428,20 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                 with(|s| s.type_in_gallery(letter));
             }
         }
-        WM_KEYDOWN if with(|s| s.kind(hwnd)) == Some(Some(Kind::Full)) && music::key(w.0 as u16) => {}
         WM_HOTKEY if is_main => music::hotkey(w.0 as i32),
-        // The player on the whole screen is in front now, or something else is.
-        WM_ACTIVATE => {
-            with(|s| {
-                if s.kind(hwnd) == Some(Kind::Full) {
-                    s.verse.in_front = w.0 & 0xffff != 0;
-                    s.verse.dirty();
-                    s.show();
-                    s.refresh_wallpaper();
-                }
-            });
-        }
         // Clicks never take the keyboard away from the app in front.
-        WM_MOUSEACTIVATE if !matches!(with(|s| s.kind(hwnd)), Some(Some(Kind::Gallery | Kind::Full))) => {
+        WM_MOUSEACTIVATE if !matches!(with(|s| s.kind(hwnd)), Some(Some(Kind::Gallery))) => {
             return LRESULT(MA_NOACTIVATE as isize);
         }
         // Menus run their own loop inside Windows; keep drawing meanwhile.
-        WM_ENTERMENULOOP => set_timer(FRAME, 16),
-        WM_EXITMENULOOP => stop_timer(FRAME),
+        WM_ENTERMENULOOP => {
+            set_timer(FRAME, 16);
+            with(|s| s.mind_menu(true));
+        }
+        WM_EXITMENULOOP => {
+            stop_timer(FRAME);
+            with(|s| s.mind_menu(false));
+        }
         WM_TIMER => timer(w.0),
         TRAY => {
             if let Some(at) = tray::asks_for_menu(w, l) {

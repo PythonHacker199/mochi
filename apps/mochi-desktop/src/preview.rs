@@ -41,9 +41,9 @@ use crate::studio::{self, Page, Stage, Studio};
 use crate::taskbar::{self, BarLook};
 use crate::touch::Action;
 use crate::touch::Touch;
-use crate::verse::piece::{Format, Kind as PieceKind, Layer, Light, Piece, Scheme, Start, Stuff};
+use crate::verse::piece::{Back, Format, Kind as PieceKind, Layer, Light, Piece, Scheme, Start, Stuff};
 use crate::verse::players::Keep as Player;
-use crate::verse::stage::{Play, Props};
+use crate::verse::stage::{Play, Props, Why};
 use crate::verse::words::Words as Lines;
 use crate::verse::words::chance;
 use crate::verse::{self, Form as PlayerForm, Look, Mix, Preset, Visual, desk};
@@ -469,6 +469,9 @@ fn draw_cell(canvas: &Canvas, res: &Resources, design: &Design, cell: &Cell, (w,
         mix: &cell.mix,
         piece: None,
         heard: None,
+        safe: None,
+        why: Why::Missing,
+        wall: None,
         playing: Some(&playing),
         lyrics: Some(&cell.lyrics),
         now: cell.now,
@@ -484,10 +487,6 @@ fn draw_cell(canvas: &Canvas, res: &Resources, design: &Design, cell: &Cell, (w,
     };
     let (mut keep, mut lines) = (Player::default(), Lines::default());
     let screen = Rect::new(0.0, 0.0, w, h);
-    if how == Show::Full {
-        show.full(canvas, screen, &mut keep, &mut lines, &mut Touch::default());
-        return;
-    }
     let shown = Shown::sample(canvas, cell.scene, design, (w, h));
     let behind = shown.as_ref().map(|shown| shown.behind(screen));
     Painter::default().draw(cell.scene, canvas, res, design, (w, h), 48.4, &bands);
@@ -715,6 +714,7 @@ struct Staged {
     now: f64,
     heard: bool,
     still: bool,
+    why: Why,
 }
 
 /// Every composition, with everything that songs and screens can bring.
@@ -736,7 +736,9 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
                 (playing.track.title, playing.track.artist) = (one.title.0.into(), one.title.1.into());
                 playing.art = one.art.map(|art| covers[art].clone());
                 let area = Rect::new(x, y, w, h);
-                if one.piece.scheme == Scheme::Clear {
+                // Only whole screens have a taskbar.
+                let bar = if w.min(h) > 700.0 { 48.0 } else { 0.0 };
+                if one.piece.is_clear() {
                     canvas.clipped(area, || {
                         canvas.placed(x, y, 1.0, || {
                             Painter::default().draw(
@@ -757,6 +759,9 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
                     design: &design,
                     piece: &one.piece,
                     area,
+                    safe: Rect::new(0.0, 0.0, w, h - bar),
+                    why: one.why,
+                    wall: None,
                     playing: Some(&playing),
                     lyrics: one.lyrics.as_ref(),
                     now: one.now,
@@ -770,6 +775,9 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
                     time: 0.0,
                 };
                 Props::default().draw(&play);
+                // The taskbar stays where it is, in front of the background.
+                let strip = Rect::new(x, y + h - bar, w, bar);
+                canvas.fill(strip, 0.0, Color::rgb(28, 30, 38).fade(0.72));
             }
             canvas.finish()
         })
@@ -784,6 +792,7 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
         now: 5.0,
         heard: true,
         still: false,
+        why: Why::Missing,
     };
     let all: Vec<Start> = Start::ALL.iter().copied().filter(|start| *start != Start::Empty).collect();
     let every = |change: &dyn Fn(&mut Staged)| -> Vec<Staged> {
@@ -794,21 +803,44 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
         });
         made.collect()
     };
-    let wide = (960.0, 540.0);
+    // Screens as they are: 1920 x 1080 at 125 %, 1920 x 1200, 3440 x 1440, one that stands.
+    let wide = (1536.0, 864.0);
     for (index, start) in all.iter().enumerate() {
-        let size = if *start == Start::Poster { (560.0, 740.0) } else { wide };
-        sheet(&format!("one-{}", format!("{start:?}").to_lowercase()), size, 1, 1.5, &[one(*start, index)])?;
+        let name = format!("one-{}", format!("{start:?}").to_lowercase());
+        sheet(&name, (1536.0, 960.0), 1, 1.0, &[one(*start, index)])?;
     }
-    sheet("all", wide, 3, 0.75, &every(&|_| {}))?;
+    sheet("all", wide, 3, 0.47, &every(&|_| {}))?;
     // Another line, with times for its words, in the middle of it.
-    sheet("words", wide, 3, 0.75, &every(&|one| one.now = 9.95))?;
-    sheet("without", wide, 3, 0.75, &every(&|one| (one.art, one.heard) = (None, false)))?;
-    sheet("nolyrics", wide, 3, 0.75, &every(&|one| one.lyrics = None))?;
-    sheet("still", wide, 3, 0.75, &every(&|one| one.still = true))?;
-    sheet("tall", (540.0, 960.0), 6, 0.75, &every(&|one| one.now = 9.95))?;
+    sheet("words", wide, 3, 0.47, &every(&|one| one.now = 9.95))?;
+    sheet("long", wide, 3, 0.47, &every(&|one| one.now = 13.5))?;
+    sheet("without", wide, 3, 0.47, &every(&|one| (one.art, one.heard) = (None, false)))?;
+    sheet("nolyrics", wide, 3, 0.47, &every(&|one| one.lyrics = None))?;
+    let whys = [Why::Off, Why::Searching, Why::Missing, Why::Instrumental, Why::Offline];
+    let mut quiet: Vec<Staged> = whys.iter().map(|why| one(Start::Verse, *why as usize)).collect();
+    for (one, why) in quiet.iter_mut().zip(whys) {
+        (one.lyrics, one.why, one.art) = (None, why, one.art.filter(|_| why != Why::Offline));
+    }
+    sheet("quiet", wide, 3, 0.47, &quiet)?;
+    // Before the first line, and in a long break.
+    let late =
+        Arc::new(Lyrics::parse("[00:08.00]The first line comes late\n[00:10.00]And then another", 40.0));
+    sheet("intro", wide, 3, 0.47, &every(&|one| (one.lyrics, one.now) = (Some(late.clone()), 5.0)))?;
+    sheet("still", wide, 3, 0.47, &every(&|one| one.still = true))?;
+    sheet("tall", (864.0, 1536.0), 6, 0.42, &every(&|one| one.now = 9.95))?;
     sheet("band", (1240.0, 340.0), 2, 0.75, &every(&|_| {}))?;
-    sheet("ultra", (1680.0, 720.0), 2, 0.6, &every(&|_| {}))?;
+    sheet("ultra", (2293.0, 960.0), 2, 0.42, &every(&|_| {}))?;
     sheet("small", (480.0, 270.0), 4, 1.0, &every(&|_| {}))?;
+    let mut backs = Vec::new();
+    for back in Back::ALL {
+        for (start, scheme) in
+            [(Start::Verse, Scheme::Cover), (Start::Split, Scheme::Paper), (Start::Cascade, Scheme::Night)]
+        {
+            let mut one = one(start, backs.len());
+            (one.piece.back, one.piece.scheme) = (Some(*back), scheme);
+            backs.push(one);
+        }
+    }
+    sheet("backs", wide, 3, 0.47, &backs)?;
     for (index, (name, lyrics)) in hard_lyrics().into_iter().enumerate() {
         let title = [
             (
@@ -824,12 +856,12 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
             &name,
             wide,
             3,
-            0.75,
+            0.47,
             &every(&|one| (one.lyrics, one.title, one.now) = (lyrics.clone(), title, 9.0)),
         )?;
     }
     // On the whole screen, while the pointer is moved.
-    png.write(res, (1280, 720), 1.0, &folder.join("stage-full.png"), |target| {
+    png.write(res, (1536, 960), 1.0, &folder.join("stage-full.png"), |target| {
         let canvas = Canvas::begin(target, res, &design)?;
         let mut playing = verse::sample_song(5.0);
         playing.art = Some(covers[0].clone());
@@ -840,6 +872,9 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
             mix: &Mix::default(),
             piece: Some(&piece),
             heard: None,
+            safe: Some(Rect::new(0.0, 0.0, 1536.0, 912.0)),
+            why: Why::Missing,
+            wall: None,
             playing: Some(&playing),
             lyrics: Some(&sample),
             now: 5.0,
@@ -853,9 +888,9 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
             quality: verse::Quality::Balanced,
             elapsed: 16.0,
         };
-        let mut touch = Touch { pointer: Some((640.0, 300.0)), ..Touch::default() };
-        let area = Rect::new(0.0, 0.0, 1280.0, 720.0);
-        show.full(&canvas, area, &mut Player::default(), &mut Lines::default(), &mut touch);
+        let mut touch = Touch { pointer: Some((640.0, 880.0)), ..Touch::default() };
+        let area = Rect::new(0.0, 0.0, 1536.0, 960.0);
+        show.full(&piece, &canvas, None, area, &mut Player::default(), &mut touch);
         canvas.finish()
     })?;
     // Every scheme and every form of the layers that have several.
@@ -867,7 +902,7 @@ fn write_stages(folder: &Path, png: &Sheets, res: &Resources) -> Result<()> {
             schemes.push(one);
         }
     }
-    sheet("schemes", wide, 3, 0.75, &schemes)?;
+    sheet("schemes", wide, 3, 0.47, &schemes)?;
     let mut forms = Vec::new();
     for kind in PieceKind::ALL.iter().filter(|kind| kind.forms().len() > 1) {
         for form in 0..kind.forms().len() as u8 {
@@ -1390,7 +1425,7 @@ fn gallery(folder: &Path, res: &Resources, png: &Sheets, sample: &Sample) -> Res
         }
         let mine =
             vec![verse::Saved { name: "My evening".to_owned(), mix: Preset::CosmicDrift.mix(), stage: None }];
-        let music = Music { song: Some((Some(Sync::Lines), 100)), mine, away: false };
+        let music = Music { song: Some((Some(Sync::Lines), 100)), mine, away: false, immersive: false };
         let track = song(16.3, false).track;
         let mut work = desk::Desk::open("none.lrc".into(), track, SONG, 0.0);
         work.sheet.set_time(4, None);
@@ -1493,7 +1528,7 @@ mod tests {
             let sample = Sample::new();
             let view = sample.view(true);
             let history = History::default();
-            let music = Music { song: None, mine: Vec::new(), away: false };
+            let music = Music { song: None, mine: Vec::new(), away: false, immersive: false };
             let screen = |name: &str, main, x: f32, w: f32, h: f32, scale| Screen {
                 name: name.to_owned(),
                 main,
@@ -1519,7 +1554,7 @@ mod tests {
                 let settings = Settings { wallpaper: "rain".into(), ..Default::default() };
                 let mut studio = Studio::default();
                 let mut seen = std::collections::HashSet::new();
-                for step in 0..110 {
+                for step in 0..190 {
                     let mut touch = Touch::default();
                     let stage = Stage {
                         canvas,
@@ -1579,7 +1614,7 @@ mod tests {
             let sample = Sample::new();
             let view = sample.view(true);
             let (history, outside) = (History::default(), Outside::default());
-            let music = Music { song: None, mine: Vec::new(), away: false };
+            let music = Music { song: None, mine: Vec::new(), away: false, immersive: false };
             let mut settings = Settings::default();
             settings.verse.use_piece(Start::Monument.piece());
             settings.widgets = vec![crate::settings::Placed::new(Widget::BigDay)];
@@ -1681,6 +1716,9 @@ mod tests {
                             design,
                             piece: &piece,
                             area: Rect::new(0.0, 0.0, w, h),
+                            safe: Rect::new(0.0, 0.0, w, h * 0.95),
+                            why: Why::Missing,
+                            wall: None,
                             playing: (!number.is_multiple_of(7)).then_some(&playing),
                             lyrics: (!number.is_multiple_of(11)).then_some(&lyrics),
                             now,
@@ -1782,6 +1820,9 @@ mod tests {
                             mix: &mix,
                             piece: None,
                             heard: None,
+                            safe: None,
+                            why: Why::Missing,
+                            wall: None,
                             playing: Some(&playing),
                             lyrics: Some(lyrics),
                             now,
@@ -1803,7 +1844,14 @@ mod tests {
                         show.player(canvas, None, Rect::new(0.0, 0.0, w, h), step == 3, &mut keep, touch);
                         if step % 5 == 0 {
                             let small = Rect::new(0.0, 0.0, [1536.0, 640.0, 200.0][step / 5], 360.0);
-                            show.full(canvas, small, &mut keep, &mut lines, touch);
+                            show.full(
+                                &Start::READY[number % Start::READY.len()].piece(),
+                                canvas,
+                                None,
+                                small,
+                                &mut keep,
+                                touch,
+                            );
                         }
                     }
                 }

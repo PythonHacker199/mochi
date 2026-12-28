@@ -1,5 +1,6 @@
-//! The windows of MusicVerse: a player and lyrics on the desktop, and both on the
-//! whole screen when somebody asks for it.
+//! The windows of MusicVerse: a player and lyrics on the desktop, and the immersive screen
+//! that the lyrics fill when somebody asks for it. That one lies in front of other apps and
+//! behind the taskbar, and never has the keyboard.
 //!
 //! None of them takes the keyboard by itself, lies on the taskbar or stays in front
 //! of a full-screen app. While nobody can see them, nothing is drawn.
@@ -19,11 +20,14 @@ use crate::studio::Page;
 use crate::studio::easel::{Easel, Source};
 use crate::studio::music::Part as Tab;
 use crate::touch::Action;
+use crate::verse::controls::Curtain;
 use crate::verse::desk;
+use crate::verse::piece::Shape;
 use crate::verse::players::Keep as Player;
+use crate::verse::stage::Why;
 use crate::verse::visuals::SILENCE;
 use crate::verse::words::Words as Lines;
-use crate::verse::{self, Change, Desk, Keys, MOST_DELAY, Quality, Saved, Show, Work};
+use crate::verse::{self, Change, Desk, Dress, Keys, MOST_DELAY, Quality, Saved, Show, Work};
 
 /// How long a player stays after the music has stopped, in milliseconds.
 const REST_TIME: u32 = 20_000;
@@ -32,6 +36,14 @@ const REST_TIME: u32 = 20_000;
 const HOTKEY: i32 = 1;
 const PAGE_DOWN: i32 = 2;
 const PAGE_UP: i32 = 3;
+/// Only while the lyrics fill the screen: leave, another composition, and the controls.
+const ESCAPE: i32 = 4;
+const STYLE: i32 = 5;
+const CONTROLS: i32 = 6;
+/// How often to look where the pointer is while clicks go through the screen, in milliseconds.
+const LOOK: u32 = 120;
+/// So long after it was entered, another app that comes to the front was there before.
+const SETTLED: f32 = 1.5;
 /// What those are called.
 const PAGE_KEYS: &str = "Ctrl + Alt + Page Down";
 /// Longer files are not lyrics.
@@ -41,8 +53,14 @@ pub(super) struct Verse {
     pub player: Pane,
     pub words: Pane,
     pub full: Option<Pane>,
-    /// The whole screen has the keyboard.
+    /// The immersive screen is seen.
     pub in_front: bool,
+    /// The app that had the keyboard when it was entered.
+    home: HWND,
+    /// Whether Escape and the other keys for it are ours now.
+    escapes: bool,
+    /// Our own menu is open, and Escape belongs to it.
+    pub menu: bool,
     /// Where they are, in pixels. `None` if they are off or have no room.
     pub player_at: Option<Rect>,
     pub words_at: Option<Rect>,
@@ -68,6 +86,7 @@ pub(super) struct Verse {
     read: Option<(Arc<Lyrics>, usize)>,
     keys: Keys,
     started: Instant,
+    entered: Instant,
     /// The part of the player's window that exists.
     reach: Rect,
 }
@@ -79,6 +98,9 @@ impl Verse {
             words: Pane::new(words),
             full: None,
             in_front: false,
+            home: HWND::default(),
+            escapes: false,
+            menu: false,
             player_at: None,
             words_at: None,
             upwards: false,
@@ -94,6 +116,7 @@ impl Verse {
             read: None,
             keys: Keys::Off,
             started: Instant::now(),
+            entered: Instant::now(),
             reach: Rect::default(),
         }
     }
@@ -169,6 +192,8 @@ impl Shell {
             self.notch_place().into_iter().chain(self.dock_place()).chain(cards).collect();
         let verse = &mut self.verse;
         let piece = options.piece();
+        // The immersive screen is entered. It never comes by itself.
+        let panel = piece.filter(|piece| piece.shape != Shape::Whole);
         if mix.show_player && piece.is_none() {
             let moved = options.player_moved;
             match verse::arrange(mix.player.size(), mix.player_at, moved, &taken, free, scale) {
@@ -185,9 +210,9 @@ impl Shell {
                 None => crowded.push("the music player".to_owned()),
             }
         }
-        if piece.is_some() || mix.lyrics || verse::has_visuals(&mix) {
+        if panel.is_some() || (piece.is_none() && (mix.lyrics || verse::has_visuals(&mix))) {
             let (spot, moved) = (mix.lyrics_at, options.lyrics_moved);
-            let place = match piece {
+            let place = match panel {
                 Some(piece) => verse::place_piece(piece, spot, moved, &taken, free, (scale, screen.scale)),
                 None => verse::arrange(mix.look.size(), spot, moved, &taken, free, scale),
             };
@@ -205,7 +230,9 @@ impl Shell {
         if let Some(full) = &mut verse.full {
             let r = screen.whole;
             full.dpi = screen.scale * 96.0;
-            full.put(&self.gpu, (r.x as i32, r.y as i32), (r.w as i32, r.h as i32), None)?;
+            let bar = taskbar::on(&screen);
+            let after = Some(bar.unwrap_or(HWND_TOPMOST));
+            full.put(&self.gpu, (r.x as i32, r.y as i32), (r.w as i32, r.h as i32), after)?;
         }
         verse.dirty();
         self.raise_verse();
@@ -243,22 +270,125 @@ impl Shell {
             && !full_screen
             && self.verse.full.is_none();
         let sings = options.sings() && matches!(self.words, Words::Found(_));
-        let whole = options.piece().is_some();
+        let whole = options.piece().is_some_and(|piece| piece.shape != Shape::Whole);
         let busy = self.verse.moving;
-        let words = busy || (music && (whole || sings || verse::has_visuals(&options.mix)));
+        let compact = options.piece().is_none();
+        let words = busy || (music && (whole || (compact && (sings || verse::has_visuals(&options.mix)))));
         let player = may
             && options.mix.show_player
             && (music || !options.only_playing)
             && self.verse.player_at.is_some();
         let words = may && words && self.verse.words_at.is_some();
+        let front = self.verse.full.is_some() && !full_screen && !self.settings.gaming && !self.resting.0;
         self.verse.player.show(player);
         self.verse.words.show(words);
         if !words && self.verse.full.is_none() {
             self.verse.keep.stage.forget();
         }
         let_clicks_through(self.verse.words.hwnd, !busy);
-        self.follow_pages((words && sings) || self.verse.in_front);
+        if let Some(full) = &mut self.verse.full {
+            full.show(front);
+        }
+        let changed = std::mem::replace(&mut self.verse.in_front, front) != front;
+        self.follow_pages((words && sings) || front);
+        self.follow_escape();
         self.refresh_sound();
+        if changed {
+            // The notch, the dock and the widgets rest under it.
+            self.show();
+            self.refresh_wallpaper();
+        }
+    }
+
+    /// Whether the immersive screen lets nothing of what is behind it be seen.
+    pub(super) fn is_opaque(&self) -> bool {
+        self.verse.in_front && self.settings.verse.dressed().is_some_and(|piece| !piece.is_clear())
+    }
+
+    /// Whether it is on this screen.
+    pub(super) fn is_under_lyrics(&self, screen: Option<&Screen>) -> bool {
+        let here = self.verse_screen().map(|screen| &screen.name);
+        self.verse.in_front && screen.map(|screen| &screen.name) == here
+    }
+
+    /// Escape leaves the immersive screen, but only while no other app that can be seen
+    /// could want it. The same counts for the other keys.
+    fn follow_escape(&mut self) {
+        // SAFETY: a plain query.
+        let front = unsafe { GetForegroundWindow() };
+        let place = place_of(front).leaves_escape(self.is_opaque() && self.is_here(front));
+        let wanted = self.verse.in_front && !self.verse.menu && place;
+        if wanted == self.verse.escapes {
+            return;
+        }
+        let main = Some(MAIN.get());
+        let with = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        self.verse.escapes = wanted;
+        // SAFETY: our own window, on its own thread. A key that belongs to somebody else
+        // already stays there.
+        unsafe {
+            for id in [ESCAPE, STYLE, CONTROLS] {
+                let _ = UnregisterHotKey(main, id);
+            }
+            if wanted {
+                let _ = RegisterHotKey(main, ESCAPE, MOD_NOREPEAT, VK_ESCAPE.0.into());
+                let _ = RegisterHotKey(main, STYLE, with, b'N'.into());
+                let _ = RegisterHotKey(main, CONTROLS, with, b'C'.into());
+            }
+        }
+    }
+
+    /// Our own menu opens or closes.
+    pub(super) fn mind_menu(&mut self, open: bool) {
+        self.verse.menu = open;
+        self.follow_escape();
+    }
+
+    /// Whether a window lies on the screen with the lyrics.
+    fn is_here(&self, hwnd: HWND) -> bool {
+        let mut r = RECT::default();
+        // SAFETY: the out pointer is to a local.
+        let known = unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
+        let middle = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+        known && self.verse_screen().is_some_and(|screen| screen.whole.contains(middle.0, middle.1))
+    }
+
+    /// Another window has the keyboard. Whoever changes to another app on this screen wants
+    /// to see that app.
+    pub(super) fn step_back(&mut self) {
+        if !self.verse.in_front {
+            return;
+        }
+        // SAFETY: a plain query.
+        let front = unsafe { GetForegroundWindow() };
+        let new = self.verse.entered.elapsed().as_secs_f32() < SETTLED;
+        let under = self.is_opaque() && self.is_here(front);
+        match place_of(front).means(front == self.verse.home, new, under) {
+            Means::Nothing => {}
+            Means::WasThere => self.verse.home = front,
+            Means::Leave => self.close_full(),
+        }
+        self.follow_escape();
+    }
+
+    /// While clicks go through the screen it hears nothing of the pointer, so this looks.
+    pub(super) fn look_for_pointer(&mut self) {
+        let clear =
+            self.verse.in_front && self.settings.verse.dressed().is_some_and(|piece| piece.is_clear());
+        let Some(screen) = self.verse_screen().cloned() else { return };
+        let time = self.verse.started.elapsed().as_secs_f32();
+        let open = self.verse.keep.curtain.is_open(time);
+        let Some(full) = &self.verse.full else { return stop_timer(LOOK_FULL) };
+        let mut at = POINT::default();
+        // SAFETY: the out pointer is to a local.
+        let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+        let free = screen.free;
+        let inside = known && free.contains(at.x as f32, at.y as f32);
+        let y = (at.y as f32 - free.y) / screen.scale;
+        let safe = Rect::new(0.0, 0.0, free.w / screen.scale, free.h / screen.scale);
+        let takes = inside && Curtain::takes((0.0, y), safe, open);
+        let_clicks_through(full.hwnd, clear && !takes);
+        if clear { set_timer(LOOK_FULL, LOOK) } else { stop_timer(LOOK_FULL) }
     }
 
     /// Something on the desktop moves with the sound, and the person agreed to listen.
@@ -335,7 +465,7 @@ impl Shell {
         let verse = &self.verse;
         let desktop = !hidden
             && ((verse.player.shown && verse.player.dirty) || (verse.words.shown && verse.words.dirty));
-        let whole = (verse.in_front || !hidden) && verse.full.as_ref().is_some_and(|f| f.shown && f.dirty);
+        let whole = verse.in_front && verse.full.as_ref().is_some_and(|f| f.shown && f.dirty);
         if !desktop && !whole {
             return Ok(false);
         }
@@ -349,11 +479,15 @@ impl Shell {
         let bands = if listens { self.sound.bands() } else { SILENCE };
         let heard = if listens { self.sound.heard() } else { None };
         let lyrics = if let Words::Found(lyrics) = &self.words { Some(lyrics) } else { None };
+        let piece = options.dressed();
         let show = Show {
             res: &self.res,
             design: &self.design,
             mix: &options.mix,
-            piece: options.piece(),
+            piece: piece.as_deref(),
+            safe: None,
+            why: why(&self.words),
+            wall: None,
             heard: heard.as_deref(),
             playing: self.playing.as_ref(),
             lyrics,
@@ -368,7 +502,8 @@ impl Shell {
             quality,
             elapsed,
         };
-        let number = self.verse_screen().filter(|screen| !screen.main).map(Screen::number);
+        let Some(screen) = self.verse_screen().cloned() else { return Ok(false) };
+        let number = (!screen.main).then(|| screen.number());
         let known = self.knows_wall(number);
         let corner = |at: Option<Rect>, margin: f32| {
             at.map_or((0, 0), |r| ((r.x - margin) as i32, (r.y - margin) as i32))
@@ -389,17 +524,22 @@ impl Shell {
             Next::Never => stop_timer(timer),
         };
 
-        if whole && let Some(full) = &mut verse.full {
-            let area = Rect::new(
-                0.0,
-                0.0,
-                full.size.0 as f32 * 96.0 / full.dpi,
-                full.size.1 as f32 * 96.0 / full.dpi,
-            );
-            let (keep, lines) = (&mut verse.keep, &mut verse.lines);
+        if whole
+            && let Some(full) = &mut verse.full
+            && let Some(piece) = &piece
+        {
+            let scale = full.dpi / 96.0;
+            let area = Rect::new(0.0, 0.0, full.size.0 as f32 / scale, full.size.1 as f32 / scale);
+            let (r, free) = (screen.whole, screen.free);
+            let safe =
+                Rect::new((free.x - r.x) / scale, (free.y - r.y) / scale, free.w / scale, free.h / scale);
+            let behind = self.backdrop.behind(area).filter(|_| known);
+            let wall = behind.as_ref().map(|behind| behind.light);
+            let show = Show { safe: Some(safe), wall, ..show };
+            let keep = &mut verse.keep;
             let mut next = Next::Never;
             full.draw(gpu, res, design, |canvas, touch| {
-                next = show.full(canvas, area, keep, lines, touch);
+                next = show.full(piece, canvas, behind.as_ref(), area, keep, touch);
             })?;
             wake(next, full, WAKE_FULL);
         }
@@ -429,7 +569,7 @@ impl Shell {
             let mut next = Next::Never;
             verse.words.draw(gpu, res, design, |canvas, touch| {
                 touch.targets.clear();
-                next = match show.piece {
+                next = match show.piece.filter(|piece| piece.shape != Shape::Whole) {
                     Some(piece) => show.piece(piece, canvas, behind.as_ref(), area, keep),
                     None => show.words(canvas, behind.as_ref(), area, keep, lines),
                 };
@@ -564,7 +704,7 @@ impl Shell {
             (sync, by)
         });
         let mine = self.verse.mine.iter().map(|(_, saved)| saved.clone()).collect();
-        menu::Music { song, mine, away: self.verse.away }
+        menu::Music { song, mine, away: self.verse.away, immersive: self.verse.full.is_some() }
     }
 
     /// Reads the list of own mixes again.
@@ -588,6 +728,10 @@ impl Shell {
             if matches!(change, Change::On | Change::Preset(_) | Change::Stage(_) | Change::Staged) {
                 self.verse.away = false;
             }
+            // The immersive screen belongs to the other mode.
+            if !self.settings.verse.on || self.settings.verse.piece().is_none() {
+                self.close_full();
+            }
             self.refresh_backdrop();
             return self.place();
         }
@@ -595,9 +739,6 @@ impl Shell {
         match change {
             Change::Hide => {
                 self.verse.away = !self.verse.away;
-                if self.verse.away {
-                    self.close_full();
-                }
                 self.show_verse();
             }
             Change::MoveLyrics => {
@@ -752,15 +893,19 @@ impl Shell {
             && studio.is_some_and(|studio| studio.page == Page::Music && studio.verse.part == Tab::Timing)
     }
 
-    /// Closes the player that fills the screen.
+    /// Leaves the immersive screen.
     pub(super) fn close_full(&mut self) {
         stop_timer(WAKE_FULL);
+        stop_timer(LOOK_FULL);
         self.verse.in_front = false;
         if let Some(full) = self.verse.full.take() {
             let hwnd = full.hwnd;
             drop(full);
             // SAFETY: our own window, and nothing draws in it any more.
             let _ = unsafe { DestroyWindow(hwnd) };
+            self.verse.keep.curtain = Curtain::default();
+            self.verse.keep.stage.forget();
+            self.follow_escape();
             self.lines_changed();
         }
     }
@@ -790,43 +935,128 @@ fn read_lyrics(file: &std::path::Path) -> std::result::Result<String, String> {
     }
 }
 
-/// Fills the screen with the music, or stops doing so.
+/// What kind of window has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    None,
+    /// One of ours that has no use for Escape, and one that has.
+    Own,
+    Dialog,
+    Desktop,
+    /// The taskbar, the start menu and what else belongs to Windows itself.
+    Shell,
+    App,
+}
+
+/// What it means that a window has the keyboard while the lyrics fill the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Means {
+    Nothing,
+    /// It had it before, and Windows only gave it back.
+    WasThere,
+    /// Somebody wants to see that app.
+    Leave,
+}
+
+impl Front {
+    /// Whether Escape can belong to the lyrics. `under` is for a window that lies behind them
+    /// and cannot be seen.
+    const fn leaves_escape(self, under: bool) -> bool {
+        match self {
+            Self::Own | Self::Desktop | Self::None => true,
+            Self::Shell | Self::Dialog => false,
+            Self::App => under,
+        }
+    }
+
+    /// `home` is for the app that was in use when they were entered, `new` for the moment
+    /// after that.
+    const fn means(self, home: bool, new: bool, under: bool) -> Means {
+        match self {
+            Self::App if new => Means::WasThere,
+            Self::App if under && !home => Means::Leave,
+            _ => Means::Nothing,
+        }
+    }
+}
+
+fn place_of(hwnd: HWND) -> Front {
+    if hwnd.is_invalid() {
+        return Front::None;
+    }
+    let mut pid = 0;
+    // SAFETY: plain queries; the out pointer is to a local.
+    let own = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == std::process::id()
+    };
+    match apps::class_name(hwnd).as_str() {
+        "MochiDesktop" if own => Front::Own,
+        _ if own => Front::Dialog,
+        "Progman" | "WorkerW" => Front::Desktop,
+        "Shell_TrayWnd"
+        | "Shell_SecondaryTrayWnd"
+        | "Windows.UI.Core.CoreWindow"
+        | "XamlExplorerHostIslandWindow"
+        | "TopLevelWindowForOverflowXamlIsland"
+        | "NotifyIconOverflowWindow"
+        | "ForegroundStaging"
+        | "MultitaskingViewFrame" => Front::Shell,
+        _ => Front::App,
+    }
+}
+
+/// Why the song has no lyrics, for the stage.
+fn why(words: &Words) -> Why {
+    match words {
+        Words::Off => Why::Off,
+        Words::Searching | Words::Found(_) => Why::Searching,
+        Words::Missing => Why::Missing,
+        Words::Instrumental => Why::Instrumental,
+        Words::Offline => Why::Offline,
+    }
+}
+
+/// Enters the immersive screen, or leaves it.
 fn toggle_full() {
-    let open = with(|s| {
-        s.verse.away = false;
-        s.verse.full.is_some()
-    });
-    match open {
+    match with(|s| s.verse.full.is_some()) {
         None => {}
         Some(true) => {
             with(Shell::close_full);
         }
         Some(false) => {
             if let Err(error) = open_full() {
-                eprintln!("mochi-desktop: the full screen could not be shown: {error}");
+                eprintln!("mochi-desktop: the immersive screen could not be shown: {error}");
             }
         }
     }
+    with(Shell::redraw_gallery);
 }
 
 fn open_full() -> Result<()> {
-    let extra = WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW;
-    // SAFETY: the class is registered and the title is static.
-    let hwnd = unsafe {
+    let extra = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+    // SAFETY: the class is registered and the title is static. Windows would take a window as
+    // large as the screen for a game and hide the taskbar; the property says that it is none.
+    let (hwnd, home) = unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let title = w!("MOCHI MusicVerse");
-        CreateWindowExW(extra, CLASS, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?
+        let hwnd =
+            CreateWindowExW(extra, CLASS, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?;
+        let _ = SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(std::ptr::without_provenance_mut(1))));
+        (hwnd, GetForegroundWindow())
     };
     let ready = with(|s| {
-        s.settings.verse.on = true;
+        // Whoever enters it wants the lyrics, and not the player.
+        (s.settings.verse.on, s.settings.verse.staged) = (true, true);
+        s.settings.verse.tame();
+        s.verse.away = false;
         s.verse.lines.forget();
         s.verse.full = Some(Pane::new(hwnd));
+        (s.verse.home, s.verse.entered) = (home, Instant::now());
+        s.verse.keep.curtain.entered = Some(s.verse.started.elapsed().as_secs_f32());
         s.place()?;
         s.save();
-        // Set by hand: showing it activates it, and that comes back as a message.
-        if let Some(full) = &mut s.verse.full {
-            (full.shown, full.dirty) = (true, true);
-        }
+        s.look_for_pointer();
         Ok(())
     });
     if !matches!(ready, Some(Ok(()))) {
@@ -836,40 +1066,31 @@ fn open_full() -> Result<()> {
         return ready.unwrap_or_else(|| Err(E_FAIL.into()));
     }
     frame();
-    // SAFETY: our own live window. The person has just asked for it, so it may
-    // have the keyboard: Escape closes it.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
-    }
     Ok(())
-}
-
-/// Keys for the player that fills the screen. Returns false for all others.
-pub(super) fn key(code: u16) -> bool {
-    let command = match VIRTUAL_KEY(code) {
-        VK_ESCAPE => {
-            toggle_full();
-            return true;
-        }
-        VK_SPACE => Command::PlayPause,
-        VK_LEFT => Command::Previous,
-        VK_RIGHT => Command::Next,
-        VK_UP | VK_DOWN => {
-            let by = if code == VK_UP.0 { -1 } else { 1 };
-            with(|s| s.turn(by));
-            return true;
-        }
-        _ => return false,
-    };
-    with(|s| s.media.command(command));
-    true
 }
 
 pub(super) fn hotkey(id: i32) {
     match id {
         PAGE_DOWN | PAGE_UP => {
             with(|s| s.turn(if id == PAGE_UP { -1 } else { 1 }));
+        }
+        ESCAPE => {
+            with(Shell::close_full);
+            with(Shell::redraw_gallery);
+        }
+        STYLE => chosen(Change::Dress(Dress::Next)),
+        CONTROLS => {
+            with(|s| {
+                let time = s.verse.started.elapsed().as_secs_f32();
+                s.verse.keep.curtain.call(time);
+                s.verse.dirty();
+            });
+        }
+        // The immersive screen is there or not; the player and panels only hide.
+        _ if with(|s| s.settings.verse.piece().is_some_and(|piece| piece.shape == Shape::Whole))
+            == Some(true) =>
+        {
+            toggle_full();
         }
         _ => chosen(Change::Hide),
     }
@@ -917,6 +1138,12 @@ pub(super) fn tell(title: &str, text: &str) {
 pub(super) fn chosen(change: Change) {
     match change {
         Change::Full => toggle_full(),
+        Change::Enter(start) => {
+            chosen(Change::Stage(start));
+            if with(|s| s.verse.full.is_none()) == Some(true) {
+                toggle_full();
+            }
+        }
         Change::Save => save_mix(),
         Change::Bring => bring_mix(),
         Change::Forget(index) => forget_mix(index),
@@ -1297,6 +1524,35 @@ fn chip(canvas: &Canvas, design: &Design, touch: &mut Touch, rect: Rect, label: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing that somebody types into an app they can see is ever taken away, and nobody is
+    /// locked in.
+    #[test]
+    fn escape_and_other_apps_are_never_in_the_way() {
+        for under in [true, false] {
+            for (front, ours) in [
+                (Front::None, true),
+                (Front::Own, true),
+                (Front::Desktop, true),
+                // The start menu and our own dialogs close with Escape themselves.
+                (Front::Shell, false),
+                (Front::Dialog, false),
+                // On another screen, or behind lyrics that let it be seen, it keeps its key.
+                (Front::App, under),
+            ] {
+                assert_eq!(front.leaves_escape(under), ours, "{front:?} {under}");
+            }
+        }
+        let app = Front::App;
+        assert_eq!(app.means(false, true, true), Means::WasThere, "the menu gave the keyboard back");
+        assert_eq!(app.means(true, false, true), Means::Nothing, "it was there all the time");
+        assert_eq!(app.means(false, false, true), Means::Leave, "somebody changed to it");
+        assert_eq!(app.means(false, false, false), Means::Nothing, "it can be seen anyway");
+        for front in [Front::Shell, Front::Dialog, Front::Own, Front::Desktop, Front::None] {
+            assert_eq!(front.means(false, false, true), Means::Nothing, "{front:?}");
+        }
+        assert_eq!(place_of(HWND::default()), Front::None);
+    }
 
     #[test]
     fn lyrics_from_files_are_checked_and_nothing_is_invented() {

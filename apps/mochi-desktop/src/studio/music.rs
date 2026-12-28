@@ -14,6 +14,7 @@ use crate::effects::Effect;
 use crate::media::Words;
 use crate::settings::WidgetSize;
 use crate::verse::players::Keep as Player;
+use crate::verse::stage::Why;
 use crate::verse::style::Palette;
 use crate::verse::visuals::SILENCE;
 use crate::verse::words::Words as Lines;
@@ -41,9 +42,9 @@ pub enum Part {
 
 impl Part {
     pub const ALL: [(Self, &'static str); 9] = [
-        (Self::Stages, "Compositions"),
+        (Self::Stages, "Immersive"),
         (Self::Canvas, "Canvas"),
-        (Self::Themes, "Player themes"),
+        (Self::Themes, "Compact themes"),
         (Self::Player, "Player"),
         (Self::Lyrics, "Lyrics"),
         (Self::Style, "Colour and motion"),
@@ -143,8 +144,12 @@ impl Studio {
             res: stage.res,
             design: stage.design,
             mix: &stage.settings.verse.mix,
-            piece: stage.settings.verse.piece(),
+            // This page is about the compact player.
+            piece: None,
             heard: None,
+            safe: None,
+            why: Why::Missing,
+            wall: None,
             playing: Some(playing),
             lyrics: Some(&lyrics),
             now: playing.sung(),
@@ -264,12 +269,11 @@ impl Stage<'_> {
         y += 33.0;
         if let Some(piece) = options.piece() {
             // The rest of the page is about the player and the lyrics, which are not shown.
-            let says = format!("\"{}\" is shown now, a composition.", piece.from.label());
+            let says = format!("Immersive lyrics are chosen, with \"{}\".", piece.from.label());
             y += canvas.paragraph(x, y + 4.0, w, &says, Text::Body, color.text) + 14.0;
-            self.small_chip(touch, (x, y), "Player and lyrics instead", false, Change::Staged);
+            self.small_chip(touch, (x, y), "Use the compact player", false, Change::Compact);
             y += 44.0;
-            let about =
-                "This page changes the player and the lyrics. Compositions are changed on the canvas.";
+            let about = "This page is about the compact player. Your choices here are kept while the lyrics fill the screen.";
             canvas.paragraph(x, y, w, about, Text::Body, color.text_secondary);
             return;
         }
@@ -285,7 +289,7 @@ impl Stage<'_> {
             self.switch(touch, (x + column * 122.0, y + row * 31.0), label, on, Choice::Music(change));
         }
         y += 68.0;
-        let width = self.small_chip(touch, (x, y), "Fill the screen", false, Change::Full);
+        let width = self.small_chip(touch, (x, y), "Immersive lyrics", false, Change::Full);
         if options.on {
             let label = if self.music.away { "Bring back" } else { "Hide" };
             self.small_chip(touch, (x + width + 8.0, y), label, self.music.away, Change::Hide);

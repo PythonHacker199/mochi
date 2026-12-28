@@ -8,18 +8,18 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use mochi_design::tokens::Text;
-use mochi_music::{Lyrics, Sync};
+use mochi_music::Lyrics;
 use mochi_paint::{Align, Picture, Rect};
 
-use super::{MAIN, MAST, Next, Options, SIZE, Stage, Studio, WIDE};
+use super::{MAIN, MAST, Next, SIZE, Stage, Studio, WIDE};
 use crate::media::{Playing, Words};
 use crate::menu::Choice;
 use crate::touch::{Action, Touch};
 use crate::verse::piece::{
-    Font, Format, Ink, Kind, Layer, Light, MOST as MOST_LAYERS, Piece, Place, Scheme, Shape, Side, Start,
-    Stuff,
+    Back, Font, Format, Ink, Kind, Layer, Light, MOST as MOST_LAYERS, Piece, Place, Scheme, Shape, Side,
+    Start, Stuff,
 };
-use crate::verse::stage::{Play, Props};
+use crate::verse::stage::{Play, Props, Why};
 use crate::verse::{self, Change, Motion, Quality, Room, Work};
 
 /// Where a composition on the canvas comes from.
@@ -55,6 +55,9 @@ pub enum Stroke {
     AsItCame,
     Scheme(Scheme),
     Shape(Shape),
+    Behind(Back),
+    /// How solid what lies behind is.
+    Ground(i16),
     Motion(Motion),
     Form(u8),
     Ink(Ink),
@@ -313,6 +316,8 @@ impl Easel {
                 draft.shape = shape;
                 self.format = shape.size().map_or(self.format, |(w, h)| Format::of(w, h));
             }
+            (Stroke::Behind(back), _) => draft.back = Some(back),
+            (Stroke::Ground(by), _) => draft.ground = step(draft.ground.into(), by, 20, 100) as u8,
             (Stroke::Motion(motion), _) => draft.motion = motion,
             (Stroke::Hide(index), _) => {
                 if let Some(layer) = draft.layers.get_mut(index) {
@@ -560,8 +565,9 @@ fn key(parts: impl Hash) -> u64 {
 }
 
 /// How large the stage is that a format is shown on, in DIPs.
-fn size_of(piece: &Piece, format: Format, screen: (f32, f32)) -> (f32, f32) {
-    let size = piece.shape.size().unwrap_or(screen);
+fn size_of(format: Format, screen: (f32, f32)) -> (f32, f32) {
+    // The immersive screen has the shape of the monitor it is on.
+    let size = screen;
     if Format::of(size.0, size.1) == format {
         return size;
     }
@@ -580,43 +586,50 @@ fn fit((w, h): (f32, f32), room: Rect) -> Rect {
 }
 
 impl Studio {
-    /// The library. A click shows a composition on the desktop.
+    /// The first page: which of the two MusicVerse is, and the library for the large one.
     pub(super) fn stages(&mut self, stage: &Stage, touch: &mut Touch) -> Next {
         let (canvas, color) = (stage.canvas, &stage.design.theme.color);
         let options = &stage.settings.verse;
         let mut y = MAST + 24.0 - self.scroll;
-        let used = options.piece().filter(|_| options.on);
-        let says = match used {
-            Some(piece) => format!("In use: {}", self.piece_name(stage, piece)),
-            None => "Choose one. It is shown on the desktop when a song plays.".to_owned(),
+        let used = options.piece();
+        let music = |change: Change| Action::Choose(Choice::Music(change));
+        let says = match (used, stage.music.immersive) {
+            (Some(_), true) => "The lyrics fill your screen now".to_owned(),
+            (Some(piece), false) => format!("Immersive lyrics, with {}", self.piece_name(stage, piece)),
+            (None, _) => "The compact player is chosen".to_owned(),
         };
         canvas.text(Rect::new(MAIN, y, WIDE, 30.0), &says, Text::Heading, color.text, Align::Left);
-        y += 38.0;
-        let mut x = MAIN;
-        let mut row: Options = Vec::new();
+        y += 36.0;
+        // One strong button: into the lyrics, or out of them.
+        let (label, change) = match stage.music.immersive {
+            true => ("Leave (Esc)", Change::Full),
+            false => ("Enter immersive lyrics", Change::Full),
+        };
+        let mut x = MAIN + stage.button(touch, (MAIN, y), label, true, music(change)) + 26.0;
+        let mut row: Vec<(&str, Action)> = Vec::new();
         if used.is_some() {
-            row.push(("Change it on the canvas", false, Action::Paint(Stroke::Open(Source::Used))));
-            row.push(("Fill the screen", false, Action::Choose(Choice::Music(Change::Full))));
-            row.push(("Player and lyrics instead", false, Action::Choose(Choice::Music(Change::Staged))));
-        } else if options.stage.is_some() {
-            row.push(("Show the last one again", false, Action::Choose(Choice::Music(Change::Staged))));
+            row.push(("Change it on the canvas", Action::Paint(Stroke::Open(Source::Used))));
+            row.push(("Use the compact player", music(Change::Compact)));
+        } else {
+            row.push(("Choose immersive lyrics", music(Change::Staged)));
         }
-        row.push((
-            "Start with an empty canvas",
-            false,
-            Action::Paint(Stroke::Open(Source::Start(Start::Empty))),
-        ));
-        for (label, on, action) in row {
-            x += stage.option(touch, (x, y), label, on, action) + 6.0;
+        row.push(("Empty canvas", Action::Paint(Stroke::Open(Source::Start(Start::Empty)))));
+        for (label, action) in row {
+            x += stage.button(touch, (x, y), label, false, action) + 26.0;
         }
-        y += 52.0;
+        y += 48.0;
+        let about = "It fills one screen in front of your apps and leaves the taskbar alone. It never takes the \
+                     keyboard. Esc leaves it; the lower edge has the controls.";
+        y += canvas.paragraph(MAIN, y, WIDE, about, Text::Body, color.text_secondary) + 22.0;
 
         let sample = verse::sample_song(0.0);
         let own = self.verse.lyrics.clone();
         let song = song(stage, &sample, &own);
         let gap = 22.0;
         let w = (WIDE - gap) / 2.0;
-        let h = w * 9.0 / 16.0;
+        // In the shape of the screen that they are for.
+        let shape = size_of(Format::Wide, stage.lyric_screen().0);
+        let h = (w * shape.1 / shape.0).round();
         let mut next = Next::Never;
         let mut made = 0;
         let mine = stage.music.mine.iter().enumerate();
@@ -679,7 +692,7 @@ impl Studio {
             if self.easel.shots.len() > 48 {
                 self.easel.shots.clear();
             }
-            let size = size_of(piece, Format::of(tile.w, tile.h), stage.screen);
+            let size = size_of(Format::Wide, stage.lyric_screen().0);
             let trio = song.playing.art.as_deref().and_then(crate::colors::of_cover);
             let props = &mut self.easel.shooting;
             let picture = stage.canvas.snapshot((tile.w, tile.h), |canvas| {
@@ -753,7 +766,8 @@ impl Studio {
         // The canvas itself, with the song that plays.
         let mat = Rect::new(MAIN, top + 40.0, BOARD.0, BOARD.1);
         canvas.fill(mat, 0.0, color.text.fade(0.07));
-        let size = size_of(&draft, self.easel.format, stage.screen);
+        let (screen, free) = stage.lyric_screen();
+        let size = size_of(self.easel.format, screen);
         let board = fit(size, mat);
         self.easel.board = board;
         let time = self.started.elapsed().as_secs_f32();
@@ -764,14 +778,22 @@ impl Studio {
         let area = Rect::new(0.0, 0.0, size.0, size.1);
         self.verse.keep.player.take_cover(canvas, Some(song.playing));
         let trio = self.verse.keep.player.colors();
-        if draft.scheme == Scheme::Clear {
+        if draft.is_clear() {
             canvas.fill(board, 0.0, color.surface_sunken);
         }
         let scale = board.w / size.0;
-        let play = Play { trio, time, ..play(stage, &song, &draft, area, now) };
+        // The taskbar keeps its place here too.
+        let safe = if size == screen { free } else { area };
+        let play = Play { trio, time, safe, ..play(stage, &song, &draft, area, now) };
         let mut next = Next::Never;
         let live = &mut self.easel.live;
-        canvas.placed(board.x, board.y, scale, || next = live.draw(&play));
+        canvas.placed(board.x, board.y, scale, || {
+            next = live.draw(&play);
+            if safe.bottom() < area.bottom() {
+                let bar = Rect::new(0.0, safe.bottom(), area.w, area.bottom() - safe.bottom());
+                canvas.fill(bar, 0.0, mochi_design::Color::rgb(28, 30, 38).fade(0.72));
+            }
+        });
         self.on_canvas(stage, board, &draft, touch);
         stage.frame(board, false, false);
 
@@ -830,9 +852,10 @@ impl Studio {
         let paint = Action::Paint;
         let use_it = Action::Choose(Choice::Music(Change::Work(Work::Use)));
         let options = &stage.settings.verse;
-        if options.on && options.piece() == Some(draft) {
-            let words = Rect::new(at.x, at.y - 5.0, at.w, 40.0);
-            canvas.text(words, "In use on the desktop", Text::Label, color.text_secondary, Align::Left);
+        if options.piece() == Some(draft) {
+            let label = if stage.music.immersive { "Leave (Esc)" } else { "Fill the screen" };
+            let full = Action::Choose(Choice::Music(Change::Full));
+            stage.button(touch, (at.x, at.y - 5.0), label, true, full);
         } else {
             stage.button(touch, (at.x, at.y - 5.0), "Use it", true, use_it);
         }
@@ -881,7 +904,7 @@ impl Studio {
     fn elements(&self, stage: &Stage, touch: &mut Touch, mut y: f32) {
         let color = &stage.design.theme.color;
         let group = |kind: Kind| match kind {
-            Kind::Letters | Kind::Space => 1,
+            kind if kind.sings() && !kind.is_solid() => 0,
             kind if kind.is_solid() => 1,
             kind if kind.measures() => 2,
             Kind::Cover | Kind::Shapes | Kind::Block | Kind::Progress => 3,
@@ -907,12 +930,21 @@ impl Studio {
             let all = Scheme::ALL.iter().map(|s| (s.label(), *s == draft.scheme, paint(Stroke::Scheme(*s))));
             stage.options(touch, at, all.collect());
         });
-        stage.line(touch, &mut y, "On the desktop", |stage, touch, at| {
-            let all = Shape::ALL.iter().map(|s| (s.label(), *s == draft.shape, paint(Stroke::Shape(*s))));
-            stage.options(touch, at, all.collect());
+        stage.line(touch, &mut y, "Behind it", |stage, touch, at| {
+            let mut x = at.x;
+            for back in Back::ALL {
+                let on = *back == draft.backing();
+                x += stage.option(touch, (x, at.y), back.label(), on, paint(Stroke::Behind(*back))) + 6.0;
+            }
+            let solid = format!("Solid {} %", draft.ground);
+            stage.stepper(touch, (x + 10.0, at.y), &solid, Stroke::Ground(-10), Stroke::Ground(10));
         });
         stage.line(touch, &mut y, "Movement", |stage, touch, at| {
             let all = Motion::ALL.iter().map(|m| (m.label(), *m == draft.motion, paint(Stroke::Motion(*m))));
+            stage.options(touch, at, all.collect());
+        });
+        stage.line(touch, &mut y, "On the desktop", |stage, touch, at| {
+            let all = Shape::ALL.iter().map(|s| (s.label(), *s == draft.shape, paint(Stroke::Shape(*s))));
             stage.options(touch, at, all.collect());
         });
         y += 8.0;
@@ -946,12 +978,12 @@ impl Studio {
             x += stage.button(touch, (x, y), label, false, action) + 26.0;
         }
         y += 48.0;
-        let about = if draft.shape == Shape::Whole && draft.scheme != Scheme::Clear {
-            "It covers the icons on your desktop while a song plays. Clicks still go through it. With the colours \
-             \"Nothing\" the desktop stays visible."
-        } else {
-            "Click a layer on the canvas to change it. Upright and very wide stages have places of their own, so \
-             look at all three."
+        let about = match (stage.view.playing, stage.view.words) {
+            (Some(_), Words::Found(_)) | (None, _) => {
+                "Click a layer on the canvas to change it. Upright and very wide stages have places of their own, \
+                 so look at all three."
+            }
+            _ => "This song has no lyrics, so the canvas shows a sample. Click a layer to change it.",
         };
         stage.canvas.paragraph(MAIN, y, WIDE, about, Text::Body, color.text_secondary);
     }
@@ -960,7 +992,7 @@ impl Studio {
 /// The song that plays, if its words are known. Otherwise the sample shows more.
 fn song<'a>(stage: &Stage<'a>, sample: &'a Playing, own: &'a Arc<Lyrics>) -> Song<'a> {
     match (stage.view.playing, stage.view.words) {
-        (Some(playing), Words::Found(lyrics)) if lyrics.sync != Sync::None => Song { playing, lyrics },
+        (Some(playing), Words::Found(lyrics)) if !lyrics.lines.is_empty() => Song { playing, lyrics },
         _ => Song { playing: sample, lyrics: own },
     }
 }
@@ -972,6 +1004,9 @@ fn play<'a>(stage: &Stage<'a>, song: &Song<'a>, piece: &'a Piece, area: Rect, no
         design: stage.design,
         piece,
         area,
+        safe: Rect::new(0.0, 0.0, area.w, area.h),
+        why: Why::Missing,
+        wall: stage.backdrop.and_then(|b| b.behind(area)).map(|behind| behind.light),
         playing: Some(song.playing),
         lyrics: Some(song.lyrics),
         now,
@@ -987,6 +1022,17 @@ fn play<'a>(stage: &Stage<'a>, song: &Song<'a>, piece: &'a Piece, area: Rect, no
 }
 
 impl Stage<'_> {
+    /// The screen that the lyrics fill, in DIPs, and the part of it without the taskbar.
+    fn lyric_screen(&self) -> ((f32, f32), Rect) {
+        let Some(screen) = self.outside.screen(&self.settings.verse.screen) else {
+            return (self.screen, self.free);
+        };
+        let (whole, free, scale) = (screen.whole, screen.free, screen.scale);
+        let safe =
+            Rect::new((free.x - whole.x) / scale, (free.y - whole.y) / scale, free.w / scale, free.h / scale);
+        ((whole.w / scale, whole.h / scale), safe)
+    }
+
     /// A row of the canvas page: a name, and what `draw` puts behind it.
     fn line(&self, touch: &mut Touch, y: &mut f32, name: &str, draw: impl FnOnce(&Self, &mut Touch, Rect)) {
         let color = self.design.theme.color.text_secondary;
@@ -1139,6 +1185,8 @@ mod tests {
         let strokes = [
             Stroke::Scheme(Scheme::Night),
             Stroke::Shape(Shape::Upright),
+            Stroke::Behind(Back::Artwork),
+            Stroke::Ground(-10),
             Stroke::Motion(Motion::Expressive),
             Stroke::Add(Kind::Record),
             Stroke::Stuff(Stuff::Gold),

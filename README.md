@@ -77,20 +77,26 @@ It works with whatever Windows says is playing: the Spotify app, YouTube Music i
 
 ### MusicVerse
 
-![The compositions of MusicVerse](docs/images/music-compositions.jpg)
+![Lyrics that fill the screen](docs/images/music-immersive.jpg)
 
-Your music as a poster, a magazine spread, a record in your hand or a line of solid letters. It is off at first: choose one on the **MusicVerse** page of the gallery or in the menu of the cloud. It comes when a song starts and leaves when the music stops.
+MusicVerse has two modes. It is off at first.
 
-- **Eleven compositions**, and an empty canvas for your own. Colours come from the artwork, type from how fast the song is sung. Without artwork a sleeve is made from the name of the song.
-- **Real depth.** Letters, records and sleeves are solid things with one light, one shadow and one camera. On a PC that cannot draw them there is a flat form.
-- **The sound as an instrument sees it:** waveform, spectrum, pitch over time as a landscape, loudness of the last minute. All with scales, only after you allow it, and never recorded. Without a measurement they say so.
-- **Any stage:** wide, square, upright, a long band, the whole desktop or the whole screen. Each has a layout of its own.
+**Immersive lyrics.** The line that is sung fills your screen. Enter it on the **MusicVerse** page, in the menu of the cloud, or with **Ctrl + Alt + M**; **Esc** leaves it. It lies in front of your apps and behind the taskbar, never takes the keyboard, and steps back when you change to another app or a game fills the screen.
+
+![Eleven compositions](docs/images/music-compositions.jpg)
+
+- **Seventeen compositions** and an empty canvas: monumental type, solid letters, a half-tone film still, a magazine spread, a verse in space, moving rows, a cascade, a split screen, the artwork from edge to edge, an instrument, a collage, and more.
+- **The lyric is the picture.** The name of the song is only a note. If there are no lyrics, the screen says why and shows the artwork; nothing is made up.
+- **Behind it:** the artwork, its colours, low light, your wallpaper, a plain colour, or nothing at all.
+- **At the lower edge** are the controls: composition, type, background, movement, artwork, graphs, the player, and the way out.
+- **Any screen:** 16:9, 16:10, 21:9 and upright ones have layouts of their own.
+- **The sound as an instrument sees it:** waveform, spectrum, pitch over time as a landscape, loudness. Only after you allow it, and never recorded.
 
 ![The canvas](docs/images/gallery-canvas.png)
 
-On the **canvas** you take a composition apart: move and size its layers with the mouse, add others, change type, material, light, camera and colours, with undo and guides. Save it, or give the small file to a friend.
+On the **canvas** you take a composition apart: move and size its layers with the mouse, add others, change type, material, light, camera, colours and background, with undo and guides. Save it, or give the small file to a friend.
 
-Or keep it small, with a player and lyrics:
+**Compact player.** A card, a capsule, a line of text or a side panel, with lyrics on the desktop if you like:
 
 ![Twelve looks of the lyrics](docs/images/music-lyrics.jpg)
 

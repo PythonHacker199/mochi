@@ -74,10 +74,12 @@ fn split(words: Vec<(String, Option<f64>)>) -> Vec<Bit> {
 /// How badly a row ends after this part. A comma is where a singer breathes; after "a" or
 /// "the" nobody does.
 fn stop(bit: &Bit) -> f32 {
-    let last = bit.text.chars().next_back().unwrap_or(' ');
+    // Words of a file can end with the blank that follows them.
+    let text = bit.text.trim_end();
+    let last = text.chars().next_back().unwrap_or(' ');
     if last.is_alphanumeric() || matches!(last, '\'' | '’') {
-        let short = bit.space && bit.text.chars().count() <= 3 && bit.text.is_ascii();
-        if short { 1.20 } else { 1.10 }
+        let short = bit.space && text.chars().count() <= 3 && text.is_ascii();
+        if short { 1.36 } else { 1.10 }
     } else {
         1.0
     }
@@ -93,15 +95,19 @@ fn rows(widths: &[f32], stops: &[f32], count: usize) -> Vec<usize> {
         sums[index + 1] = sums[index] + width;
     }
     // The longest row for the first `i` bits in `k` rows, and where the last row begins.
-    let mut best = vec![vec![(f32::MAX, 0usize); n + 1]; count + 1];
+    // Then the one whose rows differ the least, so that no short one is left over.
+    let even = sums[n] / count as f32;
+    let mut best = vec![vec![(f32::MAX, 0usize, 0.0f32); n + 1]; count + 1];
     best[0][0].0 = 0.0;
     for k in 1..=count {
         for i in k..=n {
             for j in k - 1..i {
                 let stop = if i == n { 1.0 } else { stops[i - 1] };
                 let longest = best[k - 1][j].0.max((sums[i] - sums[j]) * stop);
-                if longest < best[k][i].0 {
-                    best[k][i] = (longest, j);
+                let uneven = best[k - 1][j].2 + ((sums[i] - sums[j]) / even.max(1e-3) - 1.0).powi(2);
+                let (old, _, rest) = best[k][i];
+                if longest < old * 0.999 || (longest <= old * 1.001 && uneven < rest) {
+                    best[k][i] = (longest, j, uneven);
                 }
             }
         }
@@ -281,7 +287,7 @@ pub fn set(canvas: &Canvas, res: &Resources, bits: &[Bit], how: &How, (w, h): (f
         // Larger type is worth a break in the wrong place, but not for a little more size.
         let inner = &ends[..ends.len() - 1];
         let bad: f32 = inner.iter().map(|end| stops[end - 1] - 1.0).sum::<f32>() / inner.len().max(1) as f32;
-        let worth = worth * (1.0 - bad);
+        let worth = worth * (1.0 - bad * 1.15);
         if best.as_ref().is_none_or(|(old, ..)| worth > *old) {
             best = Some((worth, ends, sizes));
         }

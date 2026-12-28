@@ -1,8 +1,15 @@
 # MusicVerse
 
-The music of any app as large compositions, or as a player with lyrics, on the desktop. Off until somebody switches it on.
+The music of any app as lyrics that fill a screen, or as a compact player. Off until somebody switches it on.
 
-![Eleven compositions, and one of them in other scripts](images/music-compositions.jpg)
+![Monumental Verse](images/music-immersive.jpg)
+
+| Mode | What it is |
+|---|---|
+| **Immersive** | The lyrics fill one screen. It is entered on purpose and never comes by itself |
+| **Compact** | A player and lyrics on the desktop, as in 0.7 |
+
+MusicVerse remembers which one was chosen. Changing it keeps all choices of the other.
 
 ## Rules
 
@@ -58,23 +65,45 @@ correction of the song, and of all songs --------------------------------^
 
 **What MOCHI cannot know:** whether the times in a file are right, and how late a speaker plays. For that there are the corrections.
 
-## Compositions
+## Immersive lyrics
 
-New in 0.8.0. The looks up to 0.7 were small: twelve ways to set a line, most of them on the same blurred ground, with thin sound shapes and nothing that had depth. They stay for those who want something quiet. Beside them there is now one stage made of layers.
+New in 0.9.0. In 0.8.0 compositions were panels of 960 x 540 on the desktop, and while nothing was sung (before the first line, in a break, or without lyrics) the *name of the song* took the place of the lyric, as large as it fitted. The result was a black box with a huge solid title in it and no lyrics.
+
+| Cause in 0.8.0 | Now |
+|---|---|
+| The parts that set the lyric could be given the title | They take the number of a line, and nothing else. A test draws all compositions in all states and reads what they set |
+| The stage did not know that lyrics were searched for or missing | It is told why, and says so: searching, not found, off, offline, no words |
+| All compositions were panels of a fixed size | The background goes to the edges of the screen; what is read stays clear of the taskbar |
+
+**The window.** As large as the screen, in front of other apps, directly behind the taskbar, never active. Clicks on it do not reach what it hides. With a see-through background they do, except at the lower edge.
+
+**Keys.** Esc leaves. Ctrl + Alt + M enters and leaves. Ctrl + Alt + N shows the next composition, Ctrl + Alt + C the controls. Esc, N and C are only taken while no app that can be seen has the keyboard.
+
+**It steps back** when somebody changes to another app on that screen, and while a game or film fills it.
+
+**Controls** are at the lower edge, and only while the pointer is there: composition, type, background, how solid it is, movement, artwork, graphs, the player, compact player, leave.
+
+**Without words.** Before the first line and in breaks of more than four seconds a rule fills until the next line comes. It runs on the clock of the song.
+
+![The compositions](images/music-compositions.jpg)
 
 | Composition | Idea | What moves, and why |
 |---|---|---|
-| Typographic Monument | The line as a building, solid and lit | It grows out of the page when it is sung, and the camera settles |
-| The 3D Record | Sleeve and record, as you would hold them | The record slides out when the song begins. It only turns with Expressive |
-| Cinema Noir | One lamp, a half-tone portrait, credits | Lines fade |
-| Generative Geometry | Rings around one middle, different for each song | Each ring is as thick as its pitch is strong |
-| Editorial Giant | A spread in a magazine | Lines change |
+| Monumental Verse | The line as large as the screen, set anew for how long it is | Lines change and stand low, high or in the middle in turn |
+| 3D Sculptural Lyrics | The line as a building, solid and lit | It grows out of the page when it is sung, and the camera settles |
+| Cinema Noir | One lamp, a half-tone portrait, the line as a subtitle | Lines fade |
+| Editorial Spread | A magazine: folio, column, picture. The line is the headline | Lines change |
 | Spatial Verse | The verse as a room, the next lines further back | The lines walk forward, one with each line |
-| Data Sonic | An instrument | Only what is measured |
-| Abstract Canvas | Cut paper in the colours of the song | The forms breathe with their pitch |
-| Pure Lyric | The words | Nothing but the change |
-| Album Universe | The artwork is the place and its light | The words |
-| Music Poster | The bill of a small venue | The words |
+| Kinetic Typography | Rows on bars of colour | Rows slide in from both sides; words land when they are sung, if their times are known |
+| Vertical Cascade | What was sung above, what comes below | The column moves on by one line |
+| Split-Screen Verse | Words on one side, artwork on the other | Lines change |
+| Album Immersion | The artwork from edge to edge | Lines change |
+| Data Sonic | The line over an instrument | Only what is measured |
+| Experimental Collage | One word far too large, torn artwork, the line on strips of paper | The word slides, the forms breathe with their pitch |
+| Universal Canvas | A stage for own layers | |
+| The 3D Record, The Album Object, Generative Geometry, Abstract Canvas, Pure Lyric, Music Poster | From 0.8.0, with the lyric as the largest thing | |
+
+**Backgrounds.** Plain, atmosphere (the colours of the artwork), the artwork itself, low light, the wallpaper, or see-through. Players only give small artworks, so for a whole screen it is enlarged softly and gets a little grain. It is cropped to where most is to be seen, and darkened only as far as the words need: a contrast of 5.4 for light words and 9 for dark ones.
 
 **One lyric state.** All of them ask the same clock as before. A line comes at its time; how it comes is the only thing a composition decides. Words light up one by one only if the file has times for words. Lyrics without times are a page to read.
 
@@ -84,7 +113,7 @@ New in 0.8.0. The looks up to 0.7 were small: twelve ways to set a line, most of
 
 ![Upright stages](images/music-upright.jpg)
 
-**Stages.** Wide, square, upright, band, the whole desktop or the whole screen. A layer has a place for wide, one for upright and one for very wide stages, in thousandths, so nothing is stretched. Artwork is cropped, never pulled.
+**Stages.** A layer has a place for wide screens, one for upright ones and one for very wide ones, in thousandths of the part that is free of the taskbar. What touches an edge goes to the edge of the screen. A composition can also be a panel on the desktop, as in 0.8.0: wide, square, upright or a band.
 
 ### Solid things
 
@@ -104,7 +133,8 @@ New in 0.8.0. The looks up to 0.7 were small: twelve ways to set a line, most of
 ![The canvas](images/gallery-canvas.png)
 
 - Drag layers and their edges. They snap to the margins, the middle, the thirds and each other. Arrow keys move by 1 %, with Shift by 0.1 %. **Ctrl + Z**, **Ctrl + Y**, **Ctrl + D**, **Delete**, **Ctrl + S**.
-- 24 elements in four groups, up to 24 layers. Only properties that have an effect are offered.
+- The preview has the shape of the screen that the lyrics fill, with the song that plays. If that has no lyrics it shows a sample and says so.
+- 27 elements in four groups, up to 24 layers. Only properties that have an effect are offered.
 - It works on a draft. The desktop changes with **Use it**.
 - **As it came** brings back one layer or all of it.
 
@@ -179,6 +209,7 @@ Themes and settings of version 0.5.0 keep working. `pace` becomes `motion`, and 
 | `verse/words.rs`, `players.rs`, `visuals.rs` | Looks, players and sound shapes |
 | `verse/piece.rs` | What a composition is: layers, formats, the ready-made ones |
 | `verse/stage.rs` | Draws a composition, and knows when the next picture is needed |
+| `verse/controls.rs` | The controls at the lower edge |
 | `verse/letters.rs`, `colours.rs`, `graphs.rs`, `shapes.rs` | Its type, colours, graphs and geometry |
 | `mochi-paint/solid.rs`, `outline.rs`, `shaders/` | Solid things |
 | `studio/easel.rs` | The library and the canvas |
@@ -198,22 +229,25 @@ Between two lines nothing is drawn. Measured with a song playing, without notch 
 | Dream (its haze moves) | 4.1% | 57 MB |
 | MusicVerse page open, playing | 3.1% | 120 MB |
 
-The compositions, measured on 28 December 2026 on a PC with Intel graphics, wide, at Balanced. The screen of the PC was off during this, so take the numbers as a guide:
+The immersive screen at 1920 x 1200, measured on 28 December 2026 on a PC with Intel graphics, at Balanced, without a real screen in front of it, so take the numbers as a guide:
 
 | | CPU, of one core | Private memory |
 |---|---|---|
-| MusicVerse off | 0.0% | 33 MB |
-| Pure Lyric, Generative Geometry | 1.2%, 1.9% | 46 MB |
-| Cinema Noir, Music Poster | 1.2%, 2.5% | 55 MB, 68 MB |
-| Album Universe, Spatial Verse, The 3D Record | 0.3% to 0.9% | 83 to 94 MB |
-| Data Sonic, listening to silence | 2.2% | 86 MB |
-| Typographic Monument | 1.9% | 102 MB |
+| MusicVerse off | 0.0% | 34 MB |
+| Kinetic, Cascade, Album Immersion | 0.9% to 1.6% | 48 to 54 MB |
+| Cinema Noir, Monumental Verse, Collage | 1.2% to 2.2% | 61 to 80 MB |
+| Data Sonic, listening to silence | 2.8% | 103 MB |
+| Spatial Verse, 3D Sculptural Lyrics | 2.2% to 2.8% | 130 MB |
+
+If pictures take too long, solid things get fewer pixels.
 
 The memory for compositions is given back when they go out of sight.
 
 ## Tests
 
-- **Compositions in time:** the test player of the clock (pause, going on, jumps, speed 1.5, loading, a new song) with a composition on an invisible desktop: every line within 5 ms of its time.
+- **No title for a lyric:** all compositions before, in, between and after lines, with word times, line times and none, and with no lyrics for five reasons.
+- **In time:** the test player of the clock (pause, going on, jumps, speed 1.5, loading, a new song) at 1920 x 1200 on an invisible desktop: every line within 12 ms of its time.
+- **Immersive screen:** entering, size, not active, Esc and its return, the next composition, Ctrl + Alt + M; on an invisible desktop. The rules for stepping back and for Esc have a test for each case.
 - **Compositions:** each with eight kinds of difficult lyrics, stages from 3 x 2 to 3440 x 1440, with and without artwork, sound, song and lyrics.
 - **Canvas:** every step back and forth, dragging, sizes, snapping; and once with real window messages, from the library to the settings file.
 - **Timing:** lines at their exact time, pauses, going on, jumps in both directions, new songs, loading, speed, whole seconds, reports out of order, sleep, two hours of drift, late answers, and whole sessions with players of different habits (`crates/mochi-music/tests/listening.rs`).
@@ -222,6 +256,7 @@ The memory for compositions is given back when they go out of sight.
 
 ## Not there yet
 
+- The immersive screen has not been tried in front of the real taskbar and other apps, and not on two real screens. The invisible desktop of the tests has no taskbar and no window in front.
 - Data Sonic and the other graphs were tested with made-up and silent sound, not yet watched with a real song.
 - The compositions have not been watched for long on a real screen, and not on a graphics card of AMD or NVIDIA.
 - Not tried yet with Spotify, or by ear with a real song. The times that Chrome tells were recorded and are part of the tests.

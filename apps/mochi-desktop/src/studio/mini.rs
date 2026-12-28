@@ -25,6 +25,7 @@ use crate::skins::Skin;
 use crate::taskbar;
 use crate::touch::Touch;
 use crate::verse::players::Keep as MusicKeep;
+use crate::verse::stage::Why;
 use crate::verse::visuals::SILENCE;
 use crate::verse::words::Words as Lines;
 use crate::verse::{self, Quality, Show};
@@ -384,6 +385,9 @@ impl Mini {
             mix: &mix,
             piece,
             heard: None,
+            safe: None,
+            why: Why::Missing,
+            wall: None,
             playing: Some(playing),
             lyrics: Some(&lyrics),
             now: playing.sung(),

@@ -428,8 +428,10 @@ impl Studio {
     }
 
     fn music_page(&mut self, stage: &Stage, touch: &mut Touch) -> Next {
-        let y =
-            stage.page("Music Verse", "Large compositions, a player and lyrics, for the music of any app.");
+        let y = stage.page(
+            "Music Verse",
+            "Lyrics that fill your screen, or a small player. For the music of any app.",
+        );
         let parts =
             music::Part::ALL.map(|(part, label)| (label, part == self.verse.part, Action::Part(part)));
         stage.index(touch, y, &parts);

@@ -149,7 +149,7 @@ impl Drawn<'_> {
         let c = self.colours;
         // Large ones first. They keep the lower left free, where the words are.
         let forms = [
-            (0.70, 0.36, 0.46, c.accent),
+            (0.72, 0.31, 0.42, c.accent),
             (0.24, 0.17, 0.27, c.second),
             (0.98, 0.82, 0.27, c.ink),
             (0.47, 0.27, 0.17, c.paper.mix(if c.dark { Color::WHITE } else { Color::BLACK }, 0.10)),

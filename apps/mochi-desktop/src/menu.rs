@@ -299,6 +299,8 @@ pub struct Music {
     /// The person's own mixes.
     pub mine: Vec<Saved>,
     pub away: bool,
+    /// The lyrics fill a screen now.
+    pub immersive: bool,
 }
 
 /// Corrections to choose from, in milliseconds. Less is sooner.
@@ -337,17 +339,13 @@ fn music_options(
             if keys.is_empty() { "Hide it for now".into() } else { format!("Hide it for now\t{keys}") };
         menu.item(list, &label, now.away, Choice::Music(Change::Hide))?;
     }
-    menu.item(list, "Fill the screen", false, Choice::Music(Change::Full))?;
+    menu.item(list, "Immersive lyrics", now.immersive, Choice::Music(Change::Full))?;
+    menu.item(list, "Compact player", options.on && !options.staged, Choice::Music(Change::Compact))?;
     menu.line()?;
     let stages = Menu::new()?;
     for start in Start::READY {
         let on = options.on && options.piece().is_some_and(|piece| piece.from == *start);
-        stages.item(list, start.label(), on, Choice::Music(Change::Stage(*start)))?;
-    }
-    if options.stage.is_some() {
-        stages.line()?;
-        let label = if options.staged { "Player and lyrics instead" } else { "Show the last one again" };
-        stages.item(list, label, false, Choice::Music(Change::Staged))?;
+        stages.item(list, start.label(), on, Choice::Music(Change::Enter(*start)))?;
     }
     if let Some(piece) = options.piece() {
         pick(

@@ -5,6 +5,8 @@
 //! thousandths of the stage. A layer can have another place on upright stages and on very
 //! wide ones, because making everything smaller is not a layout.
 
+use std::borrow::Cow;
+
 use mochi_design::prefs::DEFAULT_FONT;
 use serde::{Deserialize, Serialize};
 
@@ -21,8 +23,13 @@ list! {
         /// The line that is sung.
         #[default]
         Lyric "Lyric",
-        /// The one after it.
+        /// The one before it, and the one after it.
+        Before "Line before",
         Next "Next line",
+        /// The line in rows that move against each other.
+        Kinetic "Moving rows",
+        /// One word of the line, far too large.
+        Fragment "One large word",
         /// The line with those around it.
         Verse "Verse",
         Title "Title",
@@ -80,7 +87,10 @@ impl Kind {
         matches!(
             self,
             Self::Lyric
+                | Self::Before
                 | Self::Next
+                | Self::Kinetic
+                | Self::Fragment
                 | Self::Verse
                 | Self::Title
                 | Self::Artist
@@ -94,13 +104,25 @@ impl Kind {
 
     /// Shows the words of the song.
     pub const fn sings(self) -> bool {
-        matches!(self, Self::Lyric | Self::Next | Self::Verse | Self::Letters | Self::Space)
+        self.leads() || matches!(self, Self::Before | Self::Next | Self::Fragment)
+    }
+
+    /// Shows the line that is sung, so that it can be read.
+    pub const fn leads(self) -> bool {
+        matches!(self, Self::Lyric | Self::Kinetic | Self::Verse | Self::Letters | Self::Space)
+    }
+
+    /// Shows the artwork.
+    pub const fn pictures(self) -> bool {
+        matches!(self, Self::Cover | Self::Record | Self::Slab)
     }
 
     /// What its different forms are called. The first is the usual one.
     pub const fn forms(self) -> &'static [&'static str] {
         match self {
-            Self::Lyric | Self::Title | Self::Artist | Self::Text => &["Set in lines", "Rows of one width"],
+            Self::Lyric => &["Set in lines", "Rows of one width", "Composed by length", "On strips"],
+            Self::Title | Self::Artist | Self::Text => &["Set in lines", "Rows of one width"],
+            Self::Verse => &["All of one size", "Larger in the middle"],
             Self::Letters => &["Rows of one width", "Set in lines"],
             Self::Number => &["Line", "Time"],
             Self::Cover => &["As it is", "Greys", "Two colours", "Round", "Half-tone"],
@@ -128,8 +150,24 @@ list! {
         /// The artwork, soft and large.
         Cover "Artwork",
         Grey "Greys",
-        /// Nothing: the desktop shows through.
-        Clear "Nothing",
+        /// For words straight on the desktop.
+        Clear "For the desktop",
+    }
+}
+
+list! {
+    /// What lies behind everything.
+    Back {
+        Plain "Plain",
+        /// The colours of the artwork, soft and large.
+        #[default]
+        Atmosphere "Atmosphere",
+        /// The artwork itself, over the whole stage.
+        Artwork "Artwork",
+        Cinema "Low light",
+        Wallpaper "Your wallpaper",
+        /// Nothing: whatever is there shows through.
+        Desktop "See-through",
     }
 }
 
@@ -206,13 +244,13 @@ list! {
 list! {
     /// The form of the stage on the desktop.
     Shape {
+        /// Only the immersive screen, and nothing on the desktop.
         #[default]
-        Wide "Wide",
-        Square "Square",
-        Upright "Upright",
+        Whole "Immersive only",
+        Wide "Wide panel",
+        Square "Square panel",
+        Upright "Upright panel",
         Band "Band",
-        /// Everything that is free.
-        Whole "The whole desktop",
     }
 }
 
@@ -411,6 +449,11 @@ impl Layer {
         self
     }
 
+    const fn turn(mut self, turn: i16) -> Self {
+        self.turn = turn;
+        self
+    }
+
     const fn solid(mut self, solid: u8) -> Self {
         self.solid = solid;
         self
@@ -470,6 +513,13 @@ pub struct Piece {
     pub from: Start,
     #[serde(default)]
     pub scheme: Scheme,
+    /// What lies behind it. Without one it is what suits the colours, as in 0.8.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<Back>,
+    /// How solid that is, in percent.
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub ground: u8,
+    /// Whether it is also a panel on the desktop.
     #[serde(default)]
     pub shape: Shape,
     #[serde(default)]
@@ -487,6 +537,7 @@ impl Piece {
     /// A file can hold anything.
     pub fn tame(&mut self) {
         self.layers.truncate(MOST);
+        self.ground = self.ground.clamp(20, 100);
         self.layers.iter_mut().for_each(Layer::tame);
     }
 
@@ -503,24 +554,93 @@ impl Piece {
     pub fn seen(&self) -> impl Iterator<Item = &Layer> {
         self.layers.iter().filter(|layer| !layer.hidden)
     }
+
+    /// What lies behind it.
+    pub fn backing(&self) -> Back {
+        self.back.unwrap_or(match self.scheme {
+            Scheme::Cover => Back::Atmosphere,
+            Scheme::Clear => Back::Desktop,
+            _ => Back::Plain,
+        })
+    }
+
+    /// Whether something that lies behind it can be seen through it.
+    pub fn is_clear(&self) -> bool {
+        self.backing() == Back::Desktop || self.ground < 100
+    }
+
+    pub fn shows_art(&self) -> bool {
+        self.backing() == Back::Artwork || self.seen().any(|layer| layer.kind.pictures())
+    }
+
+    pub fn shows_graphs(&self) -> bool {
+        self.seen().any(|layer| layer.kind.measures())
+    }
+
+    /// The same with or without artwork and graphs, as the person wants them everywhere.
+    /// `None` leaves it as it is composed.
+    pub fn dressed(&self, art: Option<bool>, graphs: Option<bool>) -> Cow<'_, Self> {
+        let art = art.filter(|art| *art != self.shows_art());
+        let graphs = graphs.filter(|graphs| *graphs != self.shows_graphs());
+        if art.is_none() && graphs.is_none() {
+            return Cow::Borrowed(self);
+        }
+        let mut new = self.clone();
+        match art {
+            Some(true) if self.layers.iter().any(|layer| layer.kind.pictures()) => {
+                new.layers.iter_mut().filter(|l| l.kind.pictures()).for_each(|l| l.hidden = false);
+            }
+            Some(true) => new.back = Some(Back::Artwork),
+            Some(false) => {
+                new.layers.iter_mut().filter(|l| l.kind.pictures()).for_each(|l| l.hidden = true);
+                if new.backing() == Back::Artwork {
+                    new.back = Some(Back::Atmosphere);
+                }
+            }
+            None => {}
+        }
+        match graphs {
+            Some(true) if self.layers.iter().any(|layer| layer.kind.measures()) => {
+                new.layers.iter_mut().filter(|l| l.kind.measures()).for_each(|l| l.hidden = false);
+            }
+            // Along the lower edge, behind the words.
+            Some(true) => {
+                let mut graph = Layer::new(Kind::Spectrum, [0, 800, 1000, 200]).form(2).ink(Ink::Accent);
+                graph.solid = 45;
+                new.layers.insert(0, graph);
+            }
+            Some(false) => {
+                new.layers.iter_mut().filter(|l| l.kind.measures()).for_each(|l| l.hidden = true);
+            }
+            None => {}
+        }
+        Cow::Owned(new)
+    }
 }
 
 list! {
-    /// The ready-made pieces, and an empty stage.
+    /// The ready-made pieces, and an empty stage. In all of them the lyric is the largest
+    /// thing that can be read; the name of the song is only a note.
     Start {
         #[default]
-        Monument "Typographic Monument",
-        Record "The 3D Record",
+        Verse "Monumental Verse",
+        Monument "3D Sculptural Lyrics",
         Noir "Cinema Noir",
-        Geometry "Generative Geometry",
-        Editorial "Editorial Giant",
+        Editorial "Editorial Spread",
         Spatial "Spatial Verse",
+        Kinetic "Kinetic Typography",
+        Cascade "Vertical Cascade",
+        Split "Split-Screen Verse",
+        Universe "Album Immersion",
         Data "Data Sonic",
+        Collage "Experimental Collage",
+        Record "The 3D Record",
+        Object "The Album Object",
+        Geometry "Generative Geometry",
         Abstract "Abstract Canvas",
         Pure "Pure Lyric",
-        Universe "Album Universe",
         Poster "Music Poster",
-        Empty "Your own canvas",
+        Empty "Universal Canvas",
     }
 }
 
@@ -531,314 +651,461 @@ impl Start {
     /// The idea of it in one sentence.
     pub const fn about(self) -> &'static str {
         match self {
+            Self::Verse => "The line as large as the screen, set anew for how long it is.",
             Self::Monument => "The line stands there as a building does: solid, lit, and larger than you.",
-            Self::Record => "Sleeve and record as you would hold them, and the words beside them.",
-            Self::Noir => "One lamp, a face half in the dark, and credits.",
-            Self::Geometry => "Circles that share one middle. Each hears its own part of the music.",
-            Self::Editorial => "A spread in a music magazine: headline, picture, and a lot of white.",
+            Self::Noir => "One lamp, a face half in the dark, and the line as a subtitle.",
+            Self::Editorial => "A spread in a magazine. The line is the headline.",
             Self::Spatial => "The verse as a room. The next lines wait further back.",
-            Self::Data => "An instrument: everything has a scale, and nothing is made up.",
+            Self::Kinetic => "Rows that slide against each other, half of them on bars of colour.",
+            Self::Cascade => "What was sung above, what comes below, and the line between them.",
+            Self::Split => "Words on one side, the artwork on the other.",
+            Self::Universe => "The artwork from edge to edge, and the line in its light.",
+            Self::Data => "The line over an instrument: everything has a scale, nothing is made up.",
+            Self::Collage => "One word far too large, torn artwork, and the line on strips of paper.",
+            Self::Record => "Sleeve and record as you would hold them, and the words beside them.",
+            Self::Object => "The artwork as a thing on a dark floor that it lights itself.",
+            Self::Geometry => "Circles that share one middle. Each hears its own part of the music.",
             Self::Abstract => "Cut paper in the colours of the song, laid out new for each one.",
             Self::Pure => "The words. Nothing else.",
-            Self::Universe => "The artwork is the place, and lights everything in it.",
-            Self::Poster => "The bill on the wall of a small venue.",
-            Self::Empty => "One line on paper. The rest is up to you.",
+            Self::Poster => "The bill on the wall of a small venue, with the line on it.",
+            Self::Empty => "A stage for your own layers.",
         }
     }
 
     pub fn piece(self) -> Piece {
         use Font::*;
         use Kind as K;
-        use Side::{Middle, Right};
+        use Side::Right;
         let layer = Layer::new;
-        let (scheme, shape, layers) = match self {
+        let note = |place: Place, tall: Place, band: Place| layer(K::Facts, place).tall(tall).band(band);
+        let (scheme, back, layers) = match self {
+            // One voice, and its echo before and after it.
+            Self::Verse => (
+                Scheme::Cover,
+                None,
+                vec![
+                    layer(K::Before, [44, 54, 560, 66])
+                        .tall([60, 60, 880, 70])
+                        .band([30, 50, 640, 110])
+                        .ink(Ink::Soft)
+                        .set(Song, 500)
+                        .solid(70)
+                        .most(38),
+                    layer(K::Lyric, [40, 138, 920, 690])
+                        .tall([54, 160, 892, 640])
+                        .band([28, 190, 944, 600])
+                        .form(2)
+                        .air(-30)
+                        .room(Room::Tight),
+                    layer(K::Next, [44, 872, 640, 74])
+                        .tall([60, 836, 880, 70])
+                        .band([30, 830, 640, 120])
+                        .ink(Ink::Accent)
+                        .set(Song, 500)
+                        .most(44),
+                    note([724, 896, 232, 50], [60, 928, 880, 36], [760, 846, 212, 100])
+                        .side(Right)
+                        .ink(Ink::Soft),
+                ],
+            ),
             // The letters are the artwork, so nothing competes with them.
             Self::Monument => (
                 Scheme::Paper,
-                Shape::Wide,
+                None,
                 vec![
-                    layer(K::Letters, [15, 5, 970, 905])
-                        .tall([40, 120, 920, 660])
-                        .band([20, 20, 760, 960])
+                    layer(K::Letters, [10, 10, 980, 880])
+                        .tall([30, 90, 940, 740])
+                        .band([10, 10, 800, 980])
                         .set(Heavy, 900)
                         .air(-18)
                         .ink(Ink::Accent)
                         .made(Stuff::Lacquer, Light::Low)
-                        .depth(120)
+                        .depth(130)
                         .view(-24, 10),
-                    layer(K::Facts, [44, 905, 620, 52]).tall([60, 900, 700, 40]).band([850, 740, 140, 200]),
-                    layer(K::Number, [800, 905, 156, 52])
-                        .tall([760, 900, 180, 40])
-                        .band([800, 120, 180, 120])
-                        .side(Right)
-                        .most(26)
-                        .set(Grotesk, 600),
-                ],
-            ),
-            Self::Record => (
-                Scheme::Night,
-                Shape::Wide,
-                vec![
-                    layer(K::Record, [0, 20, 590, 960])
-                        .tall([40, 30, 920, 500])
-                        .band([0, 0, 380, 1000])
-                        .made(Stuff::Ceramic, Light::Studio)
-                        .view(26, 9),
-                    layer(K::Title, [612, 96, 340, 100])
-                        .tall([80, 560, 840, 60])
-                        .band([400, 90, 380, 120])
-                        .set(Grotesk, 600)
-                        .most(40),
-                    layer(K::Artist, [612, 208, 340, 60])
-                        .tall([80, 605, 840, 40])
-                        .band([400, 200, 380, 90])
+                    layer(K::Next, [44, 888, 600, 66])
+                        .tall([60, 868, 880, 60])
+                        .band([826, 90, 150, 420])
                         .ink(Ink::Soft)
-                        .set(Grotesk, 400)
-                        .most(30),
-                    layer(K::Block, [612, 290, 340, 3])
-                        .tall([80, 660, 840, 2])
-                        .band([400, 330, 560, 5])
-                        .form(1)
-                        .ink(Ink::Soft)
-                        .solid(40),
-                    layer(K::Lyric, [612, 330, 350, 400])
-                        .tall([80, 690, 840, 210])
-                        .band([400, 390, 560, 520])
-                        .set(Didone, 400)
-                        .most(104),
-                    layer(K::Next, [612, 780, 350, 90])
-                        .tall([80, 920, 840, 50])
-                        .band([800, 90, 160, 200])
-                        .ink(Ink::Soft)
-                        .set(Didone, 400)
-                        .most(38),
+                        .set(Grotesk, 500)
+                        .most(36),
+                    note([700, 900, 256, 52], [60, 936, 880, 32], [826, 760, 150, 180]).side(Right),
                 ],
             ),
             Self::Noir => (
                 Scheme::Grey,
-                Shape::Wide,
+                None,
                 vec![
                     layer(K::Cover, [520, 0, 480, 1000])
-                        .tall([0, 0, 1000, 560])
+                        .tall([0, 0, 1000, 580])
                         .band([660, 0, 340, 1000])
                         .form(4),
-                    layer(K::Artist, [70, 96, 380, 44])
-                        .tall([80, 610, 840, 28])
-                        .band([50, 120, 500, 80])
-                        .set(Grotesk, 500)
-                        .air(320)
-                        .capitals()
-                        .ink(Ink::Soft)
-                        .most(25),
-                    layer(K::Lyric, [66, 420, 430, 390])
-                        .tall([76, 670, 850, 220])
-                        .band([46, 280, 590, 520])
+                    layer(K::Lyric, [66, 330, 480, 500])
+                        .tall([76, 630, 850, 250])
+                        .band([46, 160, 590, 660])
                         .set(Didone, 400)
-                        .air(30)
+                        .air(24)
                         .capitals()
                         .room(Room::Airy)
-                        .most(92),
-                    layer(K::Title, [70, 880, 380, 40])
-                        .tall([80, 930, 840, 26])
-                        .band([50, 850, 500, 80])
-                        .set(Grotesk, 400)
+                        .most(112),
+                    layer(K::Artist, [70, 890, 380, 40])
+                        .tall([80, 930, 840, 28])
+                        .band([50, 860, 500, 80])
+                        .set(Grotesk, 500)
                         .air(320)
                         .capitals()
                         .ink(Ink::Soft)
                         .most(23),
                 ],
             ),
-            Self::Geometry => (
-                Scheme::Colour,
-                Shape::Wide,
-                vec![
-                    layer(K::Shapes, [470, -160, 760, 1320])
-                        .tall([-120, 330, 1240, 760])
-                        .band([560, -300, 460, 1600]),
-                    layer(K::Lyric, [56, 90, 420, 640])
-                        .tall([70, 70, 860, 300])
-                        .band([40, 100, 540, 640])
-                        .set(Grotesk, 700)
-                        .air(-30)
-                        .room(Room::Tight)
-                        .most(120),
-                    layer(K::Facts, [58, 880, 300, 56]).tall([72, 920, 500, 36]).band([42, 800, 300, 140]),
-                ],
-            ),
+            // Everything that a magazine has: folio, column, picture. The lyric is the headline.
             Self::Editorial => (
                 Scheme::Paper,
-                Shape::Wide,
+                None,
                 vec![
-                    layer(K::Block, [44, 56, 912, 9]).tall([60, 40, 880, 6]).band([30, 60, 940, 12]).form(1),
-                    layer(K::Title, [38, 78, 918, 320])
-                        .tall([56, 60, 888, 200])
-                        .band([26, 90, 420, 420])
-                        .set(Didone, 600)
-                        .air(-34)
-                        .most(400),
-                    layer(K::Artist, [44, 436, 240, 60])
-                        .tall([60, 282, 420, 36])
-                        .band([30, 540, 300, 110])
-                        .set(Grotesk, 600)
-                        .most(27),
-                    layer(K::Cover, [44, 510, 236, 400]).tall([60, 700, 420, 260]).band([780, 130, 190, 760]),
-                    layer(K::Block, [312, 446, 644, 2])
-                        .tall([60, 336, 880, 2])
-                        .band([470, 130, 2, 760])
-                        .form(1)
-                        .solid(50),
-                    layer(K::Lyric, [308, 474, 640, 310])
-                        .tall([56, 356, 890, 300])
-                        .band([500, 110, 260, 640])
-                        .set(Didone, 400)
-                        .air(-10)
-                        .ink(Ink::Accent)
-                        .most(128),
-                    layer(K::Next, [312, 812, 470, 98])
-                        .tall([520, 700, 420, 160])
-                        .band([500, 780, 260, 130])
-                        .set(Book, 400)
-                        .ink(Ink::Soft)
-                        .most(32),
-                    layer(K::Number, [820, 850, 136, 60])
-                        .tall([700, 900, 240, 50])
-                        .band([30, 780, 200, 130])
+                    layer(K::Block, [44, 58, 912, 9]).tall([60, 40, 880, 6]).band([30, 60, 940, 12]).form(1),
+                    note([44, 84, 420, 40], [60, 58, 600, 28], [30, 100, 180, 200]),
+                    layer(K::Number, [820, 80, 136, 44])
+                        .tall([700, 56, 240, 30])
+                        .band([30, 780, 180, 130])
                         .side(Right)
                         .set(Didone, 400)
-                        .most(46),
+                        .most(36),
+                    layer(K::Lyric, [276, 160, 690, 560])
+                        .tall([54, 120, 892, 440])
+                        .band([232, 110, 540, 780])
+                        .set(Didone, 400)
+                        .air(-24)
+                        .room(Room::Tight)
+                        .most(230),
+                    layer(K::Cover, [44, 168, 196, 340]).tall([60, 640, 400, 250]).band([800, 110, 170, 780]),
+                    layer(K::Block, [276, 776, 680, 2])
+                        .tall([60, 600, 880, 2])
+                        .band([214, 110, 2, 780])
+                        .form(1)
+                        .solid(50),
+                    layer(K::Before, [44, 800, 196, 130])
+                        .tall([500, 640, 440, 100])
+                        .band([30, 330, 170, 300])
+                        .ink(Ink::Soft)
+                        .set(Book, 400)
+                        .most(28),
+                    layer(K::Next, [276, 800, 560, 130])
+                        .tall([500, 780, 440, 110])
+                        .band([30, 640, 170, 120])
+                        .ink(Ink::Accent)
+                        .set(Didone, 400)
+                        .most(50),
                 ],
             ),
             Self::Spatial => (
-                Scheme::Night,
-                Shape::Wide,
+                Scheme::Cover,
+                None,
                 vec![
                     layer(K::Space, [0, 0, 1000, 1000])
                         .set(Grotesk, 700)
                         .air(-24)
                         .made(Stuff::Chalk, Light::Low)
-                        .depth(40)
+                        .depth(50)
                         .view(-16, 6),
-                    layer(K::Facts, [44, 915, 420, 46]).tall([60, 930, 700, 32]).band([30, 830, 260, 110]),
-                ],
-            ),
-            Self::Data => (
-                Scheme::Night,
-                Shape::Wide,
-                vec![
-                    layer(K::Title, [44, 48, 420, 58])
-                        .tall([60, 34, 880, 40])
-                        .band([24, 60, 240, 120])
-                        .set(Grotesk, 600)
-                        .most(38),
-                    layer(K::Number, [700, 48, 256, 58])
-                        .tall([60, 76, 880, 30])
-                        .band([24, 190, 240, 110])
-                        .form(1)
+                    note([700, 924, 256, 40], [60, 940, 880, 30], [760, 860, 212, 90])
                         .side(Right)
-                        .set(Typed, 400)
+                        .ink(Ink::Soft),
+                ],
+            ),
+            Self::Kinetic => (
+                Scheme::Colour,
+                None,
+                vec![
+                    layer(K::Kinetic, [0, 60, 1000, 800])
+                        .tall([0, 120, 1000, 720])
+                        .band([0, 40, 1000, 820])
+                        .set(Narrow, 800)
+                        .air(-14)
+                        .capitals(),
+                    layer(K::Next, [44, 896, 620, 60])
+                        .tall([60, 880, 880, 50])
+                        .band([30, 876, 640, 90])
+                        .set(Narrow, 600)
+                        .capitals()
+                        .most(38),
+                    note([724, 900, 232, 50], [60, 940, 880, 30], [760, 880, 212, 90]).side(Right),
+                ],
+            ),
+            Self::Cascade => (
+                Scheme::Night,
+                Some(Back::Cinema),
+                vec![
+                    layer(K::Verse, [120, 0, 840, 1000])
+                        .tall([70, 0, 880, 1000])
+                        .band([120, 0, 850, 1000])
+                        .form(1)
+                        .set(Grotesk, 700)
+                        .air(-22),
+                    layer(K::Block, [70, 0, 2, 1000])
+                        .tall([36, 0, 3, 1000])
+                        .band([60, 0, 2, 1000])
+                        .form(1)
+                        .ink(Ink::Accent),
+                    layer(K::Number, [860, 50, 100, 40])
+                        .tall([740, 40, 200, 30])
+                        .band([880, 60, 96, 100])
+                        .side(Right)
                         .ink(Ink::Accent)
-                        .most(34),
-                    layer(K::Wave, [44, 128, 912, 130]).tall([60, 120, 880, 90]).band([280, 60, 460, 250]),
-                    layer(K::Land, [20, 250, 640, 440])
-                        .tall([30, 210, 940, 320])
-                        .band([270, 250, 480, 740])
-                        .view(24, 30),
-                    layer(K::Spectrum, [668, 286, 288, 396])
-                        .tall([60, 545, 880, 180])
-                        .band([770, 60, 210, 560]),
-                    layer(K::Loudness, [44, 716, 596, 136])
-                        .tall([60, 755, 880, 80])
-                        .band([24, 380, 230, 280]),
-                    layer(K::Parts, [668, 716, 288, 136]).tall([60, 855, 420, 60]).band([770, 680, 210, 250]),
-                    layer(K::Lyric, [44, 880, 912, 76])
-                        .tall([60, 930, 880, 50])
-                        .band([24, 740, 230, 200])
                         .set(Typed, 400)
-                        .most(36),
+                        .most(24),
                 ],
             ),
-            Self::Abstract => (
+            Self::Split => (
                 Scheme::Paper,
-                Shape::Wide,
+                None,
                 vec![
-                    layer(K::Shapes, [0, 0, 1000, 1000]).form(2),
-                    layer(K::Lyric, [80, 630, 580, 290])
-                        .tall([80, 660, 840, 250])
-                        .band([40, 200, 420, 640])
-                        .set(Heavy, 900)
-                        .air(-36)
+                    layer(K::Cover, [560, 0, 440, 1000]).tall([0, 0, 1000, 460]).band([700, 0, 300, 1000]),
+                    layer(K::Lyric, [44, 130, 480, 620])
+                        .tall([60, 510, 880, 320])
+                        .band([30, 90, 640, 660])
+                        .air(-24)
                         .room(Room::Tight)
-                        .most(116),
-                ],
-            ),
-            Self::Pure => (
-                Scheme::Paper,
-                Shape::Wide,
-                vec![
-                    layer(K::Lyric, [80, 130, 840, 740])
-                        .tall([80, 180, 840, 640])
-                        .band([50, 100, 900, 800])
-                        .most(190),
+                        .most(170),
+                    layer(K::Next, [44, 796, 480, 70])
+                        .tall([60, 852, 880, 50])
+                        .band([30, 800, 400, 130])
+                        .ink(Ink::Soft)
+                        .most(34),
+                    layer(K::Progress, [44, 896, 480, 20])
+                        .tall([60, 916, 880, 14])
+                        .band([450, 850, 220, 30])
+                        .ink(Ink::Soft),
+                    note([44, 926, 480, 36], [60, 940, 880, 28], [450, 890, 220, 70]),
                 ],
             ),
             Self::Universe => (
                 Scheme::Cover,
-                Shape::Wide,
+                Some(Back::Artwork),
+                vec![
+                    layer(K::Lyric, [44, 420, 780, 420])
+                        .tall([60, 520, 880, 330])
+                        .band([30, 200, 760, 580])
+                        .set(Grotesk, 700)
+                        .air(-26)
+                        .room(Room::Tight)
+                        .most(190),
+                    layer(K::Next, [44, 876, 620, 70])
+                        .tall([60, 872, 880, 50])
+                        .band([30, 830, 620, 120])
+                        .ink(Ink::Soft)
+                        .set(Grotesk, 500)
+                        .most(38),
+                    note([724, 896, 232, 50], [60, 936, 880, 30], [760, 846, 212, 100]).side(Right),
+                ],
+            ),
+            // The line first, the instrument under it.
+            Self::Data => (
+                Scheme::Night,
+                None,
+                vec![
+                    layer(K::Wave, [0, 560, 1000, 110]).tall([0, 470, 1000, 80]).band([0, 700, 640, 300]),
+                    layer(K::Lyric, [44, 130, 912, 370])
+                        .tall([60, 110, 880, 320])
+                        .band([30, 150, 600, 500])
+                        .set(Typed, 600)
+                        .air(-20)
+                        .room(Room::Tight)
+                        .most(180),
+                    note([44, 56, 500, 40], [60, 40, 880, 28], [30, 50, 400, 80]),
+                    layer(K::Number, [700, 52, 256, 44])
+                        .tall([60, 70, 880, 28])
+                        .band([440, 46, 190, 90])
+                        .form(1)
+                        .side(Right)
+                        .set(Typed, 400)
+                        .ink(Ink::Accent)
+                        .most(28),
+                    layer(K::Land, [20, 640, 420, 310])
+                        .tall([30, 560, 940, 210])
+                        .band([640, 0, 360, 560])
+                        .view(24, 30),
+                    layer(K::Spectrum, [470, 690, 280, 250])
+                        .tall([60, 780, 420, 170])
+                        .band([670, 590, 140, 360]),
+                    layer(K::Loudness, [784, 690, 172, 110])
+                        .tall([530, 780, 410, 80])
+                        .band([836, 590, 136, 160]),
+                    layer(K::Parts, [784, 830, 172, 110])
+                        .tall([530, 880, 410, 70])
+                        .band([836, 780, 136, 170]),
+                ],
+            ),
+            Self::Collage => (
+                Scheme::Paper,
+                None,
+                vec![
+                    layer(K::Shapes, [430, -60, 640, 1100])
+                        .tall([-60, 200, 1120, 760])
+                        .band([560, -200, 480, 1400])
+                        .form(2)
+                        .solid(92),
+                    layer(K::Fragment, [-20, -60, 1040, 620])
+                        .tall([-40, 20, 1080, 360])
+                        .band([-10, -200, 700, 1100])
+                        .set(Poster, 400)
+                        .capitals()
+                        .ink(Ink::Second)
+                        .solid(90),
+                    layer(K::Cover, [648, 130, 268, 476])
+                        .tall([420, 300, 500, 300])
+                        .band([760, 110, 200, 730])
+                        .form(1)
+                        .turn(5),
+                    layer(K::Lyric, [60, 420, 720, 440])
+                        .tall([60, 600, 860, 280])
+                        .band([40, 220, 660, 620])
+                        .form(3)
+                        .set(Heavy, 900)
+                        .air(-16)
+                        .most(120),
+                    note([60, 908, 420, 44], [60, 930, 860, 30], [40, 880, 400, 90]),
+                ],
+            ),
+            Self::Record => (
+                Scheme::Night,
+                None,
+                vec![
+                    layer(K::Record, [0, 20, 590, 960])
+                        .tall([40, 30, 920, 500])
+                        .band([0, 0, 380, 1000])
+                        .made(Stuff::Ceramic, Light::Studio)
+                        .view(26, 9),
+                    layer(K::Lyric, [600, 170, 362, 560])
+                        .tall([80, 570, 840, 280])
+                        .band([400, 110, 560, 580])
+                        .set(Didone, 400)
+                        .most(130),
+                    layer(K::Next, [602, 780, 360, 90])
+                        .tall([80, 872, 840, 50])
+                        .band([400, 740, 560, 110])
+                        .ink(Ink::Soft)
+                        .set(Didone, 400)
+                        .most(38),
+                    note([602, 896, 360, 60], [80, 936, 840, 34], [400, 870, 560, 100]).ink(Ink::Soft),
+                ],
+            ),
+            Self::Object => (
+                Scheme::Cover,
+                None,
                 vec![
                     layer(K::Slab, [40, 0, 520, 1000])
                         .tall([60, 20, 880, 520])
                         .band([0, 0, 380, 1000])
                         .made(Stuff::Ceramic, Light::Low)
                         .view(-30, 6),
-                    layer(K::Lyric, [560, 230, 390, 440])
-                        .tall([80, 580, 840, 260])
-                        .band([400, 140, 540, 560])
+                    layer(K::Lyric, [560, 170, 400, 560])
+                        .tall([80, 570, 840, 280])
+                        .band([400, 110, 560, 620])
                         .set(Grotesk, 600)
                         .air(-16)
-                        .most(100),
-                    layer(K::Facts, [562, 760, 390, 60]).tall([82, 890, 800, 40]).band([402, 780, 540, 120]),
+                        .most(130),
+                    note([562, 800, 390, 60], [82, 890, 800, 40], [402, 800, 540, 120]),
+                ],
+            ),
+            Self::Geometry => (
+                Scheme::Colour,
+                None,
+                vec![
+                    layer(K::Shapes, [470, -160, 760, 1320])
+                        .tall([-120, 330, 1240, 760])
+                        .band([560, -300, 460, 1600]),
+                    layer(K::Lyric, [56, 90, 420, 700])
+                        .tall([70, 60, 860, 220])
+                        .band([40, 100, 540, 640])
+                        .set(Grotesk, 700)
+                        .air(-30)
+                        .room(Room::Tight)
+                        .most(150),
+                    note([58, 890, 380, 56], [72, 292, 860, 30], [42, 800, 300, 140]),
+                ],
+            ),
+            Self::Abstract => (
+                Scheme::Paper,
+                None,
+                vec![
+                    layer(K::Shapes, [0, 0, 1000, 1000]).form(2),
+                    layer(K::Lyric, [44, 640, 560, 310])
+                        .tall([80, 660, 840, 250])
+                        .band([40, 200, 420, 640])
+                        .set(Heavy, 900)
+                        .air(-36)
+                        .room(Room::Tight)
+                        .most(150),
+                ],
+            ),
+            Self::Pure => (
+                Scheme::Paper,
+                None,
+                vec![
+                    layer(K::Lyric, [80, 110, 840, 780])
+                        .tall([80, 180, 840, 640])
+                        .band([50, 100, 900, 800])
+                        .most(230),
                 ],
             ),
             Self::Poster => (
                 Scheme::Colour,
-                Shape::Upright,
+                None,
                 vec![
-                    layer(K::Title, [44, 40, 912, 380])
-                        .tall([50, 34, 900, 150])
-                        .band([24, 40, 440, 920])
+                    layer(K::Lyric, [44, 40, 912, 520])
+                        .tall([50, 34, 900, 420])
+                        .band([24, 40, 560, 920])
                         .form(1)
                         .set(Poster, 400)
                         .capitals(),
-                    layer(K::Cover, [560, 450, 400, 510])
-                        .tall([250, 210, 700, 550])
-                        .band([480, 0, 260, 1000])
+                    layer(K::Cover, [560, 600, 400, 360])
+                        .tall([250, 500, 700, 390])
+                        .band([610, 0, 200, 1000])
                         .form(2),
-                    layer(K::Block, [44, 510, 480, 6])
-                        .tall([50, 210, 160, 5])
-                        .band([770, 90, 200, 10])
+                    layer(K::Block, [44, 604, 480, 6])
+                        .tall([50, 500, 160, 5])
+                        .band([830, 90, 146, 10])
                         .form(1),
-                    layer(K::Artist, [44, 540, 480, 70])
-                        .tall([54, 230, 180, 90])
-                        .band([770, 130, 200, 200])
+                    layer(K::Title, [44, 636, 480, 100])
+                        .tall([54, 520, 180, 120])
+                        .band([830, 130, 146, 220])
+                        .set(Grotesk, 700)
+                        .most(44),
+                    layer(K::Artist, [44, 744, 480, 50])
+                        .tall([54, 650, 180, 60])
+                        .band([830, 380, 146, 120])
+                        .set(Grotesk, 500)
+                        .most(28),
+                    layer(K::Next, [44, 870, 480, 86])
+                        .tall([54, 916, 890, 50])
+                        .band([830, 640, 146, 320])
+                        .ink(Ink::Paper)
                         .set(Grotesk, 700)
                         .most(40),
-                    layer(K::Lyric, [44, 650, 480, 240])
-                        .tall([54, 780, 890, 140])
-                        .band([770, 360, 200, 420])
-                        .set(Grotesk, 800)
-                        .air(-20)
-                        .room(Room::Tight)
-                        .ink(Ink::Paper)
-                        .most(84),
-                    layer(K::Facts, [44, 920, 480, 44]).tall([54, 935, 890, 32]).band([770, 840, 200, 110]),
                 ],
             ),
-            Self::Empty => {
-                (Scheme::Paper, Shape::Wide, vec![layer(K::Lyric, [100, 300, 800, 400]).side(Middle)])
-            }
+            Self::Empty => (
+                Scheme::Cover,
+                None,
+                vec![
+                    layer(K::Lyric, [80, 240, 840, 480])
+                        .tall([80, 280, 840, 440])
+                        .band([50, 120, 900, 640])
+                        .most(170),
+                    layer(K::Next, [80, 780, 840, 90])
+                        .tall([80, 760, 840, 80])
+                        .band([50, 800, 900, 130])
+                        .ink(Ink::Soft)
+                        .most(38),
+                ],
+            ),
         };
-        let motion = if matches!(self, Self::Noir | Self::Pure) { Motion::Subtle } else { Motion::Balanced };
-        Piece { from: self, scheme, shape, motion, layers }
+        let motion = match self {
+            Self::Noir | Self::Pure => Motion::Subtle,
+            Self::Kinetic => Motion::Expressive,
+            _ => Motion::Balanced,
+        };
+        Piece { from: self, scheme, back, ground: 100, shape: Shape::Whole, motion, layers }
     }
 }
 
@@ -884,7 +1151,7 @@ mod tests {
         let mut piece: Piece = toml::from_str(text).expect("reads");
         piece.tame();
         let layer = &piece.layers[0];
-        assert!(layer.place[0] <= 980 && layer.place[2] >= 2 && layer.form == 1 && layer.turn == 180);
+        assert!(layer.place[0] <= 980 && layer.place[2] >= 2 && layer.form == 3 && layer.turn == 180);
         assert!(toml::from_str::<Piece>("layers = [{ kind = \"virus\", place = [0, 0, 1, 1] }]").is_err());
         let many = vec![Layer::new(Kind::Lyric, [0, 0, 100, 100]); 90];
         let mut piece = Piece { layers: many, ..Piece::default() };

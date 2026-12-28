@@ -25,6 +25,8 @@ use crate::apps::Pixels;
 pub const LIBRARY: &str = "lrclib.net";
 /// Cover art is shown at most this large, in pixels.
 const ART_SIZE: u32 = 256;
+/// The same for a whole screen, if the player gives a picture that is larger than that.
+const POSTER_SIZE: u32 = 720;
 
 /// While music plays, MOCHI looks this often whether the player said something new.
 const LOOK: Duration = Duration::from_secs(2);
@@ -48,6 +50,8 @@ pub struct Playing {
     pub shuffle: Option<bool>,
     pub repeat: Option<Repeat>,
     pub art: Option<Arc<Pixels>>,
+    /// The artwork as large as the player gives it, for the immersive screen.
+    pub poster: Option<Arc<Pixels>>,
     pub clock: Clock,
     /// How much later the person wants the lyrics, in seconds.
     pub later: f64,
@@ -71,6 +75,7 @@ impl Playing {
             shuffle: None,
             repeat: None,
             art: None,
+            poster: None,
             clock,
             later: 0.0,
             page: 0,
@@ -329,6 +334,7 @@ fn watch(
             {
                 changed |= (new.playing, new.shuffle, new.repeat) != (old.playing, old.shuffle, old.repeat);
                 new.art.clone_from(&old.art);
+                new.poster.clone_from(&old.poster);
             }
             if new_song || new_length || search {
                 shared.search += 1;
@@ -352,7 +358,7 @@ fn watch(
         // often send it after the names, so it is asked for again when they do.
         if let (Some(session), Some(now)) = (&followed, &playing)
             && (now.art.is_none() || (names && !quiet))
-            && let Ok((title, art)) = cover(session)
+            && let Ok((title, art, poster)) = cover(session)
             // It can be the cover of the next song already.
             && title == song.title
         {
@@ -360,6 +366,7 @@ fn watch(
             if let Some(playing) = &mut shared.playing
                 && playing.art.as_ref().is_none_or(|old| old.data != art.data)
             {
+                playing.poster = poster.map(Arc::new);
                 playing.art = Some(Arc::new(art));
                 drop(shared);
                 bell.ring();
@@ -462,13 +469,20 @@ fn carry_out(session: &Session, command: Command) -> Result<bool> {
     .join()
 }
 
-/// Loads the cover, scaled down, and says to which title it belongs.
-fn cover(session: &Session) -> Result<(String, Pixels)> {
+/// Loads the cover, scaled down, and says to which title it belongs. The second picture is
+/// a larger one, if there is more to see in it.
+fn cover(session: &Session) -> Result<(String, Pixels, Option<Pixels>)> {
     let names = session.TryGetMediaPropertiesAsync()?.join()?;
     let stream = names.Thumbnail()?.OpenReadAsync()?.join()?;
     let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
     let (w, h) = (decoder.PixelWidth()?.max(1), decoder.PixelHeight()?.max(1));
-    let scale = (f64::from(ART_SIZE) / f64::from(w.min(h))).min(1.0);
+    let small = scaled(&decoder, (w, h), ART_SIZE)?;
+    let large = if w.min(h) > ART_SIZE + 40 { scaled(&decoder, (w, h), POSTER_SIZE).ok() } else { None };
+    Ok((names.Title()?.to_string_lossy(), small, large))
+}
+
+fn scaled(decoder: &BitmapDecoder, (w, h): (u32, u32), size: u32) -> Result<Pixels> {
+    let scale = (f64::from(size) / f64::from(w.min(h))).min(1.0);
     let fit = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
     let (width, height) = (fit(w), fit(h));
     let transform = BitmapTransform::new()?;
@@ -489,7 +503,7 @@ fn cover(session: &Session) -> Result<(String, Pixels)> {
     if data.len() != width as usize * height as usize * 4 {
         return Err(windows::core::Error::empty());
     }
-    Ok((names.Title()?.to_string_lossy(), Pixels { width, height, data }))
+    Ok(Pixels { width, height, data })
 }
 
 /// Where a person's own lyrics for a song are: `Artist - Title.lrc`.

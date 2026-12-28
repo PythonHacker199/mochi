@@ -98,6 +98,30 @@ fn find() -> Option<HWND> {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok() }
 }
 
+/// The taskbar on a screen. Other windows can be put behind it, and it stays what it is.
+pub fn on(screen: &crate::layout::Screen) -> Option<HWND> {
+    if screen.main {
+        return find();
+    }
+    let mut last = None;
+    // SAFETY: plain searches and queries; the out pointer is to a local.
+    unsafe {
+        while let Ok(bar) = FindWindowExW(None, last, w!("Shell_SecondaryTrayWnd"), None) {
+            let mut place = RECT::default();
+            if GetWindowRect(bar, &mut place).is_ok()
+                && screen.whole.contains(
+                    (place.left + place.right) as f32 / 2.0,
+                    (place.top + place.bottom) as f32 / 2.0,
+                )
+            {
+                return Some(bar);
+            }
+            last = Some(bar);
+        }
+    }
+    None
+}
+
 /// MOCHI 0.2 to 0.4 cut the taskbar into panels. If one of them was ended by
 /// force, the taskbar is still cut. This makes it whole again, and does nothing
 /// to a taskbar that is whole.
