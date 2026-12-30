@@ -50,6 +50,15 @@ pub enum Icon {
     Undo,
     Redo,
     Eye,
+    Microphone,
+    Camera,
+    Pin,
+    Search,
+    Link,
+    Crop,
+    Headphones,
+    Gear,
+    Screen,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +84,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Shape {
 }
 
 impl Icon {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 49] = [
         Self::Cloud,
         Self::Palette,
         Self::Text,
@@ -116,6 +125,15 @@ impl Icon {
         Self::Undo,
         Self::Redo,
         Self::Eye,
+        Self::Microphone,
+        Self::Camera,
+        Self::Pin,
+        Self::Search,
+        Self::Link,
+        Self::Crop,
+        Self::Headphones,
+        Self::Gear,
+        Self::Screen,
     ];
 
     pub fn strokes(self) -> Vec<Stroke> {
@@ -406,6 +424,87 @@ impl Icon {
             Self::Copy => vec![
                 line(Path::start(5.5, 15.5).to(4.0, 15.5).to(4.0, 4.0).to(15.5, 4.0).to(15.5, 5.5)),
                 tinted(rect(8.5, 8.5, 11.5, 11.5, 3.0)),
+            ],
+            Self::Microphone => vec![
+                tinted(rect(8.6, 3.0, 6.8, 11.4, 3.4)),
+                line(Path::start(5.4, 11.4).curve((5.4, 15.4), (8.2, 17.6), (12.0, 17.6)).curve(
+                    (15.8, 17.6),
+                    (18.6, 15.4),
+                    (18.6, 11.4),
+                )),
+                line(Path::start(12.0, 17.8).to(12.0, 21.0)),
+            ],
+            Self::Camera => vec![
+                tinted(rect(2.8, 7.0, 18.4, 13.0, 3.6)),
+                line(Path::start(8.0, 6.8).to(9.4, 4.2).to(14.6, 4.2).to(16.0, 6.8)),
+                Stroke { shape: Shape::circle(12.0, 13.4, 3.3), tint: false },
+            ],
+            Self::Pin => vec![
+                tinted(Shape::Path(
+                    Path::start(8.4, 3.4)
+                        .to(15.6, 3.4)
+                        .to(14.8, 9.6)
+                        .to(18.0, 13.6)
+                        .to(6.0, 13.6)
+                        .to(9.2, 9.6)
+                        .close(),
+                )),
+                line(Path::start(12.0, 13.8).to(12.0, 20.8)),
+            ],
+            Self::Search => {
+                vec![tinted(Shape::circle(10.6, 10.6, 6.8)), line(Path::start(15.6, 15.6).to(20.4, 20.4))]
+            }
+            Self::Link => vec![
+                line(
+                    Path::start(10.6, 6.6)
+                        .to(12.6, 4.8)
+                        .curve((14.8, 2.8), (17.6, 3.0), (19.4, 4.8))
+                        .curve((21.2, 6.6), (21.2, 9.4), (19.2, 11.4))
+                        .to(16.6, 13.8)
+                        .curve((14.8, 15.4), (12.0, 15.4), (10.2, 13.6)),
+                ),
+                line(
+                    Path::start(13.4, 17.4)
+                        .to(11.4, 19.2)
+                        .curve((9.2, 21.2), (6.4, 21.0), (4.6, 19.2))
+                        .curve((2.8, 17.4), (2.8, 14.6), (4.8, 12.6))
+                        .to(7.4, 10.2)
+                        .curve((9.2, 8.6), (12.0, 8.6), (13.8, 10.4)),
+                ),
+            ],
+            Self::Crop => vec![
+                line(Path::start(7.0, 2.8).to(7.0, 17.0).to(21.2, 17.0)),
+                line(Path::start(2.8, 7.0).to(17.0, 7.0).to(17.0, 21.2)),
+            ],
+            Self::Headphones => vec![
+                line(
+                    Path::start(4.2, 14.4)
+                        .to(4.2, 12.0)
+                        .curve((4.2, 6.8), (7.6, 3.6), (12.0, 3.6))
+                        .curve((16.4, 3.6), (19.8, 6.8), (19.8, 12.0))
+                        .to(19.8, 14.4),
+                ),
+                tinted(rect(3.4, 13.4, 4.8, 7.0, 2.2)),
+                tinted(rect(15.8, 13.4, 4.8, 7.0, 2.2)),
+            ],
+            Self::Gear => {
+                let mut strokes = vec![
+                    tinted(Shape::circle(12.0, 12.0, 6.2)),
+                    Stroke { shape: Shape::circle(12.0, 12.0, 2.3), tint: false },
+                ];
+                strokes.extend((0..8).map(|tooth| {
+                    let (sin, cos) = (tooth as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    line(
+                        Path::start(12.0 + cos * 6.6, 12.0 + sin * 6.6)
+                            .to(12.0 + cos * 8.9, 12.0 + sin * 8.9),
+                    )
+                }));
+                strokes
+            }
+            Self::Screen => vec![
+                tinted(rect(2.8, 4.0, 18.4, 12.6, 3.0)),
+                line(Path::start(8.4, 20.2).to(15.6, 20.2)),
+                line(Path::start(12.0, 16.8).to(12.0, 20.0)),
             ],
             Self::Bolt => vec![tinted(Shape::Path(
                 Path::start(13.4, 3.4)

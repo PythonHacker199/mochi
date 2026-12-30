@@ -2,7 +2,7 @@
 
 Make your desktop feel like yours.
 
-MOCHI is a small desktop companion for Windows 11, written in Rust. It brings **live wallpapers** behind your icons, **48 widgets** in **seven looks** and **four materials**, a **notch** with music, moving lyrics, sound, a file shelf and a timer, and **MusicVerse**: your music and its lyrics as large compositions on the desktop. The **Windows taskbar stays exactly as it is**; a panel behind it or a small dock above it are extras you can switch on.
+MOCHI is a small desktop companion for Windows 11, written in Rust, with the rules of its notch in [Blood](https://blood-lang.org). It brings **live wallpapers** behind your icons, **48 widgets** in **seven looks** and **four materials**, a **notch** with music, moving lyrics, tasks, timers, a clipboard and your PC at a glance, and **MusicVerse**: your music and its lyrics as large compositions on the desktop. The **Windows taskbar stays exactly as it is**; a panel behind it or a small dock above it are extras you can switch on.
 
 ![MOCHI on the desktop](docs/images/desktop-cloud-light.png)
 
@@ -45,28 +45,32 @@ Fifteen of them drawn by MOCHI, or your own film (`mp4`, `m4v`, `mov`, `wmv`, `a
 
 ### Notch
 
-![All states of the notch](docs/images/notch.png)
+![The pages of the notch](docs/images/notch-pages.png)
 
-- With no music it shows the time. With music it shows the cover, the line being sung, and bars that follow how loud the music really is.
-- Point at it to open it: controls, progress and lyrics. **+** gives the lyrics more room. Click the style name to change the animation: Flow, Glow, Pop, Wave, Type or Float.
-- The other pages are one click away:
+Closed, it changes by itself with whatever goes on: the line being sung, the time left on a timer, a running stopwatch, a battery that charges or runs low, files on the shelf, and otherwise Mochi and the time. An **orange dot** means that some app uses the microphone, a **green dot** the camera.
+
+![The closed notch](docs/images/notch-closed.png)
+
+Point at it to open it:
 
 | Page | What it does |
 |---|---|
-| Sound | The volume of the PC and of each app that plays something |
+| Now | Everything at once: the song with its lyrics, the battery of your Bluetooth headphones, processor and memory, network, the timer, the first eight apps of your dock, and buttons for a screenshot, the microphone and the sound |
+| Music | Cover, controls and lyrics in six animations. **+** shows the whole list |
+| Focus | Focus rounds with breaks, a longer break after four rounds, a stopwatch, and your tasks |
+| Copied | The last 30 texts and 3 pictures you copied, with search, pins, links that open and colours you can see. Off until you turn it on |
 | Shelf | Drop files on the notch to keep them at hand, drag them out anywhere. Only the paths are kept, until MOCHI quits; your files are not moved or copied |
-| Copied | The last texts you copied. Off until you turn it on |
-| Focus | 5, 15, 25 or 50 quiet minutes |
-| This PC | Processor, memory, disk and network |
+| Sound | The volume of the PC and of each app that plays something |
+| This PC | Processor, memory, network, free space, battery, Bluetooth devices and how long the PC is on |
 
-- **Scroll** on it for the volume, scroll with Shift for another song, click the wheel to pause.
-- For a moment it tells when the volume changes, the charger goes in or out, the battery is low, or something was copied.
-- It can be a notch or a floating island; black, or filled with a dark or bright gradient; with eight sets of colours, one of them taken from the cover of the song; with or without a coloured edge. All of this is in **Settings, Notch**.
-- While it is closed it can say five things: Mochi and the time, a large time, only cover and sound, a status line, or almost nothing.
+- **Scroll** on it for the volume, scroll with Shift for another song, click the wheel to pause. Over a list the wheel moves the list.
+- **The camera button** takes a picture of the whole screen without the notch, saves it in `Pictures\Screenshots` and copies it. The button beside it opens the Snipping Tool of Windows for a part of the screen.
+- **The pin** keeps the notch open. Without it, the notch closes when the pointer leaves.
+- For a moment it tells when the volume changes, the charger goes in or out, the battery is low, a Bluetooth device connects, or something was copied.
+- It can be a notch or a floating island; dark glass, black, or a dark or bright gradient; with eight sets of colours, one of them taken from the cover of the song; with or without a coloured edge. All of this is in **Settings, Notch**.
+- While it is closed it can also say less: a large time, only cover and sound, a status line, or almost nothing.
 
 ![The closed notch in five layouts](docs/images/notch-layouts.png)
-
-![The pages of the notch](docs/images/notch-pages.png)
 
 ![The notch in the settings](docs/images/gallery-notch.png)
 
@@ -157,7 +161,9 @@ No account, no ads, no tracking. MOCHI goes online for two things, and only afte
 - **Lyrics.** Looking them up is off until you click **Show lyrics**. From then on, MOCHI sends the title and artist of each song you play to [lrclib.net](https://lrclib.net), a free lyrics library. Turn it off with **Find lyrics online** in the menu. You can also use your own files without any connection: put `Artist - Title.lrc` in `%APPDATA%\MOCHI\lyrics`.
 - **Weather.** The widget sends the city you typed to [Open-Meteo](https://open-meteo.com), which provides the data under CC BY 4.0. Without a city nothing is sent.
 
-The **Copied** page of the notch remembers nothing until you turn it on. Then it keeps the last texts in memory only, leaves out what password managers mark as private, and forgets everything when you turn it off or quit.
+The **Copied** page of the notch remembers nothing until you turn it on. Then it keeps the last texts and pictures in memory only, leaves out what password managers mark as private, and forgets them when you turn it off or quit. Only a text that you **pin** is written to the settings file on this PC, until you unpin it.
+
+The dots for camera and microphone come from the list that Windows keeps for its own privacy page. MOCHI never opens a camera or a microphone, and does not record the screen. A screenshot is only taken when you click the button.
 
 The gallery remembers what you used, for **Again** and **Lately** on its first page. The list stays in a file on this PC. Clear it or switch it off in **Settings, Privacy**.
 
@@ -175,6 +181,8 @@ Dancing bars listen to what the speakers play, only while they are visible. Musi
 - Most lyrics only say when a line starts. Then the line is shown as one. Whether the times in a file are right, MOCHI cannot know.
 - Glass and Acrylic show the blurred wallpaper, not other windows or desktop icons. Behind a moving wallpaper they show one moment of it, because blurring every frame would cost too much.
 - The sound page needs speakers or headphones. Apps that use a device of their own, such as some music programs, are not in its list.
+- The battery of a Bluetooth device is only there if the device tells it to Windows. The notch cannot record the screen, and does not show notifications of other apps.
+- `mochi-brain.dll` belongs beside `MOCHI.exe`. Without it MOCHI runs, but copied texts have no kinds and the search is a plain one.
 - Screen readers can read the menus, but not yet the notch, the widgets and the gallery. The menu has the same choices, apart from the scene designer and some finer settings.
 
 Settings are in `%APPDATA%\MOCHI\desktop.toml`.
@@ -186,6 +194,14 @@ Needs Rust 1.90 or newer and the Visual Studio C++ build tools.
 ```powershell
 cargo run --release -p mochi-desktop
 ```
+
+The rules of the notch are in the folder `brain`, written in Blood: what a copied text is, how a search ranks, what comes after a focus round, and what the closed notch has room for. They become `mochi-brain.dll`, which lies beside the program. MOCHI also builds and runs without it. To check, test and build it you need [Blood 0.0.27](https://github.com/anomalyco/blood) and Clang 16 or newer with `lld-link`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/brain.ps1
+```
+
+Blood is a very young language and says itself that it is not ready for production. So the DLL only gets texts and numbers and gives back numbers and one line of text. It opens no files, no windows and no connections, and a mistake inside it cannot end MOCHI.
 
 To make the files for a public download, in `dist\`:
 

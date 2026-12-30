@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{HSTRING, Result, w};
 
 use crate::Resources;
@@ -19,14 +20,65 @@ pub type Raw = (u32, u32, Vec<u8>);
 /// Reads a picture file, made smaller so that its longest side is at most `longest`.
 pub fn read_picture(file: &Path, longest: u32) -> Result<Raw> {
     let wic = PngWriter::new()?.wic;
-    // SAFETY: every object is created here; the buffer has the size that is given.
-    unsafe {
-        let decoder = wic.CreateDecoderFromFilename(
+    // SAFETY: the name outlives the call.
+    let decoder = unsafe {
+        wic.CreateDecoderFromFilename(
             &HSTRING::from(file),
             None,
             GENERIC_READ,
             WICDecodeMetadataCacheOnDemand,
-        )?;
+        )?
+    };
+    decode(&wic, &decoder, longest)
+}
+
+/// The same for a picture that is in memory already, as it would be in a file.
+pub fn read_bytes(bytes: &[u8], longest: u32) -> Result<Raw> {
+    let wic = PngWriter::new()?.wic;
+    // SAFETY: the stream reads from `bytes`, which outlive it and the decoder.
+    unsafe {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder =
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        decode(&wic, &decoder, longest)
+    }
+}
+
+/// A PNG file in memory, of rows of BGRA without transparency.
+pub fn to_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
+    let wic = PngWriter::new()?.wic;
+    // SAFETY: every object is created here; the pixels are checked against the size by
+    // `CreateBitmapFromMemory`, which copies them.
+    unsafe {
+        let whole =
+            wic.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGR, width * 4, pixels)?;
+        let stream = SHCreateMemStream(None).ok_or_else(windows::core::Error::empty)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or_else(windows::core::Error::empty)?;
+        frame.Initialize(None)?;
+        frame.SetSize(width, height)?;
+        frame.SetPixelFormat(&mut GUID_WICPixelFormat24bppBGR.clone())?;
+        frame.WriteSource(&whole, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()?;
+        let mut size = 0;
+        stream.Seek(0, STREAM_SEEK_END, Some(&mut size))?;
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut bytes = vec![0; size as usize];
+        let mut read = 0;
+        stream.Read(bytes.as_mut_ptr().cast(), bytes.len() as u32, Some(&mut read)).ok()?;
+        bytes.truncate(read as usize);
+        Ok(bytes)
+    }
+}
+
+fn decode(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder, longest: u32) -> Result<Raw> {
+    // SAFETY: every object is created here; the buffer has the size that is given.
+    unsafe {
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
@@ -144,5 +196,20 @@ impl PngWriter {
             frame.Commit()?;
             encoder.Commit()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_survives_being_a_png_in_memory() {
+        let pixels: Vec<u8> = (0..6 * 4).flat_map(|i| [i as u8 * 9, 200, 255 - i as u8, 255]).collect();
+        let png = to_png(6, 4, &pixels).expect("a file");
+        assert_eq!(&png[1..4], b"PNG");
+        assert_eq!(read_bytes(&png, 99).expect("a picture"), (6, 4, pixels));
+        assert_eq!(read_bytes(&png, 3).map(|(w, h, _)| (w, h)).ok(), Some((3, 2)));
+        assert!(read_bytes(b"not a picture", 9).is_err());
     }
 }

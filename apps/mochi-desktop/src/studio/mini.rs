@@ -287,9 +287,9 @@ impl Mini {
     /// The closed and the open notch side by side.
     pub fn two_notches(&mut self, stage: &Stage, field: Rect) {
         let settings = Settings { notch_tall: false, ..stage.settings.clone() };
-        let scale = 0.86;
+        let scale = 0.74;
         stage.canvas.clipped(field, || {
-            for (middle, mode) in [(0.21, Mode::Closed), (0.68, Mode::Open)] {
+            for (middle, mode) in [(0.2, Mode::Closed), (0.69, Mode::Open)] {
                 let x = field.x + field.w * middle - notch::SIZE.0 * scale / 2.0;
                 let mut notch = Notch::settled(mode, Tab::Home);
                 std::mem::swap(&mut notch.player, &mut self.notch.player);
@@ -455,6 +455,7 @@ pub fn seen<'a>(stage: &Stage<'a>, settings: &'a Settings) -> notch::View<'a> {
         load: view.load,
         pc: view.pc,
         weather: &view.weather,
+        extra: notch::Extra::default(),
     }
 }
 

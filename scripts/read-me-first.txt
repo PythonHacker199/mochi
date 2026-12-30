@@ -2,7 +2,8 @@ MOCHI for Windows 11
 Make your desktop feel like yours.
 
 START
-Put MOCHI.exe in a folder you like and open it. There is no installer.
+Put MOCHI.exe and mochi-brain.dll together in a folder you like and open
+MOCHI.exe. There is no installer.
 Windows may say it does not know this app, because it has no paid signature
 yet. Choose "More info", then "Run anyway" if you trust where you got it.
 
@@ -22,9 +23,12 @@ hidden icons: click the arrow (^), then the cloud.
  - Widgets: add, remove, resize, lock. Drag them anywhere on the desktop.
    Right-click one to change its look or what is in it.
    Choose Clear, Glass, Acrylic or Opaque for widgets and the taskbar.
- - Notch: point at it to open it. It shows the music and the lyrics, the
-   volume of each app, a timer and this PC. Scroll on it for the volume.
-   Drop files on it to keep them at hand; the files stay where they are.
+ - Notch: point at it to open it. The first page shows everything: the
+   song, the battery of your headphones, this PC, a timer, your apps and a
+   button for a screenshot. Other pages have lyrics, tasks, what you copied,
+   a shelf for files and the volume of each app. Scroll on it for the
+   volume. The pin keeps it open. An orange dot means that an app uses the
+   microphone, a green dot the camera.
    Shape and colours are on the Notch page of the gallery.
 
 CLOSE
@@ -34,7 +38,7 @@ The taskbar was never changed.
 REMOVE
 If you used the Windows switches on the Taskbar page, put them back there
 first. Turn off "Start with Windows" in the menu if you used it, quit, and delete
-MOCHI.exe. Your settings are in %APPDATA%\MOCHI; delete that folder too.
+both files. Your settings are in %APPDATA%\MOCHI; delete that folder too.
 
 PRIVACY
 MOCHI has no account, no ads and no tracking. It goes online only for
@@ -42,8 +46,9 @@ two things, and only after you ask for them:
  - "Find lyrics online" sends the title and artist of the songs you play to
    lrclib.net, a free lyrics library.
  - The weather widget sends the city you typed to open-meteo.com.
-The notch can remember the last texts you copied. This is off until you turn
-it on, stays in memory only and is gone when MOCHI quits.
+The notch can remember what you copied last. This is off until you turn it on,
+stays in memory only and is gone when MOCHI quits. Only texts that you pin are
+written to the settings file on this PC.
 Bars that dance to music listen to what the speakers play while they are
 visible. MusicVerse does so only after you switch it on. The sound is never
 saved or sent.

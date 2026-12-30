@@ -88,7 +88,7 @@ impl Section {
             Self::Screens => "Your screens as they stand on your desk. Choose one to change it alone.",
             Self::Widgets => "What counts for all widgets. A right click on one changes it alone.",
             Self::Wallpaper => "What lies behind everything. Yours from Windows comes back when MOCHI ends.",
-            Self::Notch => "The small black shape at the top. It opens under the pointer.",
+            Self::Notch => "The small dark shape at the top. It opens under the pointer.",
             Self::Music => "The player and the lyrics have a page of their own, with everything about them.",
             Self::Taskbar => {
                 "The Windows taskbar stays where and what it is. MOCHI can put colour behind it."
@@ -251,7 +251,9 @@ fn rows<'a>(stage: &'a Stage, section: Section, on: Option<u8>) -> Vec<Row<'a>> 
             row("Filled with", "", pick(&Paint::ALL, s.notch_paint, Paint::label, Choice::NotchPaint)),
             row("Coloured edge", "A thin light in the colours below.", Flip(s.notch_glow, Choice::NotchGlow)),
             row("Stay over large windows", "Otherwise only a thin line is left while a window needs the place.", Flip(s.notch_always, Choice::NotchAlways)),
-            row("Tell about changes", "Volume, charger and copied texts, for a moment.", Flip(s.notch_notices, Choice::Notices)),
+            row("Tell about changes", "Volume, charger, Bluetooth devices and copying, for a moment.", Flip(s.notch_notices, Choice::Notices)),
+            row("Camera and microphone", "A green or orange dot while any app uses them.", Flip(s.notch_signs, Choice::NotchSigns)),
+            row("Keep what is copied", "Texts, links, colours and the last 3 pictures, until MOCHI ends.", Flip(s.notch_texts, Choice::Texts)),
             row("Show all lyrics", "The whole list instead of one line.", Flip(s.notch_tall, Choice::NotchTall)),
         ],
         Section::Music => vec![
@@ -330,7 +332,7 @@ fn rows<'a>(stage: &'a Stage, section: Section, on: Option<u8>) -> Vec<Row<'a>> 
         Section::Privacy => vec![
             row("Search for lyrics", "Sends the name of the song and the artist to lrclib.net. Nothing else, and only while this is on.", Flip(s.lyrics_online, Choice::Online)),
             row("Move with the real sound", "Listens to what the speakers play while something moves with it. It is never recorded, saved or sent.", Flip(s.verse.listen, music(Change::Listen))),
-            row("Keep copied texts", "The notch remembers the last ones until MOCHI ends. They are never written to a file.", Flip(s.notch_texts, Choice::Texts)),
+            row("Keep what is copied", "Only in memory, until MOCHI ends. Texts that you pin are written to a file on this PC.", Flip(s.notch_texts, Choice::Texts)),
             row("Weather", "Sends the name of your city to open-meteo.com, if you have typed one.", Do(vec![("Change the city…", Choice::Edit(Widget::Weather))])),
             row("Remember what I use", "For \"Again\" and \"Lately\" on the first page. It stays in a file on this PC.", Flip(s.remember, Choice::Remember)),
             row("That list", "", Do(vec![("Clear it", Choice::ClearHistory)])).only(!stage.history.entries.is_empty(), "It is empty."),

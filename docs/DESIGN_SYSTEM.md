@@ -136,20 +136,24 @@ let style = components::button(&design, ButtonKind::Primary, ButtonSize::Medium,
 
 ### Notch
 
-Near black (#08080B) unless the person chooses a gradient, so it reads as part of the screen's edge. The upper corners curve outwards, the lower ones inwards. As an island it hangs 8 below the edge and all corners are round.
+Black glass: as black as the frame of the screen at the top, and a little lighter below (#0D0E15), with two soft lights in the colours of the song. They move with the song and stand still without one, so they cost nothing at rest. A thin edge catches light from below. Plain black (#08080B) and two gradients can be chosen instead. The upper corners curve outwards, the lower ones inwards. As an island it hangs 8 below the edge and all corners are round.
 
 | State | Size | When |
 |---|---|---|
 | Lip | 110 x 5 | A window reaches the top edge |
-| Closed | 76 to 420 wide, 14, 32 or 50 high | Resting, in one of five layouts |
-| Notice | As wide as its text, 32 high | 1.8 s after a change of volume, power or clipboard |
-| Open | 456 wide; the height follows the page | Pointed at or clicked |
+| Closed | 76 to about 520 wide, 14, 32 or 50 high | Resting. In the first layout it is put together from what goes on |
+| Notice | As wide as its text, 32 high | 1.8 s after a change of volume, power, devices or clipboard |
+| Open | 584 wide; the height follows the page | Pointed at or clicked |
+
+Things lie on tiles: 5.5 % white, a 7.5 % white edge, corners of 14, 8 between them and 14 to the edge of the notch. Under the pointer a tile gets brighter. One white button on each page stands out. The sign of the open page grows to hold its name, and the page comes in from that side.
+
+Two colours have a meaning everywhere: orange (#FF9F43) for the microphone and green (#4ADE80) for the camera and for charging. A battery at 20 % or less is #FF7A59.
 
 It opens after 160 ms, or 420 ms from the lip, so passing by does not open it. It closes 350 ms after the pointer leaves. The small content is gone before the large content appears.
 
 Eight gradients of three colours each colour the edge, the bars, rings and sliders. Filled with a gradient, marks become white, because the same colours would not be seen. A test checks white text on every gradient.
 
-With a cover and a black notch, the backdrop is a soft mix of its colours, darkened until white text reaches about 7:1.
+With a cover, and without a gradient, the backdrop of the song is a soft mix of its colours, darkened until white text reaches about 7:1.
 
 | Lyrics style | Moves by | What happens |
 |---|---|---|

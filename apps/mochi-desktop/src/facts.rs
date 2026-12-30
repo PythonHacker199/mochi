@@ -263,7 +263,8 @@ impl Default for Focus {
 
 impl Focus {
     /// In minutes.
-    pub const LENGTHS: [u16; 4] = [5, 15, 25, 50];
+    pub const LENGTHS: [u16; 4] = [15, 25, 50, 90];
+    pub const BREAKS: [u16; 4] = [5, 10, 15, 30];
 
     pub fn of(minutes: u16) -> Self {
         let length = f32::from(minutes) * 60.0;
@@ -316,6 +317,42 @@ impl Focus {
     pub fn text(&self) -> String {
         let seconds = self.left().ceil() as u32;
         format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+/// Counts up, for as long as somebody wants.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Watch {
+    /// In seconds, up to the last pause.
+    held: f32,
+    since: Option<Instant>,
+}
+
+impl Watch {
+    pub fn running(&self) -> bool {
+        self.since.is_some()
+    }
+
+    pub fn started(&self) -> bool {
+        self.running() || self.held > 0.0
+    }
+
+    pub fn seconds(&self) -> f32 {
+        self.held + self.since.map_or(0.0, |since| since.elapsed().as_secs_f32())
+    }
+
+    pub fn toggle(&mut self) {
+        (self.held, self.since) = (self.seconds(), if self.running() { None } else { Some(Instant::now()) });
+    }
+
+    pub fn text(&self) -> String {
+        let seconds = self.seconds() as u32;
+        let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if hours > 0 {
+            format!("{hours}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{minutes}:{seconds:02}")
+        }
     }
 }
 
@@ -395,5 +432,17 @@ mod tests {
         assert!(now.days.iter().all(|day| !day.is_empty()) && now.weekday < 7);
         let load = LoadMeter::default().read();
         assert!(load.memory > 0.0 && load.disk > 0.0);
+    }
+
+    #[test]
+    fn a_watch_keeps_what_it_has_counted() {
+        let mut watch = Watch::default();
+        assert_eq!((watch.text().as_str(), watch.started()), ("0:00", false));
+        watch.toggle();
+        assert!(watch.running() && watch.started());
+        watch.toggle();
+        assert!(!watch.running() && watch.started() && watch.seconds() < 1.0);
+        let watch = Watch { held: 3725.9, since: None };
+        assert_eq!(watch.text(), "1:02:05");
     }
 }

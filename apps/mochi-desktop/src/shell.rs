@@ -61,6 +61,7 @@ use crate::widgets::{self, Keep, Widget};
 
 mod events;
 mod gallery;
+mod island;
 mod music;
 mod scenes;
 use events::{listen, set_timer, tick_clock, window_proc};
@@ -85,6 +86,18 @@ const BACKDROP: u32 = WM_APP + 11;
 const ICONS: u32 = WM_APP + 12;
 /// Put everything of Windows back.
 const RESET: u32 = WM_APP + 13;
+/// Somebody uses the camera or the microphone, or does not any more.
+const SIGNS: u32 = WM_APP + 14;
+/// The Bluetooth devices were read.
+const DEVICES: u32 = WM_APP + 15;
+/// A copied picture is packed, and a picture of the screen is saved.
+const PACKED: u32 = WM_APP + 16;
+const CAPTURED: u32 = WM_APP + 17;
+/// The icons in the notch are ready.
+const WAKE: u32 = WM_APP + 18;
+/// Take the keyboard for the notch, and give it back.
+const TYPE: u32 = WM_APP + 19;
+const UNTYPE: u32 = WM_APP + 20;
 
 /// Timers. All belong to the hidden main window.
 const WAKE_NOTCH: usize = 1;
@@ -110,6 +123,10 @@ const WAKE_FULL: usize = 23;
 const LOOK_FULL: usize = 25;
 /// The music stopped a while ago.
 const VERSE_REST: usize = 24;
+/// The notch has left the screen, so the picture can be taken.
+const CAPTURE: usize = 26;
+const CAPTURE_AREA: usize = 27;
+const GADGETS: usize = 28;
 /// One for each widget, in the order of [`Widget::ALL`].
 const WAKE_CARD: usize = 100;
 
@@ -239,6 +256,7 @@ struct Shell {
     mixer: Mixer,
     volume: Option<Volume>,
     pocket: Pocket,
+    island: island::Island,
     /// Where the button was pressed, in DIPs.
     grip: (f32, f32),
     /// The last time a swipe changed the song.
@@ -526,7 +544,8 @@ impl Shell {
             notice: None,
             volume: mixer.volume(),
             mixer,
-            pocket: Pocket::default(),
+            pocket: Pocket::with_pins(&settings.own.pins),
+            island: island::Island::new(main, &settings),
             grip: (0.0, 0.0),
             swiped: None,
             dock_pane: Pane::new(dock),
@@ -563,7 +582,7 @@ impl Shell {
             weather: Weather::start(Bell::new(main, ARRIVED)),
             photos: Photos::new(Bell::new(main, ARRIVED)),
             loudness: Loudness::default(),
-            focus: Focus::default(),
+            focus: Focus::of(settings.focus_minutes),
             cover: Cover::default(),
             notch_cover: Cover::default(),
             all_covered: false,
@@ -677,7 +696,7 @@ impl Shell {
 
     /// The open notch shows this PC.
     fn notch_measures(&self) -> bool {
-        self.notch.mode == Mode::Open && self.notch.tab == Tab::Pc
+        self.notch.mode == Mode::Open && matches!(self.notch.tab, Tab::Home | Tab::Pc)
     }
 
     fn measure(&mut self) {
@@ -1029,6 +1048,7 @@ impl Shell {
     /// The graphics device was lost: make everything on it again.
     fn rebuild(&mut self) -> Result<()> {
         self.notch.player.forget();
+        self.island.quick.forget();
         (self.notch_pane.surface, self.plate.surface, self.dock_pane.surface) = (None, None, None);
         self.dock.forget();
         self.verse.forget();
@@ -1105,13 +1125,14 @@ impl Shell {
                 words: &self.words,
                 loudness: if playing { self.loudness.read() } else { 0.0 },
                 elapsed,
-                notice: self.notice,
+                notice: self.notice.as_ref(),
                 volume: self.volume,
                 apps: &self.mixer.apps,
                 pocket: &self.pocket,
                 load: self.load,
                 pc: &self.pc,
                 weather: &self.weather.now(),
+                extra: self.island.extra(&self.settings),
             };
             let mut next = Next::Never;
             let notch = &mut self.notch;
@@ -1353,12 +1374,18 @@ impl Shell {
     fn open_notch(&mut self) {
         if self.notch.mode != Mode::Open {
             self.notch.mode = Mode::Open;
+            self.wake_island();
+            self.notch.tab = Tab::Home;
             self.turn_notch(Tab::Home);
         }
     }
 
     fn turn_notch(&mut self, tab: Tab) {
-        (self.notch.tab, self.notice, self.notch_pane.dirty) = (tab, None, true);
+        self.notch.turn_to(tab);
+        (self.notice, self.notch_pane.dirty) = (None, true);
+        if tab == Tab::Focus {
+            self.show_part();
+        }
         if tab == Tab::Sound {
             self.mixer.read_apps();
         }

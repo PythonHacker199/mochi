@@ -12,6 +12,7 @@ use crate::effects::Effect;
 use crate::native::Changed;
 use crate::notch::{Form, Layout, Paint};
 use crate::pc::CITIES;
+use crate::pocket::PINS;
 use crate::scenes::Scene;
 use crate::setups::Arrangement;
 use crate::skins::Skin;
@@ -262,6 +263,8 @@ pub struct Own {
     pub photos: String,
     /// For the world clock.
     pub cities: Vec<String>,
+    /// Copied texts that were pinned.
+    pub pins: Vec<String>,
     pub tasks: Vec<Task>,
 }
 
@@ -274,6 +277,7 @@ impl Default for Own {
             event_day: None,
             photos: String::new(),
             cities: ["New York", "London", "Tokyo"].map(str::to_owned).into(),
+            pins: Vec::new(),
             tasks: Vec::new(),
         }
     }
@@ -288,6 +292,8 @@ impl Own {
         self.cities.retain(|name| CITIES.iter().any(|(city, _)| city == name));
         self.cities.truncate(3);
         self.tasks.retain(|task| !task.text.trim().is_empty());
+        self.pins.retain(|pin| !pin.trim().is_empty());
+        self.pins.truncate(PINS);
     }
 
     /// Adds or removes a city of the world clock. There is room for three.
@@ -363,8 +369,13 @@ pub struct Settings {
     pub notch_glow: bool,
     /// Tell for a moment when the volume, the charger or the clipboard changes.
     pub notch_notices: bool,
-    /// Remember the last copied texts. Off until the person wants it.
+    /// Remember what was copied last. Off until the person wants it.
     pub notch_texts: bool,
+    /// Show when an app uses the camera or the microphone.
+    pub notch_signs: bool,
+    /// The last lengths that were chosen for the timer.
+    pub focus_minutes: u16,
+    pub break_minutes: u16,
     /// Stay visible over maximised windows.
     pub notch_always: bool,
     /// Open the notch with the whole list of lyrics.
@@ -421,6 +432,9 @@ impl Default for Settings {
             notch_glow: false,
             notch_notices: true,
             notch_texts: false,
+            notch_signs: true,
+            focus_minutes: 25,
+            break_minutes: 5,
             notch_always: false,
             notch_tall: false,
             lyrics_style: Style::default().name().to_lowercase(),
@@ -492,6 +506,7 @@ impl Settings {
                 (self.notch_paint, self.notch_colors) = (first.notch_paint, first.notch_colors);
                 (self.notch_glow, self.notch_notices) = (first.notch_glow, first.notch_notices);
                 (self.notch_always, self.notch_tall) = (first.notch_always, first.notch_tall);
+                self.notch_signs = first.notch_signs;
             }
             Part::Taskbar => {
                 (self.bar_look, self.bar_color, self.bar_solid) =
@@ -533,6 +548,10 @@ impl Settings {
             let _ = std::fs::copy(file, file.with_extension("toml.broken"));
             Self::default()
         });
+        // Black was the only plain one before version 0.10. Who chose colours keeps them.
+        if !text.contains("notch_signs") && settings.notch_paint == Paint::Black {
+            settings.notch_paint = Paint::Glass;
+        }
         settings.tame();
         settings
     }
@@ -544,6 +563,8 @@ impl Settings {
         settings.dock.items.truncate(dock::MOST);
         settings.verse.tame();
         settings.bar_solid = settings.bar_solid.min(100);
+        settings.focus_minutes = settings.focus_minutes.clamp(1, 180);
+        settings.break_minutes = settings.break_minutes.clamp(1, 60);
         settings.favourites.retain(|name| Scene::from_slug(name).is_some());
         // Each widget exists once.
         let mut seen = Vec::new();

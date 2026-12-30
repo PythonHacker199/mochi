@@ -4,6 +4,7 @@
 //! has no Start button, no clock, no tray and no list of open windows, because the
 //! taskbar has them. It always stays clear of the taskbar and of the notch.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -724,6 +725,67 @@ impl Dock {
             (0, entries.into_iter().map(entry).collect());
         (dock.spot, dock.open, dock.wanted, dock.fixed) = (Some(spot), 1.0, true, true);
         dock
+    }
+}
+
+/// The first apps of the dock, as a row in the notch. They are read when the notch opens
+/// for the first time.
+pub struct Quick {
+    reader: Reader,
+    /// Made while drawing, because the graphics card is there then.
+    pictures: RefCell<Vec<(Arc<Entry>, Option<Picture>)>>,
+}
+
+impl Quick {
+    pub fn new(bell: Bell) -> Self {
+        let reader = Reader { asked: (Vec::new(), 0), entries: Arc::default(), turn: 0, bell };
+        Self { reader, pictures: RefCell::default() }
+    }
+
+    /// `side` is the size of the icons in pixels.
+    pub fn follow(&mut self, options: &Options, most: usize, side: i32) {
+        let items = options.items.iter().take(most);
+        let items = items.map(|item| (item.clone(), options.icons.get(item).cloned())).collect();
+        self.reader.ask(items, side);
+    }
+
+    /// Puts new icons on the graphics card.
+    fn take(&self, canvas: &Canvas) {
+        let entries = self.reader.now();
+        let mut pictures = self.pictures.borrow_mut();
+        let same = entries.len() == pictures.len()
+            && entries.iter().zip(pictures.iter()).all(|(new, (old, _))| Arc::ptr_eq(new, old));
+        if !same {
+            let picture = |entry: &Entry| {
+                let p = entry.pixels.as_ref()?;
+                canvas.make_picture(p.width, p.height, &p.data)
+            };
+            *pictures = entries.into_iter().map(|entry| (entry.clone(), picture(&entry))).collect();
+        }
+    }
+
+    pub fn forget(&self) {
+        self.pictures.borrow_mut().clear();
+    }
+
+    /// Shows each name and icon to `draw`, in the order of the dock.
+    pub fn each(&self, canvas: &Canvas, mut draw: impl FnMut(usize, &str, Option<&Picture>)) {
+        self.take(canvas);
+        for (index, (entry, picture)) in self.pictures.borrow().iter().enumerate() {
+            draw(index, &entry.name, picture.as_ref());
+        }
+    }
+
+    /// For samples.
+    pub fn sample(entries: Vec<(&str, Pixels)>, bell: Bell) -> Self {
+        let quick = Self::new(bell);
+        let entry = |(name, pixels): (&str, Pixels)| {
+            let (source, name) = (name.to_owned(), name.to_owned());
+            Arc::new(Entry { source, name, pixels: Some(pixels), program: None })
+        };
+        *quick.reader.entries.lock().unwrap_or_else(PoisonError::into_inner) =
+            (0, entries.into_iter().map(entry).collect());
+        quick
     }
 }
 

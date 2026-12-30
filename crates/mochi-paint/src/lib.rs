@@ -6,7 +6,7 @@ pub mod solid;
 mod surface;
 mod video;
 
-pub use png::{PngWriter, read_picture};
+pub use png::{PngWriter, read_bytes, read_picture, to_png};
 pub use surface::{Gpu, Surface, is_lost};
 pub use video::Video;
 
@@ -124,12 +124,24 @@ impl Block {
     /// Where part of the text sits, as a UTF-16 position and length.
     /// The part must not wrap; a wrapped part gives its first piece.
     pub fn part(&self, start: u32, length: u32) -> Result<Rect> {
-        let mut hits = [DWRITE_HIT_TEST_METRICS::default(); 4];
-        let mut count = 0;
-        // SAFETY: `hits` and `count` are valid out pointers.
-        unsafe { self.layout.HitTestTextRange(start, length, 0.0, 0.0, Some(&mut hits), &mut count)? };
+        let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); 4];
+        let (mut result, count) = self.hits(start, length, &mut hits);
+        // In a very narrow place even one word has many pieces.
+        if count > hits.len() {
+            hits.resize(count, DWRITE_HIT_TEST_METRICS::default());
+            result = self.hits(start, length, &mut hits).0;
+        }
+        result?;
         let hit = hits[0];
         Ok(Rect::new(hit.left, hit.top, hit.width, hit.height))
+    }
+
+    /// Fills in the pieces, and tells how many there are.
+    fn hits(&self, start: u32, length: u32, hits: &mut [DWRITE_HIT_TEST_METRICS]) -> (Result<()>, usize) {
+        let mut count = 0;
+        // SAFETY: `hits` and `count` are valid out pointers.
+        let done = unsafe { self.layout.HitTestTextRange(start, length, 0.0, 0.0, Some(hits), &mut count) };
+        (done, count as usize)
     }
 }
 
@@ -536,6 +548,10 @@ impl<'a> Canvas<'a> {
 
     /// One line, vertically centred in `rect` and clipped to it.
     pub fn text(&self, rect: Rect, text: &str, style: Text, color: Color, align: Align) {
+        // Something that opens can have less than no room for a moment.
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
         let Some(layout) = self.keep(self.res.layout(text, style, &self.font.borrow(), rect.w)) else {
             return;
         };
@@ -759,6 +775,11 @@ impl<'a> Canvas<'a> {
 
     /// A round patch of light that fades out towards its edge.
     pub fn light(&self, x: f32, y: f32, radius: f32, color: Color) {
+        self.light_in(&Shape::circle(x, y, radius), (x, y), radius, color);
+    }
+
+    /// The same, but only where `shape` is.
+    pub fn light_in(&self, shape: &Shape, (x, y): (f32, f32), radius: f32, color: Color) {
         let stops = [(0.0, color), (0.35, color.fade(0.45)), (0.7, color.fade(0.11)), (1.0, color.fade(0.0))];
         let stops = stops.map(|(position, color)| D2D1_GRADIENT_STOP { position, color: color_f(color) });
         let place = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
@@ -774,7 +795,7 @@ impl<'a> Canvas<'a> {
                 .and_then(|stops| self.target.CreateRadialGradientBrush(&place, None, &stops))
         };
         if let Some(brush) = self.keep(brush) {
-            self.shape(&Shape::circle(x, y, radius), &brush, None);
+            self.shape(shape, &brush, None);
         }
     }
 

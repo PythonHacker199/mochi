@@ -19,6 +19,7 @@ use crate::pocket;
 use crate::settings::{Part, Wall};
 use crate::setups;
 use crate::studio::designer::Subject;
+use crate::studio::options::Section;
 use crate::touch::Action;
 use crate::verse::Change;
 
@@ -61,7 +62,7 @@ pub(super) fn tick_clock() {
     });
 }
 
-fn post(message: u32) {
+pub(super) fn post(message: u32) {
     // SAFETY: posts to our own window.
     let _ = unsafe { PostMessageW(Some(MAIN.get()), message, WPARAM(0), LPARAM(0)) };
 }
@@ -178,7 +179,7 @@ impl Shell {
         self.save();
     }
 
-    fn refresh_focus(&mut self) {
+    pub(super) fn refresh_focus(&mut self) {
         stop_timer(FOCUS_DONE);
         if self.focus.running() {
             set_timer(FOCUS_DONE, (self.focus.left() * 1000.0) as u32 + 20);
@@ -189,6 +190,9 @@ impl Shell {
 
     /// Does what a click asks for. What needs other windows comes back as a choice.
     pub(super) fn act(&mut self, action: Action, rect: Rect, x: f32) -> Option<Choice> {
+        if self.island_action(action) {
+            return None;
+        }
         match action {
             Action::Widgets(_)
             | Action::Section(_)
@@ -207,12 +211,15 @@ impl Shell {
             }
             Action::Edit(kind) => return Some(Choice::Edit(kind)),
             Action::Open(index) => return Some(Choice::Open(index)),
-            Action::Dock(index) => return Some(Choice::DockOpen(index)),
+            Action::Dock(index) | Action::Quick(index) => return Some(Choice::DockOpen(index)),
+            Action::OpenClip(index) => return Some(Choice::Address(index)),
+            Action::NotchSettings => return Some(Choice::NotchSettings),
             Action::DockAdd => return Some(Choice::DockAdd),
             Action::Task(index) => {
                 if let Some(task) = self.settings.own.tasks.get_mut(index) {
                     task.done = !task.done;
                     self.redraw_cards(|kind| kind == Widget::Tasks);
+                    self.notch_pane.dirty = true;
                     self.save();
                 }
             }
@@ -234,10 +241,6 @@ impl Shell {
                 self.focus = self.focus.again();
                 self.refresh_focus();
             }
-            Action::FocusFor(minutes) => {
-                self.focus = Focus::of(minutes);
-                self.refresh_focus();
-            }
             Action::Tab(tab) => self.turn_notch(tab),
             Action::Volume => self.set_volume((x - rect.x) / rect.w),
             Action::Later | Action::Delay => self.slide_words(action, (x - rect.x) / rect.w),
@@ -256,13 +259,6 @@ impl Shell {
             Action::ClearFiles => {
                 self.pocket.files.clear();
                 self.notch_pane.dirty = true;
-            }
-            Action::CopyAgain(index) => {
-                if let Some(text) = self.pocket.texts.get(index)
-                    && let Err(error) = pocket::copy(MAIN.get(), text)
-                {
-                    eprintln!("mochi-desktop: the text could not be copied: {error}");
-                }
             }
             Action::KeepTexts => return Some(Choice::Texts),
             Action::Previous => self.media.command(Command::Previous),
@@ -304,6 +300,23 @@ impl Shell {
                 }
             }
             Action::Turn(by) => self.turn(by.into()),
+            // Done before.
+            Action::Span(_)
+            | Action::WatchToggle
+            | Action::WatchReset
+            | Action::FocusFor(_)
+            | Action::ForgetTask(_)
+            | Action::ClearTasks
+            | Action::Filter(_)
+            | Action::CopyAgain(_)
+            | Action::PinClip(_)
+            | Action::ForgetClip(_)
+            | Action::Type(_)
+            | Action::Untype(_)
+            | Action::Hold
+            | Action::Capture
+            | Action::CaptureArea
+            | Action::Microphone => {}
         }
         None
     }
@@ -336,6 +349,9 @@ impl Shell {
             return;
         }
         let on = self.pane(kind).and_then(|pane| pane.touch.hit()).map(|(_, action)| action);
+        if !sideways && kind == Kind::Notch && self.scroll_island(on, turns) {
+            return;
+        }
         if self.is_untimed() && matches!(on, Some(Action::Line(_) | Action::Turn(_))) {
             if amount != 0 {
                 self.turn(if amount > 0 { -1 } else { 1 });
@@ -789,13 +805,17 @@ impl Shell {
                 self.settings.notch_glow = !self.settings.notch_glow;
                 self.notch_pane.dirty = true;
             }
+            Choice::NotchSigns => {
+                self.settings.notch_signs = !self.settings.notch_signs;
+                self.notch_pane.dirty = true;
+            }
             Choice::Notices => {
                 self.settings.notch_notices = !self.settings.notch_notices;
                 self.follow_clipboard();
             }
             Choice::Texts => {
                 self.settings.notch_texts = !self.settings.notch_texts;
-                self.pocket.texts.clear();
+                self.pocket.forget_clips();
                 self.notch_pane.dirty = true;
                 self.follow_clipboard();
             }
@@ -883,6 +903,8 @@ impl Shell {
             | Choice::DockAdd
             | Choice::WindowsPage(_)
             | Choice::File(_)
+            | Choice::Address(_)
+            | Choice::NotchSettings
             | Choice::WallpaperFile
             | Choice::Gallery
             | Choice::Quit => {}
@@ -976,6 +998,18 @@ pub(super) fn chosen(choice: Option<Choice>) {
             apps::open(page.address());
         }
         Some(Choice::Gallery) => gallery::open(),
+        Some(Choice::NotchSettings) => {
+            gallery::open();
+            with(|s| {
+                s.gallery_action(Action::Page(Page::Settings));
+                s.gallery_action(Action::Section(Section::Notch));
+            });
+        }
+        Some(Choice::Address(index)) => {
+            if let Some(address) = with(|s| s.address(index)).flatten() {
+                apps::open(&address);
+            }
+        }
         Some(choice) => report(with(|s| s.choose(choice))),
         None => {}
     }
@@ -1133,6 +1167,7 @@ fn timer(id: usize) {
             return;
         }
         CLOCK => return tick_clock(),
+        CAPTURE_AREA => return island::capture_area(),
         _ => {}
     }
     // If the state is in use, the timer stays and tries again.
@@ -1149,15 +1184,12 @@ fn timer(id: usize) {
             NEXT_LINE => s.refresh_song(),
             NOTICE => (s.notice, s.notch_pane.dirty) = (None, true),
             COPIED => {
-                if s.settings.notch_texts
-                    && let Some(text) = pocket::copied(MAIN.get())
-                {
-                    s.pocket.add_text(text);
-                }
-                s.tell(Notice::Copied);
+                s.take_copied();
             }
             DWELL if s.notch_pane.touch.pointer.is_some() => s.open_notch(),
-            LEAVE if s.notch_pane.touch.pointer.is_none() => s.rest_notch(),
+            LEAVE if s.notch_pane.touch.pointer.is_none() && !s.island_stays() => s.rest_notch(),
+            CAPTURE => s.capture(),
+            GADGETS => s.look_for_gadgets(),
             LOAD if s.measures() => {
                 if !s.hidden() || s.gallery.is_some() {
                     s.measure();
@@ -1196,6 +1228,7 @@ fn timer(id: usize) {
             SETTLE => s.settle(),
             PLACE => return s.place(),
             FOCUS_DONE if s.focus.finish() => {
+                s.next_round();
                 s.refresh_focus();
                 s.open_notch();
                 s.turn_notch(Tab::Focus);
@@ -1422,6 +1455,9 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                 _ => {}
             }
         }
+        WM_KEYDOWN | WM_CHAR | WM_KILLFOCUS if island::keyboard(hwnd, message, w.0) => {}
+        TYPE => island::start_typing(),
+        UNTYPE => island::stop_typing(),
         WM_KEYDOWN if with(|s| s.kind(hwnd)) == Some(Some(Kind::Gallery)) && gallery::key(w.0 as u16) => {}
         WM_CHAR if with(|s| s.kind(hwnd)) == Some(Some(Kind::Gallery)) => {
             if let Some(letter) = char::from_u32(w.0 as u32) {
@@ -1459,6 +1495,25 @@ pub(super) extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l
                 s.redraw_cards(|kind| kind.forecasts() || kind == Widget::Photo);
             });
         }
+        SIGNS => {
+            if with(Shell::refresh_signs).is_none() {
+                post(SIGNS);
+            }
+        }
+        DEVICES => {
+            with(Shell::refresh_gadgets);
+        }
+        PACKED => {
+            with(Shell::take_packed);
+        }
+        CAPTURED => {
+            with(Shell::captured);
+        }
+        WAKE => {
+            with(|s| s.notch_pane.dirty = true);
+        }
+        // Something was plugged in or has connected. Several of these come together.
+        WM_DEVICECHANGE if is_main => set_timer(GADGETS, 900),
         ICONS => {
             with(|s| {
                 s.dock_pane.dirty = true;

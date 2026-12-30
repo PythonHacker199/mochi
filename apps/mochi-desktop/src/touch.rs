@@ -4,7 +4,8 @@ use mochi_design::components::State;
 use mochi_paint::Rect;
 
 use crate::menu::Choice;
-use crate::notch::Tab;
+use crate::notch::{Field, Part as Span, Tab};
+use crate::pocket::Filter;
 use crate::scenes::Scene;
 use crate::studio::Page;
 use crate::studio::designer::Edit;
@@ -51,11 +52,35 @@ pub enum Action {
     File(usize),
     ForgetFile(usize),
     ClearFiles,
-    /// Puts a text on the clipboard once more.
+    /// Puts something on the clipboard once more, pins it, opens the link in it, or lets
+    /// go of it.
     CopyAgain(usize),
+    PinClip(usize),
+    OpenClip(usize),
+    ForgetClip(usize),
+    /// Only some of the copied things.
+    Filter(Filter),
+    /// Focus, break or stopwatch.
+    Span(Span),
+    WatchToggle,
+    WatchReset,
+    /// The keyboard goes into this field of the notch, and what is in it goes away.
+    Type(Field),
+    Untype(Field),
+    /// The notch stays open.
+    Hold,
+    NotchSettings,
+    /// One of the apps in the notch.
+    Quick(usize),
+    /// A picture of the whole screen, or of a part of it.
+    Capture,
+    CaptureArea,
+    Microphone,
     KeepTexts,
     /// Tick a task, or take the tick away.
     Task(usize),
+    ForgetTask(usize),
+    ClearTasks,
     /// Open one of the shortcuts.
     Open(usize),
     NextPhoto,

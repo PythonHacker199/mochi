@@ -10,16 +10,17 @@ use mochi_design::prefs::{Design, IconStyle};
 use mochi_design::tokens::Text;
 use mochi_design::{Color, Preferences, ThemeId};
 use mochi_music::{Lyrics, Style, Sync, Track};
-use mochi_paint::{Align, Canvas, PngWriter, Rect, Resources};
+use mochi_paint::{Align, Canvas, PngWriter, Rect, Resources, to_png};
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use windows::core::Result;
 
 use crate::apps::Pixels;
 use crate::backdrop::{Behind, Shown};
 use crate::colors::Gradient;
-use crate::dock::{self, Dock};
+use crate::dock::{self, Dock, Quick};
 use crate::effects::Effect;
 use crate::facts::{Battery, Focus, Load, Now};
+use crate::gadgets::Gadget;
 use crate::history::{History, Thing};
 use crate::layout::{Outside, Screen};
 use crate::media::{Bell, Playing, Words};
@@ -27,10 +28,11 @@ use crate::menu::Music;
 use crate::mixer::{App, Volume};
 use crate::notch::{self, Form, Layout, Mode, Notch, Notice, Paint, Tab};
 use crate::pc::{CityTime, Drive, PAST, Pc};
-use crate::pocket::Pocket;
+use crate::pocket::{Pocket, Shot};
 use crate::scenes::{Painter, Scene as Wallpaper};
 use crate::settings::{Own, Settings, Task, TaskbarMode};
 use crate::setups::{SceneFile, Setup};
+use crate::signs::Signs;
 use crate::skins::Skin;
 use crate::sound::{BANDS, Bands, Heard, PAST as PAST_ROWS, WAVE};
 use crate::studio::designer::{Layer as DeskLayer, Subject};
@@ -87,7 +89,7 @@ fn song(position: f64, art: bool) -> Playing {
 }
 
 /// How the notch should look in one picture.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Scene {
     mode: Mode,
     tab: Tab,
@@ -97,6 +99,29 @@ struct Scene {
     settings: Settings,
     /// With files and texts.
     full: bool,
+    /// Somebody listens and watches, and headphones are there.
+    busy: bool,
+    /// The person has typed something, or uses another part of a page.
+    pages: fn(&mut notch::Pages),
+    /// Where the pointer is.
+    pointer: Option<(f32, f32)>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            mode: Mode::default(),
+            tab: Tab::default(),
+            playing: None,
+            words: Words::default(),
+            notice: None,
+            settings: Settings::default(),
+            full: false,
+            busy: false,
+            pages: |_| {},
+            pointer: None,
+        }
+    }
 }
 
 struct Sample {
@@ -112,6 +137,9 @@ struct Sample {
     photo: Arc<Pixels>,
     apps: Vec<App>,
     pocket: Pocket,
+    gadgets: Vec<Gadget>,
+    signs: Signs,
+    quick: Quick,
 }
 
 impl Sample {
@@ -201,19 +229,29 @@ impl Sample {
             weather: Report::Found(Arc::new(forecast)),
             photo: cover(),
             apps: vec![App::named("Music player", 0.8), App::named("Browser", 0.45), App::named("Chat", 0.3)],
-            pocket: Pocket {
-                files: ["Garden plan.pdf", "Holiday.jpg", "Voice note.m4a", "Budget.xlsx", "Old photos"]
-                    .map(|name| Path::new("C:\\").join(name))
-                    .into(),
-                texts: ["Meet at the old lighthouse at six", "#A8D8F0", "Two cups of flour, one of sugar"]
-                    .map(str::to_owned)
-                    .into(),
-            },
+            pocket: sample_pocket(),
+            gadgets: vec![
+                Gadget { name: "Cloud Buds".into(), percent: Some(86) },
+                Gadget { name: "Travel mouse".into(), percent: Some(41) },
+            ],
+            signs: Signs { camera: Some("Chat".into()), microphone: Some("Chat".into()) },
+            quick: Quick::sample(sample_icons(), Bell::new(Default::default(), 0)),
         }
     }
 
     fn notch(&self, canvas: &Canvas, res: &Resources, design: &Design, scene: &Scene) {
         let mut notch = Notch::settled(scene.mode, scene.tab);
+        (scene.pages)(&mut notch.pages);
+        self.step(&mut notch, (canvas, res, design), scene, 16.0);
+    }
+
+    fn step(
+        &self,
+        notch: &mut Notch,
+        (canvas, res, design): (&Canvas, &Resources, &Design),
+        scene: &Scene,
+        elapsed: f32,
+    ) {
         let (song, nothing) = ("Stay a while, the day is new", Pocket::default());
         let view = notch::View {
             settings: &scene.settings,
@@ -224,16 +262,24 @@ impl Sample {
             playing: scene.playing.as_ref(),
             words: &scene.words,
             loudness: 0.7,
-            elapsed: 16.0,
-            notice: scene.notice,
+            elapsed,
+            notice: scene.notice.as_ref(),
             volume: Some(Volume { level: 0.62, muted: false }),
             apps: if scene.full { &self.apps } else { &[] },
             pocket: if scene.full { &self.pocket } else { &nothing },
             load: Load { cpu: 0.23, memory: 0.58, disk: 0.86 },
             pc: &self.pc,
-            weather: &Report::Off,
+            weather: if scene.busy { &self.weather } else { &Report::Off },
+            extra: notch::Extra {
+                gadgets: if scene.busy { &self.gadgets } else { &[] },
+                signs: scene.busy.then_some(&self.signs),
+                quick: Some(&self.quick),
+                silent: Some(false),
+                ..Default::default()
+            },
         };
-        notch.draw(canvas, res, design, &view, &mut Touch::default());
+        let mut touch = Touch { pointer: scene.pointer, ..Default::default() };
+        notch.draw(canvas, res, design, &view, &mut touch);
     }
 
     /// `full` adds music and everything that people enter themselves.
@@ -265,6 +311,26 @@ impl Sample {
         let panel = Panel { skin: card.skin, effect: card.effect, behind: behind.as_ref() };
         widgets::draw(kind, &panel, canvas, res, &design, &view, &mut Keep::default(), &mut Touch::default());
     }
+}
+
+fn sample_pocket() -> Pocket {
+    let mut pocket = Pocket::with_pins(&["https://github.com/PythonHacker199/mochi".into()]);
+    pocket.files = ["Garden plan.pdf", "Holiday.jpg", "Voice note.m4a", "Budget.xlsx", "Old photos"]
+        .map(|name| Path::new("C:\\").join(name))
+        .into();
+    let texts = [
+        "The blue paint is in the garden house",
+        "robin@example.com",
+        "Two cups of flour, one of sugar",
+        "https://example.com/lighthouse",
+        "#A8D8F0",
+        "Meet at the old lighthouse at six",
+    ];
+    texts.into_iter().for_each(|text| pocket.add_text(text.into()));
+    let cover = cover();
+    let shot = to_png(cover.width, cover.height, &cover.data).and_then(|png| Shot::new(&png));
+    pocket.add_picture(shot.expect("a sample picture"));
+    pocket
 }
 
 /// How a widget should look in one picture.
@@ -315,44 +381,92 @@ fn some_for(theme: ThemeId) -> [Widget; 8] {
 
 /// The pages of the notch, its messages, shapes and colours.
 fn write_pages(folder: &Path, png: &Sheets, res: &Resources, sample: &Sample) -> Result<()> {
+    use notch::{Field, Part};
     let design = Preferences::default().resolve(true);
-    let mut scenes = Vec::new();
-    let texts = Settings { notch_texts: true, ..Default::default() };
-    for full in [true, false] {
-        for tab in [Tab::Sound, Tab::Shelf, Tab::Copied, Tab::Focus, Tab::Pc, Tab::Home] {
-            if full || matches!(tab, Tab::Shelf | Tab::Copied) {
-                let settings = if full { texts.clone() } else { Settings::default() };
-                scenes.push(Scene { mode: Mode::Open, tab, settings, full, ..Default::default() });
-            }
-        }
-    }
-    let volume = Volume { level: 0.62, muted: false };
-    for notice in [Notice::Volume(volume), Notice::Plugged(82), Notice::Low(10), Notice::Copied] {
-        scenes.push(Scene { mode: Mode::Closed, notice: Some(notice), ..Default::default() });
-    }
+    let own = Settings { notch_texts: true, own: sample.own.clone(), ..Default::default() };
+    let playing = || (Some(sample.playing.clone()), sample.words.clone());
+    let open = |tab: Tab| {
+        let settings = own.clone();
+        Scene { mode: Mode::Open, tab, settings, full: true, busy: true, ..Default::default() }
+    };
+    let song = |tab: Tab| {
+        let (playing, words) = playing();
+        Scene { playing, words, ..open(tab) }
+    };
+    let empty = |tab: Tab| Scene { mode: Mode::Open, tab, ..Default::default() };
+    let mut scenes = vec![
+        song(Tab::Home),
+        open(Tab::Home),
+        empty(Tab::Home),
+        song(Tab::Music),
+        open(Tab::Focus),
+        Scene { pages: |pages| pages.part = Part::Watch, ..empty(Tab::Focus) },
+        open(Tab::Copied),
+        Scene {
+            pages: |pages| (pages.typing, pages.query) = (Some(Field::Search), "light".into()),
+            ..open(Tab::Copied)
+        },
+        open(Tab::Pc),
+        open(Tab::Sound),
+        open(Tab::Shelf),
+        empty(Tab::Pc),
+        empty(Tab::Copied),
+        empty(Tab::Shelf),
+        empty(Tab::Music),
+        Scene {
+            pages: |pages| (pages.typing, pages.draft) = (Some(Field::Task), "Buy more blue paint".into()),
+            pointer: Some((420.0, 105.0)),
+            ..open(Tab::Focus)
+        },
+    ];
     for (index, colors) in Gradient::ALL.into_iter().enumerate() {
         let settings = Settings {
             notch_form: Form::ALL[(index + 1) % 2],
-            notch_paint: Paint::ALL[2 - index % 3],
+            notch_paint: Paint::ALL[index % 4],
             notch_colors: colors,
-            ..Default::default()
+            ..own.clone()
         };
-        let (playing, words) = (Some(sample.playing.clone()), sample.words.clone());
-        let mode = if index < 5 { Mode::Open } else { Mode::Closed };
-        scenes.push(Scene { mode, playing, words, settings, ..Default::default() });
+        scenes.push(Scene { settings, ..song(if index % 3 == 0 { Tab::Music } else { Tab::Home }) });
     }
-    let (w, h) = (notch::SIZE.0, 304.0);
-    let rows = scenes.len().div_ceil(4) as f32;
-    png.write(res, ((w * 4.0) as u32, (h * rows) as u32), 1.0, &folder.join("notch-pages.png"), |target| {
-        let canvas = Canvas::begin(target, res, &design)?;
-        canvas.scene(Rect::new(0.0, 0.0, w * 4.0, h * rows), 0.0, &design.theme.scene);
-        for (index, scene) in scenes.iter().enumerate() {
-            canvas.posed(0.0, 0.0, 1.0, ((index % 4) as f32 * w, (index / 4) as f32 * h), || {
-                sample.notch(&canvas, res, &design, scene);
-            });
-        }
-        canvas.finish()
-    })
+    let (w, h) = (notch::SIZE.0, 324.0);
+    let sheet = |name: &str, scenes: &[Scene], (w, h): (f32, f32), columns: usize| {
+        let rows = scenes.len().div_ceil(columns) as f32;
+        let size = (w * columns as f32, h * rows);
+        png.write(res, (size.0 as u32, size.1 as u32), 1.0, &folder.join(name), |target| {
+            let canvas = Canvas::begin(target, res, &design)?;
+            canvas.scene(Rect::new(0.0, 0.0, size.0, size.1), 0.0, &design.theme.scene);
+            for (index, scene) in scenes.iter().enumerate() {
+                let corner = ((index % columns) as f32 * w, (index / columns) as f32 * h);
+                canvas.posed(0.0, 0.0, 1.0, corner, || {
+                    canvas.clipped(Rect::new(0.0, 0.0, w, h), || sample.notch(&canvas, res, &design, scene));
+                });
+            }
+            canvas.finish()
+        })
+    };
+    sheet("notch-pages.png", &scenes, (w, h), 3)?;
+
+    // What it says while it is closed.
+    let volume = Volume { level: 0.62, muted: false };
+    let buds = sample.gadgets[0].clone();
+    let closed = |busy: bool, full: bool| Scene { busy, full, ..Default::default() };
+    let mut scenes = vec![closed(false, false), closed(false, true), closed(true, false)];
+    for busy in [false, true] {
+        let (playing, words) = playing();
+        scenes.push(Scene { playing, words, ..closed(busy, false) });
+    }
+    for notice in [
+        Notice::Volume(volume),
+        Notice::Plugged(82),
+        Notice::Low(10),
+        Notice::Copied,
+        Notice::Arrived(buds),
+        Notice::Captured,
+        Notice::Sorry("The picture was not saved"),
+    ] {
+        scenes.push(Scene { notice: Some(notice), ..Default::default() });
+    }
+    sheet("notch-closed.png", &scenes, (w, 64.0), 2)
 }
 
 /// The four materials, over a light and a dark wallpaper.
@@ -1079,7 +1193,8 @@ pub fn write(folder: &Path, only: &str) -> Result<()> {
         let place = |index: usize, mode, playing: Option<&Playing>, words: &Words, style| {
             let settings = Settings { lyrics_style: style_name(style), ..Default::default() };
             let (playing, words) = (playing.cloned(), words.clone());
-            let scene = Scene { mode, playing, words, settings, ..Default::default() };
+            let tab = if playing.is_some() { Tab::Music } else { Tab::Home };
+            let scene = Scene { mode, tab, playing, words, settings, ..Default::default() };
             at(&canvas, (index % 3) as f32 * w, (index / 3) as f32 * h, &|| {
                 sample.notch(&canvas, &res, &design, &scene);
             });
@@ -1758,7 +1873,8 @@ mod tests {
                 let list = style == Style::Flow && tall;
                 for (_, pace) in paces.iter().enumerate().filter(|(i, _)| list || *i == number % paces.len())
                 {
-                    let mut notch = Notch::settled(Mode::Closed, Tab::Home);
+                    let mut notch =
+                        Notch::settled(Mode::Closed, if number % 2 == 0 { Tab::Music } else { Tab::Home });
                     for frame in 0..60 {
                         // Closed at first, then it opens, and closes again half-way.
                         let open = (2..14).contains(&frame) || frame > 20;
@@ -1781,8 +1897,61 @@ mod tests {
                             load: Load { cpu: 0.2, memory: 0.5, disk: 0.8 },
                             pc: &sample.pc,
                             weather: &Report::Off,
+                            extra: notch::Extra::default(),
                         };
                         notch.draw(canvas, res, design, &view, &mut Touch::default());
+                    }
+                }
+            }
+        });
+    }
+
+    /// All pages, from the first moment on, with much and with nothing to show.
+    #[test]
+    fn every_page_of_the_notch_opens_and_turns_at_any_pace() {
+        on_canvas("pages", |res, canvas, design| {
+            let sample = Sample::new();
+            let odd = Settings {
+                notch_texts: true,
+                own: Own {
+                    tasks: (0..40).map(|i| Task { text: "word ".repeat(i), done: i % 3 == 0 }).collect(),
+                    ..Own::default()
+                },
+                ..Default::default()
+            };
+            for (round, pace) in [4.0, 16.0, 70.0, 400.0].into_iter().enumerate() {
+                for tab in Tab::ALL {
+                    for full in [true, false] {
+                        let settings = Settings {
+                            notch_paint: Paint::ALL[round],
+                            notch_tall: full,
+                            ..if full { odd.clone() } else { Settings::default() }
+                        };
+                        let scene = Scene {
+                            settings,
+                            full,
+                            busy: full,
+                            playing: full.then(|| sample.playing.clone()),
+                            words: if full { sample.words.clone() } else { Words::Off },
+                            pointer: Some((60.0 + 80.0 * round as f32, 120.0 + 30.0 * round as f32)),
+                            ..Default::default()
+                        };
+                        let mut notch = Notch::settled(Mode::Closed, Tab::Home);
+                        for frame in 0..40 {
+                            if frame == 1 {
+                                notch.mode = Mode::Open;
+                            }
+                            if frame == 6 {
+                                notch.turn_to(tab);
+                                notch.pages.typing = full.then_some(notch::Field::Task);
+                                notch.pages.draft = "a long draft ".repeat(9);
+                                notch.pages.scroll = 7 * round;
+                            }
+                            if frame == 30 {
+                                notch.mode = Mode::Closed;
+                            }
+                            sample.step(&mut notch, (canvas, res, design), &scene, pace);
+                        }
                     }
                 }
             }

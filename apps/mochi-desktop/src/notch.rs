@@ -1,5 +1,5 @@
-//! The notch: a small shape at the top of the screen. It shows the time or the
-//! song, tells when something changes, and opens into a few useful pages.
+//! The notch: a small shape at the top of the screen. Closed, it shows what goes on
+//! right now; under the pointer it opens into a few useful pages.
 
 use mochi_design::Color;
 use mochi_design::icons::Icon;
@@ -10,32 +10,42 @@ use mochi_design::tokens::{Motion, Text, approach};
 use mochi_paint::{Align, Canvas, Rect, Resources};
 use serde::{Deserialize, Serialize};
 
+use crate::brain::{self, Round, wish};
 use crate::colors::{Trio, stops};
-use crate::facts::{Battery, Focus, Load, Now};
+use crate::dock::Quick;
+use crate::facts::{Battery, Focus, Load, Now, Watch};
+use crate::gadgets::Gadget;
 use crate::media::{Playing, Words};
 use crate::mixer::{App, Volume};
 use crate::pc::Pc;
 use crate::player::{self, Look, Next, Player, progress_wake};
 use crate::pocket::Pocket;
 use crate::settings::Settings;
+use crate::signs::Signs;
 use crate::touch::{Action, Touch};
 use crate::weather::Report;
 
+mod home;
+mod live;
 mod tabs;
-pub use tabs::Tab;
+pub use home::APPS;
 use tabs::{Board, STRIP};
+pub use tabs::{CLIPS, TASKS};
+pub use tabs::{Field, Pages, Part, Tab};
 
 /// The window, in DIPs. It is larger than the notch and lets clicks through.
-pub const SIZE: (f32, f32) = (540.0, 488.0);
+pub const SIZE: (f32, f32) = (648.0, 496.0);
 const FILL: Color = Color::rgb(8, 8, 11);
 const LIP: (f32, f32) = (110.0, 5.0);
 const CLOSED: f32 = 32.0;
 /// The highest closed notch.
 const TALLEST: f32 = 53.0;
-const WIDTH: f32 = 456.0;
+const WIDTH: f32 = 584.0;
 /// How far the island floats below the edge of the screen.
 const DROP: f32 = 8.0;
 const BARS: usize = 4;
+/// Of the tiles in it.
+const RADIUS: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -70,9 +80,9 @@ impl Form {
 options!(
     /// What the closed notch says.
     Layout {
-        /// Mochi and the time, or the song by its name.
+        /// Whatever goes on: the song, a timer, who listens, and otherwise the time.
         #[default]
-        Mochi = "Mochi and the time",
+        Mochi = "What goes on",
         Time = "Large time",
         Sound = "Cover and sound",
         Status = "Status line",
@@ -94,7 +104,9 @@ impl Layout {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Paint {
+    /// Black glass with a soft light in it.
     #[default]
+    Glass,
     Black,
     /// A gradient that is almost black.
     Deep,
@@ -103,14 +115,20 @@ pub enum Paint {
 }
 
 impl Paint {
-    pub const ALL: [Self; 3] = [Self::Black, Self::Deep, Self::Vivid];
+    pub const ALL: [Self; 4] = [Self::Glass, Self::Black, Self::Deep, Self::Vivid];
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Glass => "Dark glass",
             Self::Black => "Black",
             Self::Deep => "Dark gradient",
             Self::Vivid => "Bright gradient",
         }
+    }
+
+    /// Whether a gradient covers all of it. Its own colours would not be seen on it.
+    const fn is_gradient(self) -> bool {
+        matches!(self, Self::Deep | Self::Vivid)
     }
 
     /// The trio, dark enough for white text. Quiet lines are see-through, so this
@@ -127,27 +145,36 @@ impl Paint {
 }
 
 /// Something that has just changed, shown for a moment.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
     Volume(Volume),
     Plugged(u8),
     Unplugged(u8),
     Low(u8),
     Copied,
+    /// A Bluetooth device has come.
+    Arrived(Gadget),
+    /// A picture of the screen is in its folder.
+    Captured,
+    /// Something did not work.
+    Sorry(&'static str),
 }
 
 impl Notice {
-    const fn icon(self) -> Icon {
+    const fn icon(&self) -> Icon {
         match self {
             Self::Volume(volume) if volume.muted => Icon::Quiet,
             Self::Volume(_) => Icon::Speaker,
             Self::Plugged(_) => Icon::Bolt,
             Self::Unplugged(_) | Self::Low(_) => Icon::Battery,
             Self::Copied => Icon::Check,
+            Self::Arrived(_) => Icon::Headphones,
+            Self::Captured => Icon::Camera,
+            Self::Sorry(_) => Icon::Close,
         }
     }
 
-    fn text(self) -> String {
+    fn text(&self) -> String {
         match self {
             Self::Volume(volume) if volume.muted => "Off".to_owned(),
             Self::Volume(volume) => format!("{:.0}%", volume.level * 100.0),
@@ -155,6 +182,10 @@ impl Notice {
             Self::Unplugged(percent) => format!("On battery · {percent}%"),
             Self::Low(percent) => format!("Battery low · {percent}%"),
             Self::Copied => "Copied".to_owned(),
+            Self::Arrived(Gadget { name, percent: Some(percent) }) => format!("{name} · {percent}%"),
+            Self::Arrived(gadget) => format!("{} connected", gadget.name),
+            Self::Captured => "Screenshot saved and copied".to_owned(),
+            Self::Sorry(text) => (*text).to_owned(),
         }
     }
 }
@@ -170,13 +201,27 @@ pub struct View<'a> {
     pub words: &'a Words,
     pub loudness: f32,
     pub elapsed: f32,
-    pub notice: Option<Notice>,
+    pub notice: Option<&'a Notice>,
     pub volume: Option<Volume>,
     pub apps: &'a [App],
     pub pocket: &'a Pocket,
     pub load: Load,
     pub pc: &'a Pc,
     pub weather: &'a Report,
+    pub extra: Extra<'a>,
+}
+
+/// What not every picture of the notch has to show.
+#[derive(Clone, Copy, Default)]
+pub struct Extra<'a> {
+    pub gadgets: &'a [Gadget],
+    pub signs: Option<&'a Signs>,
+    pub round: Round,
+    pub watch: Watch,
+    /// The apps of the dock.
+    pub quick: Option<&'a Quick>,
+    /// Whether the microphone is off, if there is one.
+    pub silent: Option<bool>,
 }
 
 /// A value that swings to its goal like something on a soft spring.
@@ -223,6 +268,13 @@ pub struct Notch {
     open: f32,
     bars: [f32; BARS],
     pub player: Player,
+    pub pages: Pages,
+    /// Somebody pinned it, so it stays open.
+    pub held: bool,
+    /// How far each sign of a page has grown, and how far the page has come in.
+    grow: [f32; Tab::ALL.len()],
+    turn: f32,
+    last: Tab,
 }
 
 impl Notch {
@@ -234,7 +286,7 @@ impl Notch {
         {
             let w = match notice {
                 Notice::Volume(_) => 264.0,
-                _ => canvas.measure(&notice.text(), Text::Label).ceil() + 64.0,
+                _ => (canvas.measure(&notice.text(), Text::Label).ceil() + 64.0).min(440.0),
             };
             return (w, CLOSED, drop);
         }
@@ -243,10 +295,7 @@ impl Notch {
             Mode::Closed => {
                 let layout = view.settings.notch_layout;
                 let w = match layout {
-                    Layout::Mochi => {
-                        let text = view.song.map(|song| canvas.measure(song, Text::Label) + 92.0);
-                        text.map_or(196.0, |w| w.ceil().clamp(220.0, 420.0))
-                    }
+                    Layout::Mochi => live::width(canvas, view),
                     Layout::Time => canvas.measure(&view.now.time, Text::Display).ceil() + 44.0,
                     Layout::Sound if view.playing.is_some() => 148.0,
                     Layout::Sound => 108.0,
@@ -261,7 +310,7 @@ impl Notch {
                 let near = f32::from(u8::from(touch.pointer.is_some()));
                 (w + 12.0 * near, layout.height() + 3.0 * near, drop)
             }
-            Mode::Open => (WIDTH, STRIP + self.tab.height(view), drop),
+            Mode::Open => (WIDTH, STRIP + self.tab.height(view, &self.pages), drop),
         }
     }
 
@@ -279,7 +328,10 @@ impl Notch {
 
     /// Already at the end of every movement, for pictures.
     pub fn settled(mode: Mode, tab: Tab) -> Self {
-        Self { mode, tab, open: f32::from(u8::from(mode == Mode::Open)), ..Self::default() }
+        let mut grow = [0.0; Tab::ALL.len()];
+        grow[tab.place()] = 1.0;
+        let open = f32::from(u8::from(mode == Mode::Open));
+        Self { mode, tab, last: tab, open, grow, turn: 1.0, ..Self::default() }
     }
 
     pub fn draw(
@@ -309,7 +361,8 @@ impl Notch {
         let trio = view.settings.notch_colors.trio(design, self.player.colors());
         self.body(canvas, view, rect, trio);
         // On a gradient, its own colours would not be seen.
-        let marks = if view.settings.notch_paint == Paint::Black { trio } else { [Color::WHITE; 3] };
+        let plain = [Color::WHITE, Color::WHITE.fade(0.6), Color::WHITE];
+        let marks = if view.settings.notch_paint.is_gradient() { plain } else { trio };
         if self.mode != Mode::Open {
             touch.target(Rect { y: 0.0, h: rect.bottom(), ..rect }, Action::OpenNotch);
         }
@@ -329,26 +382,70 @@ impl Notch {
                 next = next.sooner(Next::After(0.08));
             }
         }
-        if self.mode == Mode::Closed && view.song.is_none() && view.focus.running() {
+        if self.mode == Mode::Closed && view.focus.running() {
             next = next.sooner(Next::After(view.focus.left().fract().max(0.02)));
+        } else if self.mode == Mode::Closed && view.extra.watch.running() {
+            next = next.sooner(Next::After(1.02 - view.extra.watch.seconds().fract()));
         }
         let large = (self.open * 2.0 - 1.0).clamp(0.0, 1.0);
         if large > 0.02 {
+            next = next.sooner(self.walk(design, view.elapsed));
             let mut inner = Touch { pointer: touch.pointer, pressed: touch.pressed, ..Default::default() };
-            let board = Board { canvas, res, design, view, rect, ink: Color::WHITE.fade(large), marks };
+            let ink = Color::WHITE.fade(large);
+            let pages = std::mem::take(&mut self.pages);
+            let board = Board { canvas, res, design, view, rect, ink, marks, pages: &pages, large };
             canvas.clipped(rect, || {
-                let more = match (self.tab, view.playing) {
-                    (Tab::Home, Some(playing)) => self.music(&board, playing, &mut inner, large),
-                    (tab, _) => board.page(tab, &mut inner),
-                };
-                board.strip(self.tab, &mut inner);
-                next = next.sooner(more);
+                board.strip(self.tab, &self.grow, self.held, &mut inner);
+                // A page comes in from the side where its sign is.
+                let side = if self.tab.place() < self.last.place() { -1.0 } else { 1.0 };
+                let shift = side * 26.0 * (1.0 - self.turn).powi(2);
+                let coming = Board { ink: ink.fade(self.turn), large: large * self.turn, ..board };
+                let below = Rect { y: rect.y + STRIP - 4.0, h: rect.h - STRIP + 4.0, ..rect };
+                canvas.clipped(below, || {
+                    canvas.posed(0.0, 0.0, 1.0, (shift, 0.0), || {
+                        let more = match (self.tab, view.playing) {
+                            (Tab::Music, Some(playing)) => self.music(&coming, playing, &mut inner),
+                            (Tab::Home, _) => coming.home(&self.player, &mut inner),
+                            (tab, _) => coming.page(tab, &mut inner),
+                        };
+                        next = next.sooner(more);
+                    });
+                });
             });
+            self.pages = pages;
             if self.mode == Mode::Open {
                 touch.targets.append(&mut inner.targets);
             }
         }
         next
+    }
+
+    /// Lets the signs of the pages grow and shrink, and the page come in.
+    fn walk(&mut self, design: &Design, elapsed: f32) -> Next {
+        let time = design.duration(Motion::Gentle);
+        let mut moving = false;
+        let mut go = |at: &mut f32, goal: f32| {
+            *at = if time <= 0.0 { goal } else { approach(*at, goal, elapsed, time) };
+            if (*at - goal).abs() < 0.01 {
+                *at = goal;
+            }
+            moving |= *at != goal;
+        };
+        for (place, grown) in self.grow.iter_mut().enumerate() {
+            go(grown, f32::from(u8::from(place == self.tab.place())));
+        }
+        go(&mut self.turn, 1.0);
+        if moving { Next::Frame } else { Next::Never }
+    }
+
+    /// Shows another page.
+    pub fn turn_to(&mut self, tab: Tab) {
+        if self.tab != tab {
+            (self.last, self.turn) = (self.tab, 0.0);
+        }
+        self.tab = tab;
+        self.pages.scroll = 0;
+        self.pages.typing = None;
     }
 
     /// The shape itself, with its colours and the light around it.
@@ -374,11 +471,35 @@ impl Notch {
         }
         if settings.notch_paint == Paint::Black {
             canvas.fill_shape(&shape, FILL);
+        } else if settings.notch_paint == Paint::Glass {
+            self.glass(canvas, view, &shape, rect, trio);
         } else {
             let [a, b, c] = settings.notch_paint.shades(trio);
             let colors = [(0.0, a), (0.5, b), (1.0, c)];
             canvas.gradient_shape(&shape, &colors, from, (rect.right(), rect.bottom()));
         }
+    }
+
+    /// Black glass: the light of the colours lies low in it, and its edge catches some.
+    fn glass(&self, canvas: &Canvas, view: &View, shape: &Shape, rect: Rect, [a, b, _]: Trio) {
+        let (top, low) = (Color::rgb(4, 4, 7), Color::rgb(13, 14, 21));
+        let (from, to) = ((rect.x, rect.y), (rect.x, rect.bottom()));
+        // At the edge of the screen it is as black as the frame around it.
+        canvas.gradient_shape(shape, &[(0.0, top), (0.25, top), (1.0, low.fade(0.97))], from, to);
+        if rect.h <= LIP.1 + 1.0 {
+            return;
+        }
+        // It wanders with the song and stands still without one.
+        let time = view.playing.map_or(0.0, |playing| playing.position() as f32);
+        let sway = |speed: f32, much: f32| (time * speed).sin() * much * rect.w;
+        let strong = 0.10 + 0.16 * self.open;
+        let left = (rect.x + rect.w * 0.12 + sway(0.31, 0.10), rect.bottom() + rect.h * 0.05);
+        canvas.light_in(shape, left, rect.w * 0.52, a.fade(strong));
+        let right = (rect.right() - rect.w * 0.10 - sway(0.23, 0.12), rect.y + rect.h * 0.55);
+        canvas.light_in(shape, right, rect.w * 0.46, b.fade(strong * 0.8));
+        let edge =
+            [(0.0, Color::WHITE.fade(0.0)), (0.35, Color::WHITE.fade(0.05)), (1.0, Color::WHITE.fade(0.17))];
+        canvas.gradient_stroke(shape, 1.0, &edge, from, to);
     }
 
     fn closed(&mut self, canvas: &Canvas, design: &Design, view: &View, rect: Rect, alpha: f32, marks: Trio) {
@@ -388,8 +509,14 @@ impl Notch {
         let middle = rect.bottom() - layout.height() / 2.0 - 1.0;
         let part = view.playing.filter(|p| p.track.duration > 0.0);
         let part = part.map(|p| (p.position() / p.track.duration).clamp(0.0, 1.0) as f32);
+        if layout != Layout::Mochi {
+            // Whoever listens or watches is shown in every layout.
+            live::signs(canvas, view, (rect.right() - 7.0, middle), alpha);
+        }
         match layout {
-            Layout::Mochi => {}
+            Layout::Mochi => {
+                self.live(canvas, design, view, Rect { y: middle - 16.0, h: 32.0, ..rect }, alpha, marks);
+            }
             Layout::Time => {
                 let text = Rect::new(rect.x, middle - 21.0, rect.w, 42.0);
                 canvas.text(text, &view.now.time, Text::Display, look.ink, Align::Center);
@@ -397,7 +524,6 @@ impl Notch {
                     let line = Rect::new(rect.x + 22.0, rect.bottom() - 4.0, (rect.w - 44.0) * part, 1.5);
                     canvas.fill(line, 0.0, marks[0].fade(alpha));
                 }
-                return;
             }
             Layout::Sound => {
                 if view.playing.is_some() {
@@ -409,7 +535,6 @@ impl Notch {
                     let words = if view.focus.running() { view.focus.text() } else { view.now.time.clone() };
                     canvas.text(text, &words, Text::Label, look.ink, Align::Center);
                 }
-                return;
             }
             Layout::Status => {
                 let mut x = rect.x + 18.0;
@@ -422,7 +547,6 @@ impl Notch {
                     canvas.text(place, text, Text::Label, look.ink, Align::Left);
                     x += w + 25.0;
                 }
-                return;
             }
             Layout::Dot => {
                 // One line: how far the song or the focus time is, or only that MOCHI is there.
@@ -432,40 +556,7 @@ impl Notch {
                 if let Some(part) = running.or(part) {
                     canvas.fill(Rect { w: line.w * part, ..line }, 1.5, marks[0].fade(alpha));
                 }
-                return;
             }
-        }
-        if let Some(song) = view.song {
-            let cover = Rect::new(rect.x + 10.0, middle - 11.0, 22.0, 22.0);
-            self.player.draw_cover(canvas, design, &look, cover);
-            let text = Rect::new(rect.x + 42.0, middle - 10.0, rect.w - 88.0, 20.0);
-            canvas.text(text, song, Text::Label, look.ink, Align::Center);
-            self.equaliser(canvas, design, view, (rect.right() - 34.0, middle), alpha, marks);
-            // How far the song is, as a thin line at the lower edge.
-            if let Some(part) = part {
-                let line = Rect::new(rect.x + 22.0, rect.bottom() - 2.5, (rect.w - 44.0) * part, 1.5);
-                canvas.fill(line, 0.0, marks[0].fade(alpha));
-            }
-            return;
-        }
-        if alpha > 0.5 {
-            let face = if view.focus.running() { Expression::Delighted } else { Expression::Calm };
-            canvas.mascot(rect.x + 12.0, middle - 11.0, 25.0, face, 0.0, &design.theme.mascot);
-        }
-        let text = Rect::new(rect.x + 44.0, middle - 10.0, rect.w - 58.0, 20.0);
-        if view.focus.running() {
-            canvas.text(text, "Focus", Text::Caption, look.ink.fade(0.75), Align::Left);
-            canvas.text(text, &view.focus.text(), Text::Label, look.ink, Align::Right);
-            return;
-        }
-        canvas.text(text, &view.now.time, Text::Label, look.ink, Align::Right);
-        // A number for what is kept here, so it is not forgotten.
-        let kept = view.pocket.files.len();
-        if kept > 0 {
-            let x = rect.x + 54.0;
-            canvas.circle(x, middle, 8.0, marks[0].fade(alpha));
-            let place = Rect::new(x - 10.0, middle - 10.0, 20.0, 20.0);
-            canvas.text(place, &kept.to_string(), Text::Caption, FILL.fade(alpha), Align::Center);
         }
     }
 
@@ -492,20 +583,19 @@ impl Notch {
         }
     }
 
-    fn music(&mut self, board: &Board, playing: &Playing, touch: &mut Touch, alpha: f32) -> Next {
-        let Board { canvas, res, design, view, rect, .. } = *board;
-        let look = Look::ON_DARK.fade(alpha);
+    /// The song on the left, and what is being sung on the right.
+    fn music(&mut self, board: &Board, playing: &Playing, touch: &mut Touch) -> Next {
+        let Board { canvas, res, design, view, large, .. } = *board;
+        let look = Look::ON_DARK.fade(large);
         let tall = view.settings.notch_tall;
-        let top = rect.y + STRIP;
+        let field = board.field();
         // The person chose either the cover or colours of their own as a background.
-        if view.settings.notch_paint == Paint::Black {
-            let field = rect.inset(6.0);
-            // A notch has no upper edge, so its background has none either.
-            let hidden = if view.settings.notch_form == Form::Notch { 30.0 } else { 0.0 };
-            let field = Rect { y: field.y - hidden, h: field.h + hidden, ..field };
-            self.player.backdrop(canvas, field, 20.0, alpha * 0.85);
+        board.tile(field, 0.0);
+        if !view.settings.notch_paint.is_gradient() {
+            self.player.backdrop(canvas, field, RADIUS, large * 0.62);
+            canvas.outline(field, RADIUS, 1.0, look.ink.fade(0.08));
         }
-        let (left, right) = (rect.x + 22.0, rect.right() - 22.0);
+        let (left, wide) = (field.x + 14.0, 206.0);
         let player_view = player::View {
             playing,
             words: view.words,
@@ -513,13 +603,27 @@ impl Notch {
             list: tall,
             elapsed: view.elapsed,
         };
-        self.player.draw_cover(canvas, design, &look, Rect::new(left, top + 8.0, 52.0, 52.0));
+        // With the whole list there is room for a large cover, too.
+        let side = if tall { wide } else { 60.0 };
+        self.player.draw_cover(canvas, design, &look, Rect::new(left, field.y + 14.0, side, side));
+        let (x, y) = if tall { (left, field.y + side + 28.0) } else { (left + 72.0, field.y + 22.0) };
+        let title = Rect::new(x, y, left + wide - x, 22.0);
+        canvas.text(title, &playing.track.title, Text::Heading, look.ink, Align::Left);
+        let artist = Rect { y: y + 22.0, h: 20.0, ..title };
+        canvas.text(artist, &playing.track.artist, Text::Body, look.ink.fade(0.85), Align::Left);
+        let line = Rect::new(left, field.bottom() - 90.0, wide, 18.0);
+        self.player.progress(canvas, touch, &look, playing, line, true);
+        let middle = left + wide / 2.0;
+        self.player.controls(canvas, touch, &look, playing, middle, field.bottom() - 34.0, 19.0);
 
-        // A round button for the list, and left of it the lyrics style.
-        let middle = top + 34.0;
-        let mut end = right;
+        let start = left + wide + 22.0;
+        let words = Rect::new(start, field.y + 12.0, field.right() - start - 14.0, field.h - 62.0);
+        let sizes: &[f32] = if tall { &[28.0, 25.0, 22.0, 19.0] } else { &[24.0, 21.0, 18.0, 16.0] };
+        let next = self.player.lyrics(canvas, res, design, &player_view, touch, &look, words, sizes);
         if matches!(view.words, Words::Found(_)) {
-            let state = touch.target(Rect::new(right - 30.0, middle - 15.0, 30.0, 30.0), Action::Taller);
+            let (right, middle) = (field.right() - 14.0, field.bottom() - 28.0);
+            let button = Rect::new(right - 30.0, middle - 15.0, 30.0, 30.0);
+            let state = touch.target(button, Action::Taller);
             let ink = look.ink;
             canvas.circle(
                 right - 15.0,
@@ -530,29 +634,7 @@ impl Notch {
             let icon = if tall { Icon::Minus } else { Icon::Plus };
             canvas.icon(icon, right - 15.0, middle, 14.0, ink, ink.fade(0.0), IconStyle::Duotone);
             self.player.style_button(canvas, design, &player_view, touch, &look, right - 38.0, middle);
-            end = right - 48.0 - canvas.measure(player_view.style.name(), Text::Label).ceil() - 42.0;
         }
-        let title = Rect::new(left + 64.0, middle - 22.0, end - left - 64.0, 22.0);
-        canvas.text(title, &playing.track.title, Text::Heading, look.ink, Align::Left);
-        let artist = Rect { y: middle + 1.0, h: 20.0, ..title };
-        canvas.text(artist, &playing.track.artist, Text::Body, look.ink.fade(0.85), Align::Left);
-
-        let first = top + 68.0;
-        let words = Rect::new(left + 4.0, first, right - left - 8.0, rect.bottom() - first - 86.0);
-        let sizes: &[f32] = if tall { &[34.0, 30.0, 26.0, 22.0] } else { &[25.0, 22.0, 19.0, 17.0] };
-        let next = self.player.lyrics(canvas, res, design, &player_view, touch, &look, words, sizes);
-
-        let line = Rect::new(left, rect.bottom() - 82.0, right - left, 18.0);
-        self.player.progress(canvas, touch, &look, playing, line, true);
-        self.player.controls(
-            canvas,
-            touch,
-            &look,
-            playing,
-            rect.x + rect.w / 2.0,
-            rect.bottom() - 34.0,
-            19.0,
-        );
         next.sooner(progress_wake(playing))
     }
 }
@@ -576,7 +658,7 @@ fn status(view: &View) -> Vec<String> {
 }
 
 /// Shows a notice in the closed notch.
-fn tell(canvas: &Canvas, rect: Rect, notice: Notice, alpha: f32, marks: Trio) {
+fn tell(canvas: &Canvas, rect: Rect, notice: &Notice, alpha: f32, marks: Trio) {
     let ink = Color::WHITE.fade(alpha);
     let middle = rect.bottom() - CLOSED / 2.0 - 1.0;
     canvas.icon(notice.icon(), rect.x + 22.0, middle, 18.0, ink, marks[0].fade(alpha), IconStyle::Duotone);

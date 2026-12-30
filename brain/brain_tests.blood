@@ -1,0 +1,101 @@
+namespace brain
+
+priv fn kind(text: str) -> Kind { kind_of(std.bytes.of_str(text)) }
+
+priv fn score(text: str, typed: str) -> u32 { suits(std.bytes.of_str(text), std.bytes.of_str(typed)) }
+
+priv fn clean(typed: str, room: u64) -> str {
+    let out = Vec.filled<u8>(room, 0)
+    let used = tidy(std.bytes.of_str(typed), mut out)
+    std.text.from_utf8_slice(out.view_of()[0..used]) ?? "cut"
+}
+
+/// Small numbers, and the largest there are.
+priv fn odd(mut t: std.Tape) -> u32 {
+    if t.pick(2) == 0 { t.pick(200).to_u32() } else { std.u32.MAX - t.pick(9).to_u32() }
+}
+
+test "colours are known in both ways of writing" {
+    assert kind("#A8D8F0") == .Colour(0xA8D8F0)
+    assert kind("  #fff\n") == .Colour(0xFFFFFF)
+    assert kind("#a1C") == .Colour(0xAA11CC)
+    assert kind("rgb(168, 216, 240)") == .Colour(0xA8D8F0)
+    assert kind("RGB(0,0,0)") == .Colour(0)
+    for text in ["#12345", "#ggg", "#", "rgb(1,2)", "rgb(1,2,3,4)", "rgb(256,0,0)", "rgb(,,)", "rgb(", "rgb()", "rgb(1 2,3,4)"] {
+        assert kind(text) == .Plain
+    }
+}
+
+test "only addresses of the web are links" {
+    assert kind("https://example.com/a?b=c#d") == .Link
+    assert kind("HTTP://example.com") == .Link
+    for text in ["https://", "http://", "https:///x", "file:///C:/x.exe", "javascript:alert(1)", "https://a b", "see https://example.com", "https://a\"b", "ms-settings:"] {
+        assert kind(text) == .Plain
+    }
+}
+
+test "mail addresses" {
+    assert kind("robin.lee+x@mail.example.com") == .Mail
+    for text in ["@example.com", "a@b", "a@@b.c", "a@.com", "a@b.", "a b@c.de", "a@b.c?subject=x"] {
+        assert kind(text) == .Plain
+    }
+}
+
+test "a search needs every word, and likes the start" {
+    assert score("Two cups of flour", "") == 1
+    assert score("Two cups of flour", "FLOUR cups") > 0
+    assert score("Two cups of flour", "cups sugar") == 0
+    assert score("flour and more", "flo") > score("Two cups of flour", "flo")
+    assert score("Two cups of flour", "flo") > score("wildflower", "flo")
+    assert score("", "a") == 0 && score("a", "ab") == 0
+}
+
+test "any text can be looked at and searched" (seed: u64, mut random: std.Tape) {
+    let text: Vec<u8> = []
+    for _ in 0..random.pick(40) { text.push(random.pick(256).to_u8()) }
+    let from = random.pick(text.len() + 1)
+    let to = from + random.pick(text.len() - from + 1)
+    let _ = kind_of(text)
+    let _ = suits(text, text.view_of()[from..to])
+    let out = Vec.filled<u8>(random.pick(20), 0)
+    assert tidy(text, mut out) <= out.len()
+}
+
+test "breaks come after focus, and the fourth is long" {
+    let r = Round { resting: 0, count: 0, focus: 25, pause: 5 }
+    let all: Vec<u32> = []
+    for _ in 0..9 {
+        r = after(r)
+        all.push(minutes(r))
+    }
+    assert all == [5, 25, 5, 25, 5, 25, 15, 25, 5]
+}
+
+test "odd numbers still give a time" (seed: u64, mut random: std.Tape) {
+    let r = Round { resting: random.pick(3).to_u32(), count: odd(mut random), focus: odd(mut random), pause: odd(mut random) }
+    let next = after(r)
+    assert minutes(next) >= 1 && minutes(next) <= 180
+    assert next.count <= ROUNDS && (next.resting == 0) != (r.resting == 0)
+}
+
+test "the closed notch never hides who listens and never shows two times" {
+    for wishes in 0..256u32 {
+        let now = shown(wishes)
+        let signs = MICROPHONE | CAMERA
+        assert now & signs == wishes & signs
+        assert now & TIMER == 0 || now & WATCH == 0
+        assert now & SONG == wishes & SONG
+        assert now & SONG == 0 || now & CLOCK == 0
+        // Nothing is made up, apart from the time of day.
+        assert now & (CLOCK ^ std.u32.MAX) & (wishes ^ std.u32.MAX) == 0
+        assert now != 0
+    }
+}
+
+test "a task is one clean line" {
+    assert clean("  Water   the\n\tplants ", 99) == "Water the plants"
+    assert clean("   ", 99) == ""
+    assert clean("Süße Grüße", 7) == "Süße"
+    assert clean("☁☁☁", 7) == "☁☁"
+    assert clean("anything", 0) == ""
+}

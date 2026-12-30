@@ -113,8 +113,14 @@ pub enum Choice {
     NotchColors(Gradient),
     NotchGlow,
     Notices,
-    /// Remember copied texts.
+    /// Show when an app uses the camera or the microphone.
+    NotchSigns,
+    /// Remember what is copied.
     Texts,
+    /// The settings of the notch in the gallery.
+    NotchSettings,
+    /// Open a copied link.
+    Address(usize),
     Style(Style),
     /// Something about MusicVerse.
     Music(Change),
@@ -581,11 +587,12 @@ pub fn main(owner: HWND, at: POINT, settings: &Settings, now: &Now) -> Option<Ch
         notch.item(list, "Show all lyrics", settings.notch_tall, Choice::NotchTall)?;
         notch.item(
             list,
-            "Tell about volume, charger and copying",
+            "Tell about volume, charger, devices and copying",
             settings.notch_notices,
             Choice::Notices,
         )?;
-        notch.item(list, "Keep copied texts", settings.notch_texts, Choice::Texts)?;
+        notch.item(list, "Show camera and microphone", settings.notch_signs, Choice::NotchSigns)?;
+        notch.item(list, "Keep what is copied", settings.notch_texts, Choice::Texts)?;
         notch.line()?;
         for form in Form::ALL {
             notch.item(list, form.label(), form == settings.notch_form, Choice::NotchForm(form))?;

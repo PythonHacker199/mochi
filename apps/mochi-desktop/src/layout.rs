@@ -84,6 +84,11 @@ impl Outside {
     }
 }
 
+/// The other way round.
+pub fn frame(r: Rect) -> RECT {
+    RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 }
+}
+
 pub fn rect(r: RECT) -> Rect {
     Rect::new(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32)
 }

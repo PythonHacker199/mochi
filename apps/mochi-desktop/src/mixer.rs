@@ -139,6 +139,28 @@ impl Mixer {
         }
     }
 
+    /// The microphone that calls use.
+    fn input(&self) -> Option<IAudioEndpointVolume> {
+        // SAFETY: all objects are live; a PC without a microphone gives an error.
+        unsafe {
+            let device = self.list.as_ref()?.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?;
+            device.Activate(CLSCTX_ALL, None).ok()
+        }
+    }
+
+    /// Whether the microphone is off. `None` without one.
+    pub fn microphone(&self) -> Option<bool> {
+        // SAFETY: plain query.
+        self.input().and_then(|input| unsafe { input.GetMute() }.ok()).map(|off| off.as_bool())
+    }
+
+    pub fn toggle_microphone(&self) {
+        if let (Some(input), Some(off)) = (self.input(), self.microphone()) {
+            // SAFETY: as in `set`.
+            let _ = unsafe { input.SetMute(!off, std::ptr::null()) };
+        }
+    }
+
     pub fn set_app(&mut self, index: usize, level: f32) {
         let Some(app) = self.apps.get_mut(index) else { return };
         app.volume = Volume { level: level.clamp(0.0, 1.0), muted: false };
